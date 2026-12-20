@@ -1,0 +1,78 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>GSH Inspector · 事件回放</title>
+<style>
+*{box-sizing:border-box}body{max-width:1260px;margin:auto;background:#10171b;color:#ebf1f4;padding:3vw;font:15px/1.55 system-ui}
+header,.bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}header{border-bottom:1px solid #304048;padding-bottom:14px}b{letter-spacing:2px;color:#73dfc9}small{color:#adc2cb;font-size:13px}h1{font-size:24px;margin:0}h2{font-size:16px;font-weight:500}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin-top:16px}section{background:#19262d;border-radius:13px;min-width:0;overflow:hidden;border:1px solid #30454e}section .bar{padding:0 16px}
+.frame{aspect-ratio:1.7;background:#091013;display:grid;place-items:center;position:relative;color:#8ea9b3}.frame img{position:absolute;width:100%;height:100%;object-fit:contain}
+input{width:100%;accent-color:#74e0cc;margin:18px 0}button{background:#21353d;border:1px solid #38505a;color:inherit;border-radius:6px;padding:7px 11px;cursor:pointer}button:disabled{opacity:.4}button:hover,button[aria-current=true]{color:#0c2326;background:#74e0cc}
+nav{max-height:275px;overflow:auto;padding:10px}nav button{width:100%;display:flex;justify-content:space-between;margin-bottom:4px}pre{padding:0 18px 16px;font:13px/1.5 monospace;overflow:auto;max-height:250px;white-space:pre-wrap;overflow-wrap:anywhere}#clock{font:18px monospace;color:#7ee0cb}.controls{margin:18px 0 8px}p{color:#b9cbd1}#notice{color:#edcb8e}
+@media(max-width:710px){.grid{grid-template-columns:1fr}body{padding:14px}}
+</style>
+<header><h1><b>GSH</b>　Inspector</h1><small id="stats">离线回放</small></header>
+<div class="grid">
+<section><div class="bar"><h2>最近采样</h2><small id="st"></small></div><div class="frame" id="sample"></div></section>
+<section><div class="bar"><h2>上次请求附图</h2><small id="at"></small></div><div class="frame" id="attached"></div></section>
+</div>
+<div class="bar controls"><span id="clock"></span><div><button id="prev">上一步</button> <button id="next">下一步</button></div></div>
+<input id="slider" aria-label="选择事件" type="range" min="0" step="1">
+<small id="notice"></small>
+<div class="grid"><section><div class="bar"><h2>事件时间线</h2><small>按插件观测顺序</small></div><nav></nav></section>
+<section><div class="bar"><h2 id="title">详情</h2></div><pre></pre></section></div>
+<p>橙色点为回放叠加的派发轨迹，未发送给模型。采样仅来自已有取图。附图表示插件已构造带图请求，不能证明服务端处理了它。时间取自本地插件，原生事件可能延后到下一轮读回。切换事件不会执行动作。</p>
+<script>
+const data=/*TRACE*/null
+const $=s=>document.querySelector(s), range=$('#slider'), nav=$('nav')
+const labels={sample:'采样',attached:'附图',action:'动作',finish:'请求完成',skip:'跳过',error:'异常',gap:'事件缺口',start:'开始记录',stop:'停止记录',target:'切换目标',request:'请求开始'}
+if(data?.rows.length){
+ const {rows,images}=data
+ $('#stats').textContent=rows.length+' 事件 · '+data.frames+' 张图 · '+data.lost+' 条历史已淘汰 · '+data.evicted+' 张图已淘汰'
+ function show(id,stamp,row){
+   const box=$(id),n=row?.sample??row?.n
+   box.textContent=!row?'尚无记录':!images[n]?'未录制或已淘汰':''
+   $(stamp).textContent=row?'#'+n+' · '+row.ms+' ms':''
+   if(images[n]){const img=new Image();img.alt='采样 '+n;img.src='data:image/png;base64,'+images[n];box.append(img)}
+ }
+ function select(i){
+   const row=rows[i],past=rows.slice(0,i+1)
+   range.value=i
+   show('#sample','#st',past.findLast(r=>r.kind==='sample'))
+   show('#attached','#at',past.findLast(r=>r.kind==='attached'))
+   $('#clock').textContent='T + '+row.ms+' ms'
+   $('#title').textContent=labels[row.kind]||row.kind
+   $('pre').textContent=JSON.stringify({...row,path:row.path?row.path.length+' 个轨迹点':undefined},null,2)
+   const drag=past.findLast(r=>r.kind==='action')
+   const attached=past.findLast(r=>r.kind==='attached')
+   const source=past.find(r=>r.n===attached?.sample)
+   if(drag?.path?.length && source?.page===drag.page && attached.n<drag.n && images[source.n]){
+     const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
+     const [w,h]=source.size
+     svg.setAttribute('viewBox','0 0 '+w+' '+h)
+     svg.style.cssText='position:absolute;width:100%;height:100%;pointer-events:none'
+     const [x,y,cw,ch]=source.crop
+     const [vw,vh]=source.viewport
+     for(const [t,u,v] of drag.path){
+       const dot=document.createElementNS(svg.namespaceURI,'circle')
+       dot.setAttribute('cx',(u*vw-x)*w/cw);dot.setAttribute('cy',(v*vh-y)*h/ch)
+       dot.setAttribute('r',t?4:8);dot.setAttribute('fill','#ff9c51')
+       svg.append(dot)
+     }
+     $('#attached').append(svg)
+   }
+   $('#notice').textContent=row.kind==='action'?'已记录动作回执。目标页面的结果仍需对照后续采样。':row.kind==='sample'?'新的采样已就绪。只有附入请求后，右侧才会更新。':'按事件回放 · 不会触发推理'
+   $('#prev').disabled=i===0;$('#next').disabled=i===rows.length-1
+   Array.from(nav.children).forEach((b,k)=>b.setAttribute('aria-current',String(k===i)))
+   const b=nav.children[i]
+   nav.scrollTop=b.offsetTop-nav.firstElementChild.offsetTop-nav.clientHeight/2
+ }
+ rows.forEach((r,i)=>{
+   const b=document.createElement('button'),t=document.createElement('span')
+   b.textContent='#'+r.n+'　'+(labels[r.kind]||r.kind)+' '+(r.op||r.reason||'')
+   t.textContent=r.ms+' ms';b.append(t);b.onclick=()=>select(i);nav.append(b)
+ })
+ range.max=rows.length-1;range.oninput=()=>select(+range.value)
+ $('#prev').onclick=()=>select(+range.value-1);$('#next').onclick=()=>select(+range.value+1)
+ const drag=rows.find(r=>r.op==='drag');const focus=rows.findIndex(r=>r.kind==='sample'&&r.n>(drag?.n??2));select(focus<0?rows.length-1:focus)
+}else $('#notice').textContent='暂无事件。用 vision record 开始录制，再用 vision inspect 导出。'
+</script></html>

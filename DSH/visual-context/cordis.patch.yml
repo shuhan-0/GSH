@@ -1,0 +1,4 @@
+- insert:
+    - id: gsh-visual-context
+      name: dsh-gsh-visual-context
+      config: {}

@@ -1,0 +1,2 @@
+{"source":{"url":"https://www.sqlite.org/"},"goal":"从 SQLite 官网首页进入版本发布历史，列出最近两个已发布版本的完整版本号和对应日期。","maxSteps":7,"intervalMs":350,"waitMs":3200}
+{"source":{"url":"https://www.python.org/"},"goal":"From the Python homepage visit the release page for the latest stable Python 3. Report the full version number and its release date.","maxSteps":7,"intervalMs":350,"waitMs":3200}

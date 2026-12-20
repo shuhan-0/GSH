@@ -1,0 +1,28 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>GSH · Page Lab</title>
+<style>
+body{background:repeating-linear-gradient(#122335,#203b49 98vh,#57c9c2 99vh,#122335 100vh);margin:0;height:600vh;color:white;font:18px system-ui}
+aside{position:fixed;top:3%;left:4%;font:17px monospace}button,input{position:absolute;border:none;border-radius:14px;font:24px system-ui}
+button{background:#74f3d6;color:#132332;left:25%;top:25%;width:50%;height:20%}
+input{left:25%;top:60%;width:50%;height:9%;text-align:center}p{position:fixed;left:4%;bottom:1%}
+@media(max-width:700px){button{left:10%;width:80%}}
+#start,#end{position:absolute;top:48%;width:17%;height:12%;display:grid;place-items:center;border-radius:14px}
+#start{left:4%;background:#f9e4ae;color:#112946}#end{right:4%;border:2px dashed #74f3d6}input{top:67%}
+</style>
+<aside id="stats"></aside><button aria-label="Count"><span>点击计数 · 0</span></button><input aria-label="Note" placeholder="独立输入测试"><p>GSH / PAGE LAB · 本地交互实验</p>
+<div id="start">notes.txt</div><div id="end">归档 · 0</div>
+<script>
+let held=false
+const file=document.getElementById("start"),folder=document.getElementById("end")
+file.onpointerdown=e=>{held=true;e.preventDefault()}
+document.addEventListener('pointerup',e=>{
+ if(held&&e.target===folder){folder.textContent="归档 · 1";file.style.visibility="hidden";folder.style.background="#13695e"}
+ held=false
+})
+
+let count=0
+const btn=document.querySelector("button")
+btn.onclick=()=>{btn.dataset.n=String(++count);btn.firstElementChild.textContent="点击计数 · "+count}
+function report(){document.querySelector('#stats').textContent='GSH-PROBE '+innerWidth+' × '+innerHeight+' · y='+Math.round(scrollY)+' · n='+count}
+for(const event of ['scroll','resize','click'])addEventListener(event,report)
+report()
+</script></html>

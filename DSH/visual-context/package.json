@@ -1,0 +1,36 @@
+{
+  "name": "dsh-gsh-visual-context",
+  "version": "0.7.18",
+  "type": "module",
+  "main": "index.mjs",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "listedByDefault": false
+    }
+  },
+  "files": [
+    "index.mjs", "win32.mjs",
+    "plugin.mjs", "program.mjs", "listener.mjs", "discovery.mjs",
+    "views.mjs", "gsh-views",
+    "tail.mjs", "sketch.mjs", "gsh-sketch",
+    "virtual.mjs", "chromium.mjs",
+    "trace.mjs",
+    "motion.mjs",
+    "hand.mjs", "cooperation.mjs",
+    "inspector.html",
+    "cordis.patch.yml"
+  ],
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": "*",
+    "@deepseek-ai/dsh-tools": "*"
+  }
+}

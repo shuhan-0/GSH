@@ -1,0 +1,5 @@
+{"source":{"url":"https://www.postgresql.org/docs/current/"},"goal":"Open the Tutorial, then Getting Started. On the Getting Started page report the numbers and full titles of the first three subsections, in order.","maxSteps":10,"intervalMs":350,"waitMs":3200}
+{"source":{"url":"https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/301"},"goal":"从 301 说明页进入 Location 响应头的文档，查出它用于哪两类 HTTP 响应，并抄下 Syntax 小节的第一行。","maxSteps":10,"intervalMs":350,"waitMs":3200}
+{"source":{"url":"https://www.iana.org/domains"},"goal":"Find the Root Zone Database. Report the first two domain rows, including each domain, its type and its full TLD manager name.","maxSteps":10,"intervalMs":350,"waitMs":3200}
+{"source":{"url":"https://www.wikipedia.org/"},"goal":"Search for \"Ada Lovelace\". Visit her encyclopedia article and report her full birth name, date of birth and birthplace.","maxSteps":10,"intervalMs":350,"waitMs":3200}
+{"source":{"url":"https://www.gnu.org/software/bash/manual/html_node/"},"goal":"在 Bash 手册里找到 Shell Builtin Commands 章节，再进入 Bourne Shell Builtins。按正文顺序列出开头三个内建命令的名字，保留符号。","maxSteps":10,"intervalMs":350,"waitMs":3200}

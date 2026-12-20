@@ -1,0 +1,11 @@
+{
+  "source": {"url":"https://www.nuget.org/"},
+  "goal": "Search for Microsoft.Web.WebView2. On the search results page remember the Latest version of the exact match. Open the exact Microsoft.Web.WebView2 package link. Report both versions separately: the search result version and the version shown on the package details page.",
+  "context": [
+    {"when":{"role":"AXDocument","contains":"Packages matching"},"note":"Read the exact match before opening its details."},
+    {"within":{"role":"AXRow","contains":"exact match"},"when":{"role":"AXRow","contains":"Latest version:"},"as":"listedVersion"}
+  ],
+  "maxSteps": 7,
+  "intervalMs": 350,
+  "waitMs": 3200
+}

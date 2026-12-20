@@ -1,0 +1,410 @@
+#!/usr/bin/python3 -I
+"""Read-only DSH interface to one GSH Studio session. Image requests use a short-lived private attachment."""
+import argparse
+from collections import Counter, defaultdict
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import time
+
+
+class Failure(Exception):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+def endpoint():
+    root = subprocess.check_output(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], text=True).strip()
+    directory = Path(root) / "gsh-studio"
+    target = Path(os.environ.get("GSH_SOCKET") or str(directory / "shell.sock"))
+    if (target.parent.resolve() != directory.resolve()
+            or not re.fullmatch(r"shell(-[0-9]+)?\.sock", target.name)
+            or target.is_symlink()):
+        raise Failure("invalid_socket", "仅允许本机 GSH Studio 的会话套接字")
+    return str(target)
+
+
+def exchange(path, op, session, params, timeout):
+    payload = json.dumps(dict(params, op=op, session=session), allow_nan=False)
+    data = (payload + "\n").encode()
+    if len(data) > 65536:
+        raise Failure("too_large", "请求超过 64 KiB")
+    limit = 4 * 1024 * 1024
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(timeout)
+        conn.connect(path)
+        conn.sendall(data)
+        with conn.makefile("rb") as stream:
+            line = stream.readline(limit + 1)
+    if len(line) > limit:
+        raise Failure("response_too_large", "响应超过 4 MiB")
+    if not line.endswith(b"\n"):
+        raise Failure("interrupted", "连接在完整响应到达前中断")
+    return json.loads(line)
+
+
+def request(path, op, session, params, timeout):
+    if op not in {"status", "windows", "see", "ocr", "events","image","subscribe","next","unsubscribe"}:
+        raise Failure("unsupported", "只读命令")
+    if op=="image":
+        params=dict(params,delivery="attachment")
+    reply = exchange(path, op, session, params, timeout)
+    if not reply.get("ok"):
+        message = reply.get("error","读取失败")
+        if message=="display_required":
+            raise Failure(message,"当前是单窗口共享，可直接用 vision control。只有整屏共享才需 gsh windows 选择窗口。")
+        if message in {"expired","invalid_cursor","outside_retained_region","metadata_only","budget_exceeded",
+                       "attachment_budget","capture_failed","session_changed","not_ready","busy","no_frame",
+                       "invalid_delta","invalid_policy","invalid_size","image_too_large"}:
+            raise Failure(message,message)
+        if "会话" in message or "来源" in message:
+            raise Failure("session_changed", message)
+        if "暂停" in message:
+            raise Failure("suspended", message)
+        if "忙" in message:
+            raise Failure("busy", message)
+        raise Failure("read_failed", message)
+    return reply["result"]
+
+
+class Reader:
+    def __init__(self, args):
+        self.path = endpoint()
+        self.session = args.session or os.getenv("GSH_SESSION")
+        self.args = args
+        self.deadline = None
+        self.state = self.read("status")
+        self.session = self.state["session"]
+        self.base = dict(session=self.session, mode=self.state["mode"])
+        if self.state.get("api") != "0.7":
+            raise Failure("unsupported_api", "请使用提供 API 0.7 的 GSH Studio")
+
+    def read(self, op, **params):
+        # A retry always carries the original session. Never attach to a replacement.
+        for delay in (0, .12, .3, .6):
+            timeout = 90 if op in ("see","ocr") else 5
+            if self.deadline is not None:
+                timeout = min(timeout, self.deadline - time.monotonic() - delay)
+                if timeout <= 0:
+                    raise Failure("deadline", "观察时限已到")
+            if delay:
+                time.sleep(delay)
+            try:
+                result = request(self.path, op, self.session, params, timeout)
+                if op == "status" and self.session is not None and result["session"] != self.session:
+                    raise Failure("session_changed", "窗口会话已更换，已停止读取")
+                return result
+            except (FileNotFoundError, ConnectionRefusedError):
+                error = Failure("offline","GSH 未连接。请通过 vision connect 指定应用或窗口，或在 Studio 手动共享。")
+            except (ConnectionResetError, BrokenPipeError):
+                error = Failure("interrupted","连接意外中断")
+            except socket.timeout:
+                raise Failure("deadline" if self.deadline else "read_timeout","读取超时")
+            except Failure as exc:
+                if exc.code not in {"busy","interrupted","suspended"}:
+                    raise
+                error = exc
+            if self.session is None or op in ("subscribe","unsubscribe","image") and error.code!="busy":
+                break
+        raise error
+
+    def sample(self, text=False, fresh=False):
+        params = dict(fast=self.args.fast)
+        if text:
+            params["fresh"] = fresh
+            if getattr(self.args,"rect",None) is not None:
+                params["rect"] = self.args.rect
+        else:
+            params["readOnly"] = self.args.op != "see"
+        view = self.read("ocr" if text else "see", **params)
+        if "mode" in view:
+            view["recognition"] = view.pop("mode")
+        view.setdefault("source", "ocr")
+        if view.get("stale"):
+            raise Failure("unstable", "识别期间画面在变化，未确认稳定结果")
+        return view
+
+    def observe(self):
+        args = self.args
+        for retry in range(3):
+            try:
+                if args.op == "ocr":
+                    return self.sample(True, args.fresh)
+                first = self.sample()
+                if not args.with_ocr or first["source"] == "ocr":
+                    return first
+                # Compare content generations and control values on both sides of fresh OCR.
+                words = self.sample(True, True)
+                last = self.sample()
+                version = first.get("content")
+                if version is None:
+                    raise Failure("update_required","联合观察需要 Studio 0.7.1")
+                if (version != words.get("content") or version != last.get("content")
+                        or first["source"] != last["source"]
+                        or first["complete"] != last["complete"]
+                        or controls(first) != controls(last)):
+                    raise Failure("unstable", "控件或画面在联合观察期间变化")
+                last["consistency"] = "bracketed"
+                last["ocrFrame"] = words["frame"]
+                last["ocrComplete"] = words.get("complete")
+                last["extraText"] = extra_text(last, words, args.detail)
+                return last
+            except Failure as error:
+                if error.code != "unstable" or retry == 2:
+                    raise
+                time.sleep(.075 * (retry+1))
+
+    def watch(self):
+        args = self.args
+        self.deadline = time.monotonic() + args.seconds
+        before = None
+        cursor = self.state["seq"]
+        pixels = False
+        region = None
+        pending = False
+        last_check = 0
+        transitions = []
+        skipped = 0
+        while time.monotonic() < self.deadline:
+            try:
+                if not args.pixels and before is None:
+                    before = self.sample(args.text)
+                    if before["source"] == "ocr" and before.get("complete") is False:
+                        return dict(change="inconclusive",reason="partial_ocr")
+                    if before["source"] == "ax" and not before.get("complete"):
+                        return dict(change="inconclusive",reason="partial_controls",hint="watch --text")
+                    cursor = before.get("seq", cursor)
+                    last_check = time.monotonic()
+                time.sleep(min(.12, max(0,self.deadline-time.monotonic())))
+                batch = self.read("events", since=cursor)
+                if batch["gap"]:
+                    return dict(change="gap", reason="event_overflow")
+                cursor = batch["seq"]
+                for event in batch["events"]:
+                    if event["kind"] in ("capture.suspended","capture.resumed"):
+                        return dict(change="gap", reason="capture_paused")
+                    if event["kind"] == "lab.state" and not args.text and not args.pixels:
+                        transitions.append([event["from"],event["to"]])
+                        pending = True
+                    if event["kind"] == "change":
+                        pixels = pending = True
+                        region = merge(region,event.get("pixels"))
+                        if args.pixels:
+                            return dict(change="pixels",frame=event["frame"],pixels=region)
+                now = time.monotonic()
+                if args.pixels or (not pending and now-last_check < 1):
+                    continue
+                if before["source"] == "ocr" and (not pending or now-last_check < .24):
+                    continue
+                last_check = now
+                after = self.sample(args.text)
+                pending = False
+                if after["source"] != before["source"]:
+                    return dict(change="gap",reason="source_changed")
+                if after["source"] == "ocr" and after.get("complete") is False:
+                    return dict(change="inconclusive",reason="partial_ocr")
+                if after["source"] == "ax" and not after.get("complete"):
+                    return dict(change="inconclusive",reason="partial_controls",hint="watch --text")
+                delta = difference(before, after)
+                if delta or transitions:
+                    result = dict(change="semantic",source=before["source"],diff=delta,
+                                  revision=after["revision"])
+                    if region:
+                        result["pixels"] = region
+                    if transitions:
+                        result["transitions"] = transitions
+                    if skipped:
+                        result["skipped"] = skipped
+                    if after["source"] == "ocr":
+                        result["evidence"] = "ocr"
+                    else:
+                        result["complete"] = before["complete"] and after["complete"]
+                    return result
+            except Failure as error:
+                if error.code == "deadline":
+                    if pending:
+                        skipped += 1
+                    break
+                if error.code not in {"busy","unstable","suspended"}:
+                    raise
+                skipped += 1
+                pending = True
+                time.sleep(min(.1,max(0,self.deadline-time.monotonic())))
+        if transitions:
+            return dict(change="semantic",source="lab",transitions=transitions,finalConfirmed=False)
+        if skipped or (not args.pixels and before is None):
+            return dict(change="inconclusive",pixelsChanged=pixels,skipped=skipped)
+        return dict(change="timeout",pixelsChanged=pixels)
+
+
+def merge(a,b):
+    if not a or not b:
+        return a or b
+    x,y = min(a[0],b[0]),min(a[1],b[1])
+    return [x,y,max(a[0]+a[2],b[0]+b[2])-x,max(a[1]+a[3],b[1]+b[3])-y]
+
+
+def controls(view):
+    keys = ("role","name","value","enabled","identifier","bounds")
+    return [{k:item[k] for k in keys if k in item} for item in view["items"]]
+
+
+def extra_text(view, words, detail):
+    def key(text):
+        return " ".join(str(text).split()).casefold()
+    counts = Counter(key(item[k]) for item in view["items"] for k in ("name","value") if k in item)
+    extra = []
+    for item in words["items"]:
+        label = key(item["text"])
+        if counts[label] > 0:
+            counts[label] -= 1
+        else:
+            extra.append(item if detail else item["text"])
+    return extra
+
+
+def difference(before, after):
+    if before["source"] == "ocr":
+        def by_text(view):
+            result = defaultdict(list)
+            for row in view["items"]:
+                result[row["text"]].append(round(row["confidence"],3))
+            return result
+        old,new = by_text(before),by_text(after)
+        return [{op:name,"confidence":conf} for op,a,b in
+                (("removed",old,new),("added",new,old)) for name in a
+                for conf in a[name][len(b.get(name,[])):]]
+    def group(view):
+        rows = defaultdict(list)
+        for item in controls(view):
+            role = item["role"]
+            label = "status" if role=="status" else item.get("identifier") or item.get("name","")
+            rows[(role,label)].append({k:v for k,v in item.items() if k!="bounds"})
+        return rows
+    old,new = group(before),group(after)
+    output = []
+    for key in sorted(set(old)|set(new)):
+        left,right = old[key],new[key]
+        if left == right:
+            continue
+        role,label = key
+        if len(left)==len(right)==1:
+            for field in ("name","value","enabled"):
+                a,b = left[0].get(field),right[0].get(field)
+                if a!=b:
+                    output.append(dict(role=role,target=label,field=field,before=a,after=b))
+        else:
+            # Duplicates lack reliable per-element identity. Compare multisets.
+            for op,a,b in (("removed",left,right),("added",right,left)):
+                remaining = list(b)
+                for item in a:
+                    if item in remaining:
+                        remaining.remove(item)
+                    else:
+                        output.append({op:item})
+    return output
+
+
+def run():
+    parser = argparse.ArgumentParser(description="只读访问 GSH Studio 1.1.2 共享的单个窗口")
+    commands = parser.add_subparsers(dest="op", required=True)
+    for op, hint in [("status","检查会话与模式"),("windows","整屏窗口列表，按前后排列"),("see","读取控件，可用 --with-ocr 补充可见文字"),
+                     ("ocr","识别画面文字"),("watch","等待控件或文字改变，忽略单纯像素变化")]:
+        p = commands.add_parser(op, help=hint)
+        p.add_argument("--session", help="要求与上一次读取相同的会话")
+        if op != "status":
+            p.add_argument("--fast", action="store_true", help="快速英文识别")
+        if op in ("see","ocr"):
+            p.add_argument("--detail", action="store_true", help="保留坐标、识别置信度等字段")
+        if op == "see":
+            p.add_argument("--with-ocr", action="store_true", help="两次控件读取之间识别画面并去重")
+        if op == "ocr":
+            p.add_argument("--rect", type=float, nargs=4, metavar=("X","Y","W","H"),
+                           help="左上角原点，归一化到 0 至 1")
+            p.add_argument("--fresh", action="store_true", help="跳过文字缓存")
+        if op == "watch":
+            p.add_argument("--seconds", type=int, default=10, help="等待 1 到 60 秒")
+            mode = p.add_mutually_exclusive_group()
+            mode.add_argument("--text", action="store_true", help="比较 OCR 文字")
+            mode.add_argument("--pixels", action="store_true", help="首次像素变化立即返回")
+    p=commands.add_parser("image",help="读取当前或指定版本的 PNG")
+
+    p.add_argument("--subscription")
+    p.add_argument("--wait",type=float,default=0,help="最多等几秒取图，仅用于 first 订阅，0 至 60")
+    p.add_argument("--version")
+    p.add_argument("--rect",type=float,nargs=4,metavar=("X","Y","W","H"))
+    p.add_argument("--max-edge",dest="maxEdge",type=int,default=0)
+    p=commands.add_parser("subscribe",help="订阅像素变化，first 保留首次变化图像，events 持续记录事件")
+    p.add_argument("--policy",choices=("first","events"),default="first")
+    p.add_argument("--ttl",type=int,default=30,help="从订阅开始计时，1 到 300 秒")
+    p.add_argument("--min-delta",dest="minDelta",type=int,default=1,help="触发所需的最小单通道差，1 到 255，默认 1")
+    p.add_argument("--hz",type=float,default=0,help="events 通知频率上限，0 不合并")
+    p.add_argument("--rect",type=float,nargs=4,metavar=("X","Y","W","H"))
+    p=commands.add_parser("next",help="读取变化游标和保留状态")
+    p.add_argument("subscription")
+    p.add_argument("--since",type=int,default=0)
+    commands.add_parser("unsubscribe",help="只释放指定订阅").add_argument("subscription")
+    for op in ("image","subscribe","next","unsubscribe"):
+        commands.choices[op].add_argument("--session",help="必须与首次查询的会话一致")
+    args = parser.parse_args()
+    if args.op == "watch" and not 1 <= args.seconds <= 60:
+        parser.error("等待时长应为 1 到 60 秒")
+    reader = Reader(args)
+    if args.op in ("image","subscribe","next","unsubscribe"):
+        if "vision.v1" not in reader.state.get("features",[]):
+            raise Failure("update_required","请使用 GSH Studio 1.1.2")
+        opts={k:v for k,v in vars(args).items() if k not in ("op","session") and v is not None}
+        wait=opts.pop("wait",0)
+        if wait:
+            if not (0<wait<=60 and opts.get("subscription")):
+                parser.error("--wait 需要 --subscription 和 0 至 60 秒的超时")
+            reader.deadline=time.monotonic()+wait
+            while True:
+                data=reader.read("next",subscription=opts["subscription"])
+                if data["policy"]!="first":raise Failure("metadata_only","events 没有保留图片")
+                if data["state"]=="ready":break
+                time.sleep(.03)
+            reader.deadline=None
+        return dict(reader.read(args.op,**opts),**reader.base)
+    if args.op == "windows":return dict(reader.read("windows"),**reader.base)
+    if args.op == "status":
+        s = reader.state
+        return dict(reader.base,desktop=s.get("desktop",False),windowControl=s.get("windowControl",False),api=s["api"],release=s.get("release"),build=s.get("build"),backgroundPointer=s.get("backgroundPointer"),features=s.get("features",[]),frame=s["frame"],size=s["size"],active=s["active"],
+                    axTrusted=s["axTrusted"],exercise=s.get("exercise",False),readOnly=True,suspended=s.get("suspended",False))
+    if args.op == "watch":
+        return dict(reader.watch(),**reader.base)
+    result = reader.observe()
+    if not args.detail:
+        if result["source"] == "ocr":
+            result["items"] = [item["text"] for item in result["items"]]
+        else:
+            result["items"] = [{k:v for k,v in item.items() if k in ("name","role","value","enabled","ref")}
+                               for item in result["items"]]
+        for k in ("seq","content","pixels","ageMs","recognition"):
+            result.pop(k,None)
+        if not result.get("reason"):
+            result.pop("reason",None)
+    return dict(result, **reader.base)
+
+
+def fail(code, message):
+    print(json.dumps(dict(error=code,message=message),ensure_ascii=False),file=sys.stderr)
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(run(), ensure_ascii=False, separators=(",",":")))
+    except Failure as error:
+        fail(error.code,str(error))
+    except PermissionError as error:
+        fail("permission_denied",str(error))
+    except (ValueError,KeyError,TypeError) as error:
+        fail("invalid_response",str(error))
+    except (OSError,subprocess.SubprocessError) as error:
+        fail("transport_error",str(error))

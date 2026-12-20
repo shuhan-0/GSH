@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+*.pyc
+node_modules/
+build/
+GSH/Windows/target/
+work/
+*.app/
+*.tgz
+DSH/visual-context/gsh-views
+DSH/visual-context/gsh-sketch

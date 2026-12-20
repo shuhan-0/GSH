@@ -1,0 +1,21 @@
+{
+  "gsh": 1,
+  "name": "nuget",
+  "version": "1.0.0",
+  "presets": {
+    "find": {
+      "description": "Search NuGet for the requested package and wait for its results",
+      "params": {"query":"string"},
+      "offer": {
+        "when": {"role":"AXDocument","name":"NuGet Gallery | Home"},
+        "args": {"query":"$literal"}
+      },
+      "context": "For a NuGet package lookup, the search preset fills the field and clicks Search in one action.",
+      "steps": [
+        {"op":"call","preset":"core@1.0.0/search","args":{
+          "field":"Enter packages to search","button":"Search","value":"$query","result":"$query"
+        }}
+      ]
+    }
+  }
+}

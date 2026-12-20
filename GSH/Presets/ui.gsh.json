@@ -1,0 +1,33 @@
+{
+  "gsh": 1,
+  "name": "ui",
+  "version": "1.0.0",
+  "presets": {
+    "submit": {
+      "description": "Set a named field and press a named button. Choose the role, names and value yourself.",
+      "params": {"role":"string","field":"string","value":"string","button":"string"},
+      "steps": [
+        {"op":"set","role":"$role","name":"$field","text":"$value"},
+        {"op":"press","role":"AXButton","name":"$button","ms":2000}
+      ]
+    },
+    "search": {
+      "description": "Submit a query and wait for a visible result matching your role and substring.",
+      "params": {"role":"string","field":"string","value":"string","button":"string","resultRole":"string","contains":"string"},
+      "steps": [
+        {"op":"call","preset":"ui@1.0.0/submit","args":{"role":"$role","field":"$field","value":"$value","button":"$button"}},
+        {"op":"wait","role":"$resultRole","contains":"$contains","as":"result","ms":6000,"stableMs":120}
+      ]
+    },
+    "rows": {
+      "description": "Read visible table rows in display order. Returns cells together, up to limit rows.",
+      "params": {"limit":"integer"},
+      "steps": [{"op":"read","mode":"rows","limit":"$limit","as":"table"}]
+    },
+    "inside": {
+      "description": "Collect visible labels of a role inside a unique container named by substring.",
+      "params": {"parentRole":"string","parentText":"string","role":"string"},
+      "steps": [{"op":"read","within":{"role":"$parentRole","contains":"$parentText"},"role":"$role","as":"matches"}]
+    }
+  }
+}

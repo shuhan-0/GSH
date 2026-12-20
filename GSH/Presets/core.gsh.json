@@ -1,0 +1,33 @@
+{
+  "gsh": 1,
+  "name": "core",
+  "version": "1.0.0",
+  "presets": {
+    "submit": {
+      "description": "Fill the named text field and press the named button",
+      "params": {"field":"string","value":"string","button":"string"},
+      "steps": [
+        {"op":"set","role":"AXTextField","name":"$field","text":"$value"},
+        {"op":"press","role":"AXButton","name":"$button","ms":1500}
+      ]
+    },
+    "search": {
+      "description": "Submit a search and capture the matching results page title",
+      "params": {"field":"string","value":"string","button":"string","result":"string"},
+      "steps": [
+        {"op":"call","preset":"core@1.0.0/submit","args":{"field":"$field","value":"$value","button":"$button"}},
+        {"op":"wait","role":"AXDocument","contains":"$result","as":"results","ms":6000,"stableMs":120}
+      ]
+    },
+    "scroll": {
+      "description": "Scroll over a point, negative delta scrolls down",
+      "params": {"x":"integer","y":"integer","delta":"integer"},
+      "steps": [["scroll","$x","$y","$delta"]]
+    },
+    "drag": {
+      "description": "Drag between two points over a specified duration in milliseconds",
+      "params": {"x":"integer","y":"integer","toX":"integer","toY":"integer","ms":"integer"},
+      "steps": [["drag","$x","$y","$toX","$toY","$ms"]]
+    }
+  }
+}

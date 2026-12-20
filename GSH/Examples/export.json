@@ -1,0 +1,9 @@
+[
+  {"op":"press","name":"Reset"},
+  {"op":"set","name":"Filename","text":"GSH Demo"},
+  {"op":"press","name":"Start","require":{"state":"READY"}},
+  {"op":"race","timeout":8,"cases":[
+    {"state":"BLOCKED","then":[{"op":"halt"}]},
+    {"state":"DONE","then":[{"op":"verify","element":"Filename"}]}
+  ]}
+]

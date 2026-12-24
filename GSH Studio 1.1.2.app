@@ -1,0 +1,1 @@
+build/release/GSH Studio.app

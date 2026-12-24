@@ -1,0 +1,51 @@
+# GSH · 图形 Shell
+
+GSH 让模型在后台观察指定窗口、发送操作并读取结果。本地 MCP 提供统一的三个工具：`vision`、`screen` 和 `gsh`，可独立于 DSH 运行。macOS 使用 ScreenCaptureKit 和 Metal，Windows 使用纯 Rust 原生程序（Windows Graphics Capture、D3D11、UI Automation）。
+
+## 直接安装给 AI
+
+**[下载工具包](https://github.com/shuhan-0/GSH/releases/latest) · [给 AI 的安装与调用说明](GSH/Docs/Install.md) · [精简反馈与等待](GSH/Docs/Context.md)**
+
+选择 Windows x64 或 macOS Apple Silicon 的 ZIP。工具包需要 Node.js 22+，无需安装模型、推理服务、.NET 或训练框架。
+
+| 我想让模型做什么 | 入口 |
+| --- | --- |
+| 列出窗口、连接目标或临时浏览器、看图、读取控件与紧凑上下文 | `vision`（`windows`、`connect`、`browser`、`view`、`elements`、`context`、`wait`、`recall`、`disconnect`） |
+| 按截图像素点击、拖动、输入、按键或滚动 | `screen`（`{}` 看图，`x,y` 为截图像素，`dy > 0` 向下滚动，`text`/`replace`/`key`/`toX,toY`） |
+| 按控件引用或唯一名称操作、批量执行与读取表格 | `gsh`（`press`、`set`、`check`、`reveal`、`center`、`wait`、`read`、`run`） |
+
+普通 MCP 客户端可以用 `feedback:"context"` 获取精简控件，用 `until` 在本机等到多个条件之一成立。完整观察暂存在当前连接（保留最近 64 个快照），需要时用 `vision recall` 取回。可通过 MCP 初始化返回的 `serverInfo.version` 核对实际版本。
+
+操作窗口会把窗口内容交给当前模型。用完调用 `vision {"action":"disconnect"}`。不同应用的后台输入支持程度不同，尤其要注意会自行切换到前台的新标签页和弹窗。
+
+## Windows 构建与 MCP
+
+在项目根目录执行 `./build.ps1`（已有 Cargo 缓存时可加 `-Offline`），纯 Rust 编译 `gsh-windows.exe` 与 `gsh-mcp.exe` 并输出便携包 `build/windows/GSH-Windows.zip`（**零 Node.js、零 .NET 运行时依赖**）。解压后在客户端添加 STDIO 服务：
+
+```powershell
+codex mcp add gsh -- (Resolve-Path .\build\windows\gsh-mcp.exe).Path
+```
+
+连接示例：`vision {"action":"connect","app":"notepad"}`。访问公开网站时，`vision {"action":"browser","url":"https://www.nuget.org/"}` 会新建独立临时浏览器窗口，在完全遮挡下仍可绘制和通过私有管道输入。默认在同一后台页面继续导航，`fresh:true` 新建临时配置；`vision {"action":"disconnect"}` 会一并关闭临时浏览器。详见 [Windows 使用说明](GSH/Docs/Windows.md)。
+
+## Windows 本地桌面助手（GSH-Local）
+
+双击 `build/GSH-Local/GSH-Local.exe` 或 [GSH-Local.cmd](GSH-Local.cmd) 打开独立的纯 Rust Win32 原生窗口（不依赖 WebView2、**零 Node.js、零 Codex、纯本地离线**）。`GSH-Local.exe` 直接进程内嵌入纯 Rust 本地编排引擎（`GSH/Local/engine-rs`）与纯 Rust 窗口工具核心（`GSH/core-rs`），运行时仅附带 `gsh-windows.exe` 与精简 4 槽位 KV 原生推理内核 `gsh-live.exe`（`live-v3`，llama.cpp Vulkan）。模型权重单独放在 `build/models`。详见 [GSH-Local 使用说明](GSH/Local/README.md)。
+
+核心特性：4 槽位 KV 复用与视觉纸带旧图摘除（`PruneImages`）、懒升级多步蜂后/工蜂协作、后台实时画面推测预填充、运行中实时插话（Live Steering）、原生 16 kHz 语音输入（`Ctrl+M`）、点击穿透屏幕标注沟通（`annotate`），以及 Markdown 渲染、划选复制（`Ctrl+C`）和步骤截图翻页预览。
+
+构建时先运行 `./build.ps1`，再准备好 llama.cpp b13368 Vulkan DLL 与 LLVM-MinGW `clang++.exe`，运行 `./GSH/Local/build.ps1`。生成的便携 ZIP 在 `build/GSH-Local-win-x64.zip`。运行 `./check.ps1` 执行全套 Rust（4 个 crate）与 DSH 单元测试，加 `-Live` 执行实机窗口与浏览器集成测试。
+
+## macOS 与 DSH
+
+GSH Studio 1.1.2 通过 ScreenCaptureKit 和 Metal 观察 macOS 窗口或屏幕。DSH 插件 0.7.18 在模型请求前附入更新画面。macOS 原生直连需要 macOS 15.2 以上及屏幕录制、辅助功能权限。
+
+运行 `bash check.sh` 检查套件，`bash build.sh` 生成 `build/release/`（包含 `GSH Studio.app`、DSH 插件压缩包、MCP 工具 ZIP 与 `skills/gsh`）。运行 `bash GSH/verify.sh "build/release/GSH Studio.app" --headless` 检查签名、Metal 与协议。
+
+## 使用边界
+
+后台事件已派发只说明发送完成，仍需要目标控件接受输入。详见 [后台键盘](GSH/Docs/Hand.md#后台键盘)。
+
+- [模型使用说明](DSH/skills/gsh/SKILL.md) · [参数参考](DSH/skills/gsh/REFERENCE.md)
+- [应用与命令行](GSH/README.md) · [架构设计](GSH/DESIGN.md)
+- [监听器和 PTC 验证](GSH/Docs/Stream-PTC.md) · [多行为接力](GSH/Docs/Cooperation.md)

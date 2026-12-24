@@ -1,0 +1,779 @@
+//! Gemma-4 canonical tool-call parser, JSON fallback, natural alias normalization,
+//! schema coercion, and prompt escaping (1:1 parity with GSH/Local/live.mjs).
+use serde_json::{Map, Number, Value};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedCall {
+    pub name: String,
+    pub args: Map<String, Value>,
+}
+
+/// Prevent untrusted observations/prompts from breaking Gemma-4 `<|...|>` delimiters.
+pub fn literal(s: &str) -> String {
+    s.replace("<|", "＜|").replace("|>", "|＞")
+}
+
+/// Close an interrupted Gemma-4 `<|channel>thought` or `<|tool_call>` block cleanly.
+pub fn close_open_tag(open_tag: &str) -> &'static str {
+    match open_tag {
+        "think" => "\n<channel|>\n",
+        "call" => "<tool_call|>\n",
+        _ => "",
+    }
+}
+
+struct Cursor<'a> {
+    s: &'a str,
+    i: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn rest(&self) -> &'a str {
+        &self.s[self.i..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(c) = self.peek() {
+            if c.is_whitespace() {
+                self.i += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.rest().starts_with("<|\"|>") {
+            self.i += 5;
+            let Some(rel) = self.rest().find("<|\"|>") else {
+                return Err("Unterminated Gemma string literal.".into());
+            };
+            let val = self.rest()[..rel].to_string();
+            self.i += rel + 5;
+            return Ok(val);
+        }
+        if self.peek() == Some('"') {
+            self.i += 1;
+            let mut out = String::new();
+            while let Some(ch) = self.peek() {
+                if ch == '\\' {
+                    self.i += 1;
+                    let Some(esc) = self.peek() else {
+                        return Err("Unterminated quoted string.".into());
+                    };
+                    self.i += esc.len_utf8();
+                    if esc == 'u' {
+                        let rest = self.rest();
+                        if rest.len() >= 4 && rest.as_bytes()[..4].iter().all(|b| b.is_ascii_hexdigit()) {
+                            let hex = &rest[..4];
+                            if let Ok(code) = u16::from_str_radix(hex, 16) {
+                                self.i += 4;
+                                // Handle UTF-16 surrogate pair if followed by \uXXXX.
+                                if (0xD800..=0xDBFF).contains(&code)
+                                    && self.rest().starts_with("\\u")
+                                    && self.rest().len() >= 6
+                                    && self.rest().as_bytes()[2..6].iter().all(|b| b.is_ascii_hexdigit())
+                                {
+                                    if let Ok(low) = u16::from_str_radix(&self.rest()[2..6], 16) {
+                                        if (0xDC00..=0xDFFF).contains(&low) {
+                                            let cp = 0x10000
+                                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                            if let Some(c) = char::from_u32(cp) {
+                                                self.i += 6;
+                                                out.push(c);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(c) = char::from_u32(code as u32) {
+                                    out.push(c);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        '\'' => out.push('\''),
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    }
+                    continue;
+                }
+                if ch == '"' {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                out.push(ch);
+                self.i += ch.len_utf8();
+            }
+            return Err("Unterminated quoted string.".into());
+        }
+        Err("Expected string.".into())
+    }
+
+    fn parse_value(&mut self) -> Result<Value, String> {
+        self.skip_ws();
+        if self.i >= self.s.len() {
+            return Err("Unexpected end of arguments.".into());
+        }
+        if self.rest().starts_with("<|\"|>") || self.peek() == Some('"') {
+            return Ok(Value::String(self.parse_string()?));
+        }
+        if self.peek() == Some('{') {
+            return Ok(Value::Object(self.parse_object()?));
+        }
+        if self.peek() == Some('[') {
+            return Ok(Value::Array(self.parse_array()?));
+        }
+        let start = self.i;
+        while let Some(c) = self.peek() {
+            if c == ',' || c == '}' || c == ']' || c.is_whitespace() {
+                break;
+            }
+            self.i += c.len_utf8();
+        }
+        let tok = &self.s[start..self.i];
+        match tok {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            "null" => Ok(Value::Null),
+            "" => Err("Invalid token in Gemma call.".into()),
+            _ => {
+                if let Some(num) = parse_js_number(tok) {
+                    Ok(Value::Number(num))
+                } else {
+                    Ok(Value::String(tok.to_string()))
+                }
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<Vec<Value>, String> {
+        self.i += 1; // '['
+        let mut arr = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.i += 1;
+            return Ok(arr);
+        }
+        loop {
+            arr.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.i += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(']') {
+                        self.i += 1;
+                        return Ok(arr);
+                    }
+                }
+                Some(']') => {
+                    self.i += 1;
+                    return Ok(arr);
+                }
+                _ => return Err("Expected , or ] in array.".into()),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<Map<String, Value>, String> {
+        self.i += 1; // '{'
+        let mut obj = Map::new();
+        self.skip_ws();
+        if self.peek() == Some('}') {
+            self.i += 1;
+            return Ok(obj);
+        }
+        loop {
+            self.skip_ws();
+            let key = if self.rest().starts_with("<|\"|>") || self.peek() == Some('"') {
+                self.parse_string()?
+            } else {
+                let start = self.i;
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-' {
+                        self.i += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                self.s[start..self.i].to_string()
+            };
+            if key.is_empty() {
+                return Err("Expected argument key.".into());
+            }
+            self.skip_ws();
+            if self.peek() != Some(':') {
+                return Err(format!("Expected : after key {key}"));
+            }
+            self.i += 1;
+            let val = self.parse_value()?;
+            obj.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.i += 1;
+                    self.skip_ws();
+                    if self.peek() == Some('}') {
+                        self.i += 1;
+                        return Ok(obj);
+                    }
+                }
+                Some('}') => {
+                    self.i += 1;
+                    return Ok(obj);
+                }
+                _ => return Err("Expected , or } in object.".into()),
+            }
+        }
+    }
+}
+
+fn is_numeric_literal(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == int_start {
+        return false;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+fn parse_js_number(tok: &str) -> Option<Number> {
+    if !is_numeric_literal(tok) {
+        return None;
+    }
+    let clean = tok.strip_prefix('+').unwrap_or(tok);
+    if !clean.contains('.') && !clean.contains('e') && !clean.contains('E') {
+        if let Ok(iv) = clean.parse::<i64>() {
+            return Some(Number::from(iv));
+        }
+    }
+    let fv: f64 = clean.parse().ok()?;
+    if !fv.is_finite() {
+        return None;
+    }
+    if fv.fract() == 0.0 && fv >= (i64::MIN as f64) && fv <= (i64::MAX as f64) {
+        Some(Number::from(fv as i64))
+    } else {
+        Number::from_f64(fv)
+    }
+}
+
+/// Parse Gemma-4 canonical `call:NAME{k:<|"|>v<|"|>,n:1,arr:[...]}` or bare `call:NAME`.
+pub fn parse_gemma_call(body: &str) -> Result<Option<ParsedCall>, String> {
+    let s = body.trim();
+    let Some(rest) = s.strip_prefix("call:") else {
+        return Ok(None);
+    };
+    let name_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.' || *b == b'-')
+        .count();
+    if name_len == 0 {
+        return Ok(None);
+    }
+    let name = rest[..name_len].to_string();
+    let after_name = &rest[name_len..];
+    let after_ws = after_name.trim_start();
+    if after_ws.is_empty() {
+        return Ok(Some(ParsedCall { name, args: Map::new() }));
+    }
+    if !after_ws.starts_with('{') {
+        return Ok(None);
+    }
+    let mut cur = Cursor { s: after_ws, i: 0 };
+    let args = cur.parse_object()?;
+    cur.skip_ws();
+    if cur.i != cur.s.len() {
+        return Err("Trailing tokens in Gemma tool call.".into());
+    }
+    Ok(Some(ParsedCall { name, args }))
+}
+
+struct ResolvedTool {
+    tool: String,
+    field: Option<&'static str>,
+    op: Option<String>,
+}
+
+fn schema_enum(schema: &Value, field: &str) -> Vec<String> {
+    schema["properties"][field]["enum"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_tool(name: &str, tools: &HashMap<String, Value>) -> Result<ResolvedTool, String> {
+    if tools.contains_key(name) {
+        return Ok(ResolvedTool {
+            tool: name.to_string(),
+            field: None,
+            op: None,
+        });
+    }
+    let mut matches = Vec::new();
+    for (tool, field) in [("vision", "action"), ("gsh", "op")] {
+        if let Some(schema) = tools.get(tool) {
+            for op in schema_enum(schema, field) {
+                if name == op || name == format!("{tool}.{op}") {
+                    matches.push(ResolvedTool {
+                        tool: tool.to_string(),
+                        field: Some(field),
+                        op: Some(op),
+                    });
+                }
+            }
+        }
+    }
+    if matches.len() == 1 {
+        return Ok(matches.remove(0));
+    }
+    let mut names: Vec<&str> = tools.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    Err(format!("Unknown tool {name}. Available: {}", names.join(", ")))
+}
+
+fn gsh_op_alias(op: &str) -> Option<&'static str> {
+    match op {
+        "click" | "tap" | "push" => Some("press"),
+        "type" | "fill" | "input" | "write" => Some("set"),
+        "toggle" | "tick" => Some("check"),
+        _ => None,
+    }
+}
+
+fn coerce_int(v: &Value) -> Value {
+    const MAX_SAFE_INT: f64 = 9_007_199_254_740_991.0;
+    match v {
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                v.clone()
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() {
+                    let r = js_math_round(f);
+                    if r.abs() <= MAX_SAFE_INT {
+                        return Value::Number(Number::from(r as i64));
+                    }
+                }
+                v.clone()
+            } else {
+                v.clone()
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if is_plain_decimal(t) {
+                if let Ok(f) = t.parse::<f64>() {
+                    if f.is_finite() {
+                        let r = js_math_round(f);
+                        if r.abs() <= MAX_SAFE_INT {
+                            return Value::Number(Number::from(r as i64));
+                        }
+                    }
+                }
+            }
+            v.clone()
+        }
+        _ => v.clone(),
+    }
+}
+
+/// Match JS `Math.round` (ties toward +infinity) for parity with `live.mjs`.
+fn js_math_round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+fn is_plain_decimal(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
+        return false;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let fstart = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == fstart {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
+/// Parse a model tool call (Gemma-4 canonical or JSON fallback), apply alias normalization,
+/// and coerce scalar/array fields against the MCP JSON schema.
+pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCall, String> {
+    let trimmed = body.trim_start();
+    let (raw_name, mut args) = if trimmed.starts_with("call:") {
+        match parse_gemma_call(trimmed)? {
+            Some(c) => (c.name, c.args),
+            None => return Err("Expected call:NAME{...} or JSON tool call.".into()),
+        }
+    } else if trimmed.starts_with('{') {
+        let o: Value = serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
+        let name = o
+            .get("name")
+            .or_else(|| o.get("tool"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing tool name in JSON call.".to_string())?
+            .to_string();
+        let raw_args = o
+            .get("arguments")
+            .or_else(|| o.get("args"))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        let args_val = if let Value::String(s) = raw_args {
+            serde_json::from_str::<Value>(&s).map_err(|e| e.to_string())?
+        } else {
+            raw_args
+        };
+        let Value::Object(map) = args_val else {
+            return Err("Expected an argument object.".into());
+        };
+        (name, map)
+    } else {
+        return Err("Expected call:NAME{...} or JSON tool call.".into());
+    };
+
+    let mut target = resolve_tool(&raw_name, tools)?;
+
+    if let (Some(field), Some(op)) = (target.field, target.op.as_ref()) {
+        if let Some(schema) = tools.get(&target.tool) {
+            let valid_ops = schema_enum(schema, field);
+            if let Some(existing) = args.get(field).and_then(Value::as_str) {
+                if existing != op && valid_ops.iter().any(|v| v == existing) {
+                    return Err("Conflicting operation names".into());
+                }
+            }
+        }
+        args.insert(field.to_string(), Value::String(op.clone()));
+    }
+
+    let key = match target.tool.as_str() {
+        "vision" => Some("action"),
+        "gsh" => Some("op"),
+        _ => None,
+    };
+    if let Some(k) = key {
+        if let Some(val_str) = args.get(k).and_then(Value::as_str).map(str::to_owned) {
+            let valid = tools
+                .get(&target.tool)
+                .map(|s| schema_enum(s, k))
+                .unwrap_or_default();
+            if tools.contains_key(&val_str) && !valid.iter().any(|v| v == &val_str) {
+                target = ResolvedTool {
+                    tool: val_str,
+                    field: None,
+                    op: None,
+                };
+                args.remove(k);
+            }
+        }
+    }
+
+    if target.tool == "gsh" && !args.contains_key("op") {
+        if let Some(act) = args.get("action").and_then(Value::as_str).map(str::to_owned) {
+            let valid_ops = tools
+                .get("gsh")
+                .map(|s| schema_enum(s, "op"))
+                .unwrap_or_default();
+            if valid_ops.iter().any(|v| v == &act) || gsh_op_alias(&act).is_some() {
+                args.insert("op".into(), Value::String(act));
+                args.remove("action");
+            }
+        }
+    } else if target.tool == "vision" && !args.contains_key("action") {
+        if let Some(op) = args.get("op").and_then(Value::as_str).map(str::to_owned) {
+            let valid_actions = tools
+                .get("vision")
+                .map(|s| schema_enum(s, "action"))
+                .unwrap_or_default();
+            if valid_actions.iter().any(|v| v == &op) {
+                args.insert("action".into(), Value::String(op));
+                args.remove("op");
+            }
+        }
+    }
+
+    if target.tool == "gsh" {
+        if let Some(op) = args.get("op").and_then(Value::as_str) {
+            if let Some(mapped) = gsh_op_alias(op) {
+                args.insert("op".into(), Value::String(mapped.to_string()));
+            }
+        }
+        if args.get("op").and_then(Value::as_str) == Some("set") && !args.contains_key("text") {
+            if let Some(val) = args.remove("value") {
+                args.insert("text".into(), val);
+            }
+        }
+        if args.get("op").and_then(Value::as_str) == Some("check") {
+            if !args.contains_key("ref")
+                && !args.contains_key("role")
+                && (args.contains_key("name") || args.contains_key("contains"))
+            {
+                args.insert("role".into(), Value::String("AXCheckBox".into()));
+            }
+            if !args.contains_key("checked") {
+                args.insert("checked".into(), Value::Bool(true));
+            }
+        }
+    } else if target.tool == "screen" {
+        for (target_key, aliases) in [
+            ("x", &["fromX", "from_x", "startX", "start_x", "x1"][..]),
+            ("y", &["fromY", "from_y", "startY", "start_y", "y1"][..]),
+            ("toX", &["to_x", "endX", "end_x", "x2"][..]),
+            ("toY", &["to_y", "endY", "end_y", "y2"][..]),
+            ("durationMs", &["duration_ms", "duration"][..]),
+        ] {
+            if !args.contains_key(target_key) {
+                for alias in aliases {
+                    if let Some(v) = args.remove(*alias) {
+                        args.insert(target_key.into(), v);
+                        break;
+                    }
+                }
+            }
+            for alias in aliases {
+                args.remove(*alias);
+            }
+        }
+        if !args.contains_key("dy") {
+            let parse_scroll_val = |v: &Value| -> Option<i64> {
+                match v {
+                    Value::Bool(true) => Some(500),
+                    Value::Number(n) => n.as_f64().filter(|f| f.is_finite()).map(|f| js_math_round(f).abs() as i64),
+                    Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| js_math_round(f).abs() as i64),
+                    _ => None,
+                }
+            };
+            if let Some(v) = args.get("scroll_down").or_else(|| args.get("scrollDown")) {
+                if let Some(amt) = parse_scroll_val(v) {
+                    args.insert("dy".into(), Value::Number(Number::from(if amt == 0 { 500 } else { amt })));
+                }
+            } else if let Some(v) = args.get("scroll_up").or_else(|| args.get("scrollUp")) {
+                if let Some(amt) = parse_scroll_val(v) {
+                    args.insert("dy".into(), Value::Number(Number::from(-(if amt == 0 { 500 } else { amt }))));
+                }
+            }
+        }
+        if !args.contains_key("dy") {
+            let dir_hint = args
+                .get("direction")
+                .or_else(|| args.get("scroll_direction"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .or_else(|| {
+                    match args
+                        .get("action")
+                        .or_else(|| args.get("op"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("scroll_down" | "scrolldown" | "page_down") => Some("down".into()),
+                        Some("scroll_up" | "scrollup" | "page_up") => Some("up".into()),
+                        _ => None,
+                    }
+                });
+            let raw_dy = args
+                .get("deltaY")
+                .or_else(|| args.get("delta_y"))
+                .or_else(|| args.get("scrollY"))
+                .or_else(|| args.get("scroll_y"))
+                .or_else(|| args.get("scroll"))
+                .or_else(|| args.get("delta"))
+                .or_else(|| args.get("distance"))
+                .or_else(|| args.get("pixels"))
+                .or_else(|| args.get("scroll_amount"))
+                .cloned();
+            let mut set_from_raw = false;
+            if let Some(raw) = raw_dy {
+                let parsed_num = match &raw {
+                    Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+                    Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+                    _ => None,
+                };
+                if let Some(val) = parsed_num {
+                    let signed = match dir_hint.as_deref() {
+                        Some("up") => -val.abs(),
+                        Some("down") => val.abs(),
+                        _ => val,
+                    };
+                    let rounded = js_math_round(signed) as i64;
+                    if rounded != 0 {
+                        args.insert("dy".into(), Value::Number(Number::from(rounded)));
+                        set_from_raw = true;
+                    }
+                }
+            }
+            if !set_from_raw {
+                if let Some(dir) = dir_hint {
+                    let amt = args
+                        .get("amount")
+                        .or_else(|| args.get("distance"))
+                        .or_else(|| args.get("pixels"))
+                        .or_else(|| args.get("delta"))
+                        .and_then(|v| match v {
+                            Value::Number(n) => n.as_f64(),
+                            Value::String(s) => s.trim().parse::<f64>().ok(),
+                            _ => None,
+                        })
+                        .filter(|f| f.is_finite())
+                        .map(|f| js_math_round(f).abs() as i64)
+                        .unwrap_or(500);
+                    let amt = if amt == 0 { 500 } else { amt };
+                    if dir == "down" {
+                        args.insert("dy".into(), Value::Number(Number::from(amt)));
+                    } else if dir == "up" {
+                        args.insert("dy".into(), Value::Number(Number::from(-amt)));
+                    }
+                }
+            }
+        }
+        for extra in [
+            "action",
+            "op",
+            "direction",
+            "scroll_direction",
+            "amount",
+            "distance",
+            "pixels",
+            "delta",
+            "deltaY",
+            "delta_y",
+            "scrollY",
+            "scroll_y",
+            "scroll",
+            "scroll_amount",
+            "scroll_down",
+            "scrollDown",
+            "scroll_up",
+            "scrollUp",
+            "dx",
+            "unit",
+            "reason",
+            "drag",
+            "button",
+            "type",
+        ] {
+            args.remove(extra);
+        }
+    }
+
+    if let Some(schema) = tools.get(&target.tool) {
+        let props = &schema["properties"];
+        let keys: Vec<String> = args.keys().cloned().collect();
+        for k in keys {
+            let prop = &props[&k];
+            let ptype = prop["type"].as_str();
+            if ptype == Some("integer") {
+                if let Some(val) = args.get(&k) {
+                    let coerced = coerce_int(val);
+                    args.insert(k.clone(), coerced);
+                }
+            } else if ptype == Some("boolean") {
+                if let Some(s) = args.get(&k).and_then(Value::as_str) {
+                    let lower = s.trim().to_ascii_lowercase();
+                    if lower == "true" {
+                        args.insert(k.clone(), Value::Bool(true));
+                    } else if lower == "false" {
+                        args.insert(k.clone(), Value::Bool(false));
+                    }
+                }
+            } else if ptype == Some("array") {
+                if let Some(val) = args.get(&k) {
+                    if val.is_object() {
+                        let wrapped = Value::Array(vec![val.clone()]);
+                        args.insert(k.clone(), wrapped);
+                    }
+                }
+                if let Some(item_props) = prop["items"]["properties"].as_object() {
+                    if let Some(Value::Array(items)) = args.get_mut(&k) {
+                        for item in items.iter_mut() {
+                            if let Value::Object(obj) = item {
+                                let ikeys: Vec<String> = obj.keys().cloned().collect();
+                                for ik in ikeys {
+                                    if item_props
+                                        .get(&ik)
+                                        .and_then(|p| p["type"].as_str())
+                                        == Some("integer")
+                                    {
+                                        if let Some(iv) = obj.get(&ik) {
+                                            let c = coerce_int(iv);
+                                            obj.insert(ik, c);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ParsedCall {
+        name: target.tool,
+        args,
+    })
+}

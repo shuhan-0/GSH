@@ -1,0 +1,953 @@
+//! Native `gsh-windows.exe` discovery, stdio binary RPC framing (JSON header + raw PNG payload),
+//! and per-connection frame/crop/change-event tail state (1:1 parity with discovery/win32/tail/views).
+use crate::screen::{CoreError, FrameMeta};
+use serde_json::{json, Map, Value};
+use std::{
+    collections::HashMap,
+    env,
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Sender},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub fn helper_path(explicit_home: Option<&Path>) -> PathBuf {
+    let helper = "gsh-windows.exe";
+    if let Some(h) = explicit_home {
+        let p = h.join(helper);
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Ok(h) = env::var("GSH_HOME") {
+        let p = PathBuf::from(h).join(helper);
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join(helper);
+            if direct.is_file() {
+                return direct;
+            }
+            let rt = dir.join("runtime").join(helper);
+            if rt.is_file() {
+                return rt;
+            }
+        }
+    }
+    let cwd_direct = PathBuf::from(helper);
+    if cwd_direct.is_file() {
+        return cwd_direct;
+    }
+    let build_win = PathBuf::from("build").join("windows").join(helper);
+    if build_win.is_file() {
+        return build_win;
+    }
+    PathBuf::from(helper)
+}
+
+pub fn catalog(
+    helper: &Path,
+    window: Option<u64>,
+    cancel: &AtomicBool,
+) -> Result<Value, CoreError> {
+    let mut cmd = Command::new(helper);
+    cmd.arg("--catalog");
+    if let Some(w) = window {
+        if w > 0 && w <= u32::MAX as u64 {
+            cmd.arg(w.to_string());
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CoreError::new("helper_unavailable")
+        } else {
+            CoreError::new("catalog_unavailable")
+        }
+    })?;
+    let stdout = child.stdout.take();
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CoreError::new("aborted"));
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CoreError::new("catalog_unavailable"));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return Err(CoreError::new("catalog_unavailable")),
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(CoreError::new("catalog_unavailable"));
+    }
+    serde_json::from_slice(&out).map_err(|_| CoreError::new("catalog_unavailable"))
+}
+
+pub fn match_windows(windows: &[Value], args: &Value) -> Result<Vec<Value>, CoreError> {
+    let app_filter = match args.get("app") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(CoreError::new("invalid_app"));
+            };
+            Some(s.to_lowercase())
+        }
+    };
+    let want_win = args.get("window").and_then(Value::as_u64);
+    let want_pid = args.get("pid").and_then(Value::as_u64);
+
+    let matched = windows
+        .iter()
+        .filter(|w| {
+            let app_ok = match &app_filter {
+                None => true,
+                Some(name) => ["app", "appName", "bundleID"].iter().any(|k| {
+                    w[*k]
+                        .as_str()
+                        .is_some_and(|s| s.to_lowercase() == *name)
+                }),
+            };
+            let win_ok = want_win.is_none_or(|id| w["window"].as_u64() == Some(id));
+            let pid_ok = want_pid.is_none_or(|p| w["pid"].as_u64() == Some(p));
+            app_ok && win_ok && pid_ok
+        })
+        .cloned()
+        .collect();
+    Ok(matched)
+}
+
+#[derive(Clone, Debug)]
+pub struct SourceSpec {
+    pub display: Option<u64>,
+    pub window: Option<u64>,
+    pub pid: Option<u64>,
+    pub app: Option<String>,
+    pub spec: String,
+    pub label: String,
+}
+
+pub enum SourceChoice {
+    One(SourceSpec),
+    Multiple(Vec<Value>),
+}
+
+pub fn source_for(data: &Value, args: &Value) -> Result<SourceChoice, CoreError> {
+    if let Some(disp) = args.get("display").filter(|v| !v.is_null()) {
+        if args.get("window").is_some_and(|v| !v.is_null())
+            || args.get("pid").is_some_and(|v| !v.is_null())
+            || args.get("app").is_some_and(|v| !v.is_null())
+        {
+            return Err(CoreError::new("choose_one_source"));
+        }
+        let want_main = disp.as_str() == Some("main");
+        let disp_str = match disp {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let found = data["displays"].as_array().and_then(|arr| {
+            arr.iter().find(|d| {
+                if want_main {
+                    d["main"].as_bool() == Some(true)
+                } else {
+                    let ds = match &d["display"] {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    ds == disp_str
+                }
+            })
+        });
+        let Some(d) = found else {
+            return Err(CoreError::new("display_unavailable"));
+        };
+        let id = d["display"].as_u64().unwrap_or(0);
+        return Ok(SourceChoice::One(SourceSpec {
+            display: Some(id),
+            window: None,
+            pid: None,
+            app: None,
+            spec: format!("display:{id}"),
+            label: format!("整屏 {id}"),
+        }));
+    }
+
+    let list = data["windows"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let matches = match_windows(list, args)?;
+    if matches.is_empty() {
+        return Err(CoreError::new("window_unavailable"));
+    }
+    if matches.len() > 1 {
+        return Ok(SourceChoice::Multiple(matches));
+    }
+    let m = &matches[0];
+    let window = m["window"].as_u64().unwrap_or(0);
+    let pid = m["pid"].as_u64().unwrap_or(0);
+    let app = m["app"].as_str().unwrap_or("").to_string();
+    Ok(SourceChoice::One(SourceSpec {
+        display: None,
+        window: Some(window),
+        pid: Some(pid),
+        app: Some(app.clone()),
+        spec: format!("window:{window}:{pid}"),
+        label: format!("{app} 窗口 {window}"),
+    }))
+}
+
+pub fn window_at(data: &Value, norm_x: f64, norm_y: f64) -> Result<u64, CoreError> {
+    let disp = data["display"]
+        .as_array()
+        .ok_or_else(|| CoreError::new("no_window_at_point"))?;
+    if disp.len() != 4 {
+        return Err(CoreError::new("no_window_at_point"));
+    }
+    let l = disp[0].as_f64().unwrap_or(0.0);
+    let t = disp[1].as_f64().unwrap_or(0.0);
+    let w = disp[2].as_f64().unwrap_or(0.0);
+    let h = disp[3].as_f64().unwrap_or(0.0);
+    let gx = l + norm_x.clamp(0.0, 0.999_999) * w;
+    let gy = t + norm_y.clamp(0.0, 0.999_999) * h;
+    for win in data["windows"].as_array().into_iter().flatten() {
+        if win["onScreen"].as_bool() == Some(false) || win["onDisplay"].as_bool() == Some(false) {
+            continue;
+        }
+        let Some(b) = win["bounds"].as_array().filter(|a| a.len() == 4) else {
+            continue;
+        };
+        let (a, bb, c, d) = (
+            b[0].as_f64().unwrap_or(0.0),
+            b[1].as_f64().unwrap_or(0.0),
+            b[2].as_f64().unwrap_or(0.0),
+            b[3].as_f64().unwrap_or(0.0),
+        );
+        if gx >= a && gx < a + c && gy >= bb && gy < bb + d {
+            if let Some(id) = win["window"].as_u64() {
+                return Ok(id);
+            }
+        }
+    }
+    Err(CoreError::new("no_window_at_point"))
+}
+
+#[derive(Clone, Debug)]
+pub struct NativeReply {
+    pub json: Value,
+    pub png: Option<Vec<u8>>,
+}
+
+struct PendingNative {
+    tx: Sender<Result<NativeReply, CoreError>>,
+    expect_image: bool,
+}
+
+pub struct NativeChannel {
+    serial: AtomicU64,
+    closed: Arc<AtomicBool>,
+    pending: Arc<Mutex<HashMap<u64, PendingNative>>>,
+    stdin: Mutex<Option<ChildStdin>>,
+    child: Mutex<Option<Child>>,
+}
+
+impl NativeChannel {
+    pub fn launch(
+        helper: &Path,
+        token: &str,
+        spec: &str,
+        cancel: &AtomicBool,
+        on_exit: Option<Arc<dyn Fn() + Send + Sync>>,
+        job: Option<&crate::job::JobGroup>,
+    ) -> Result<Arc<Self>, CoreError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::new("aborted"));
+        }
+        let mut cmd = Command::new(helper);
+        cmd.args(["--dsh-share", "--isolated", &format!("--source={spec}")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if env::var("GSH_DEBUG").as_deref() == Ok("1") {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            });
+        // Minimal clean environment matching discovery.mjs
+        cmd.env_clear();
+        for key in ["SystemRoot", "TEMP", "TMP"] {
+            if let Some(v) = env::var_os(key) {
+                cmd.env(key, v);
+            }
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd.spawn().map_err(|_| CoreError::new("helper_unavailable"))?;
+        crate::job::assign_opt(job, &child);
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| CoreError::new("helper_unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CoreError::new("helper_unavailable"))?;
+
+        if stdin
+            .write_all(format!("{token}\n").as_bytes())
+            .and_then(|_| stdin.flush())
+            .is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CoreError::new("helper_failed"));
+        }
+
+        // Wait for initial `READY ...\n` line (up to 61s, interruptible via cancel).
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<BufReader<std::process::ChildStdout>, CoreError>>();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = ready_tx.send(Err(CoreError::new("window_selection_cancelled")));
+                }
+                Ok(_) => {
+                    if line.starts_with("READY ") {
+                        let _ = ready_tx.send(Ok(reader));
+                    } else if let Some(rest) = line.strip_prefix("ERROR ") {
+                        let _ = ready_tx.send(Err(CoreError::new(rest.trim())));
+                    } else {
+                        let _ = ready_tx.send(Err(CoreError::new("helper_failed")));
+                    }
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(61);
+        let mut reader = loop {
+            if cancel.load(Ordering::Relaxed) {
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CoreError::new("cancelled"));
+            }
+            match ready_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(Ok(r)) => break r,
+                Ok(Err(e)) => {
+                    drop(stdin);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        drop(stdin);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(CoreError::new("selection_timeout"));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    drop(stdin);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CoreError::new("window_selection_cancelled"));
+                }
+            }
+        };
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let pending: Arc<Mutex<HashMap<u64, PendingNative>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let closed_bg = Arc::clone(&closed);
+        let pending_bg = Arc::clone(&pending);
+
+        thread::spawn(move || {
+            let mut header_line = String::new();
+            let err_reason: String = loop {
+                header_line.clear();
+                match reader.read_line(&mut header_line) {
+                    Ok(0) | Err(_) => break "source_unavailable".into(),
+                    Ok(_) => {}
+                }
+                let Ok(header) = serde_json::from_str::<Value>(&header_line) else {
+                    break "source_unavailable".into();
+                };
+                let bytes_len = match header["result"].get("bytes") {
+                    None | Some(Value::Null) => 0usize,
+                    Some(v) => match v.as_u64() {
+                        Some(n) if n <= 64 * 1024 * 1024 => n as usize,
+                        _ => break "invalid_image".into(),
+                    },
+                };
+                let png = if bytes_len > 0 {
+                    let mut buf = vec![0u8; bytes_len];
+                    if reader.read_exact(&mut buf).is_err() {
+                        break "source_unavailable".into();
+                    }
+                    Some(buf)
+                } else {
+                    None
+                };
+                let id = header["id"].as_u64().unwrap_or(0);
+                let ok = header["ok"].as_bool() == Some(true);
+                let job = pending_bg.lock().unwrap().remove(&id);
+                if let Some(j) = job {
+                    if j.expect_image && ok {
+                        let valid_png = header["result"]["encoding"].as_str() == Some("png")
+                            && png
+                                .as_ref()
+                                .is_some_and(|b| b.len() >= 8 && &b[0..4] == b"\x89PNG");
+                        if !valid_png {
+                            let _ = j.tx.send(Err(CoreError::new("invalid_image")));
+                            break "invalid_image".into();
+                        }
+                    }
+                    let reply = if ok {
+                        Ok(NativeReply {
+                            json: header["result"].clone(),
+                            png,
+                        })
+                    } else {
+                        Err(CoreError::new(
+                            header["error"].as_str().unwrap_or("native_error"),
+                        ))
+                    };
+                    let _ = j.tx.send(reply);
+                }
+            };
+            closed_bg.store(true, Ordering::SeqCst);
+            let drained: Vec<_> = pending_bg.lock().unwrap().drain().map(|(_, p)| p).collect();
+            for p in drained {
+                let _ = p.tx.send(Err(CoreError::new(&err_reason)));
+            }
+            if let Some(cb) = on_exit {
+                cb();
+            }
+        });
+
+        Ok(Arc::new(Self {
+            serial: AtomicU64::new(0),
+            closed,
+            pending,
+            stdin: Mutex::new(Some(stdin)),
+            child: Mutex::new(Some(child)),
+        }))
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn call(&self, params: Value, cancel: &AtomicBool) -> Result<NativeReply, CoreError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::new("aborted"));
+        }
+        if self.is_closed() {
+            return Err(CoreError::new("source_unavailable"));
+        }
+        let id = self.serial.fetch_add(1, Ordering::Relaxed) + 1;
+        let expect_image = params["op"].as_str() == Some("image");
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap().insert(
+            id,
+            PendingNative {
+                tx,
+                expect_image,
+            },
+        );
+        let line = serde_json::to_string(&json!({ "id": id, "params": params }))
+            .map_err(|_| CoreError::new("invalid_json"))?;
+        let write_ok = {
+            let mut guard = self.stdin.lock().unwrap();
+            match guard.as_mut() {
+                Some(pipe) => pipe
+                    .write_all(line.as_bytes())
+                    .and_then(|_| pipe.write_all(b"\n"))
+                    .and_then(|_| pipe.flush()),
+                None => Err(std::io::Error::other("source_unavailable")),
+            }
+        };
+        if write_ok.is_err() {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(CoreError::new("source_unavailable"));
+        }
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(CoreError::new("aborted"));
+            }
+            if self.closed.load(Ordering::SeqCst) {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(CoreError::new("source_unavailable"));
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(res) => return res,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.pending.lock().unwrap().remove(&id);
+                    return Err(CoreError::new("source_unavailable"));
+                }
+            }
+        }
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        {
+            self.stdin.lock().unwrap().take();
+        }
+        let mut cg = self.child.lock().unwrap();
+        if let Some(mut child) = cg.take() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for NativeChannel {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CapturedFrame {
+    pub version: u64,
+    pub capture_epoch: u64,
+    pub image_id: String,
+    pub size: [f64; 2],
+    pub pixels: [f64; 4],
+    pub image_size: [u32; 2],
+    pub png: Vec<u8>,
+}
+
+impl CapturedFrame {
+    pub fn meta(&self) -> FrameMeta {
+        FrameMeta {
+            image_id: self.image_id.clone(),
+            size: self.size,
+            pixels: self.pixels,
+            image_size: self.image_size,
+        }
+    }
+}
+
+pub struct SampleOutput {
+    pub image_id: Option<String>,
+    pub size: Option<[f64; 2]>,
+    pub pixels: Option<[f64; 4]>,
+    pub image_size: Option<[u32; 2]>,
+    pub png: Option<Vec<u8>>,
+    pub overview: Option<Vec<u8>>,
+    pub unchanged: bool,
+    pub identical_to: Option<String>,
+}
+
+pub fn outside_crop(batch: &Value, since: u64, state: &Value, raw: &CapturedFrame) -> bool {
+    if raw.capture_epoch != state["captureEpoch"].as_u64().unwrap_or(u64::MAX) {
+        return false;
+    }
+    let Some(ss) = state["size"].as_array().filter(|a| a.len() == 2) else {
+        return false;
+    };
+    if ss[0].as_f64() != Some(raw.size[0]) || ss[1].as_f64() != Some(raw.size[1]) {
+        return false;
+    }
+    if batch["gap"].as_bool() != Some(false) {
+        return false;
+    }
+    let Some(events) = batch["events"].as_array() else {
+        return false;
+    };
+    let state_seq = state["seq"].as_u64().unwrap_or(0);
+    if batch["seq"].as_u64().unwrap_or(0) < state_seq {
+        return false;
+    }
+    let [l, t, w, h] = raw.pixels;
+    let mut cursor = since;
+    let mut version = None;
+    let mut content = None;
+    for e in events {
+        if cursor == state_seq {
+            break;
+        }
+        cursor += 1;
+        if e["seq"].as_u64() != Some(cursor) {
+            return false;
+        }
+        if e["kind"].as_str() != Some("change") {
+            continue;
+        }
+        let Some(p) = e["pixels"].as_array().filter(|a| a.len() == 4) else {
+            return false;
+        };
+        let (Some(x), Some(y), Some(pw), Some(ph)) = (
+            p[0].as_f64(),
+            p[1].as_f64(),
+            p[2].as_f64(),
+            p[3].as_f64(),
+        ) else {
+            return false;
+        };
+        if x < 0.0
+            || y < 0.0
+            || pw < 1.0
+            || ph < 1.0
+            || x + pw > raw.size[0]
+            || y + ph > raw.size[1]
+        {
+            return false;
+        }
+        if x < l + w && l < x + pw && y < t + h && t < y + ph {
+            return false;
+        }
+        version = e["version"].as_u64();
+        content = e.get("content").cloned();
+    }
+    cursor == state_seq
+        && version == state["vision"]["version"].as_u64()
+        && content.as_ref() == state.get("content")
+}
+
+pub struct TailState {
+    pub live: bool,
+    pub level: u8,
+    pub rect: Option<[f64; 4]>,
+    pub overview_pending: bool,
+    pub raw: Option<CapturedFrame>,
+    last_version: Option<u64>,
+    cursor: Option<u64>,
+    checks: u64,
+    reads: u64,
+    unchanged: u64,
+    outside: u64,
+    identical: u64,
+}
+
+impl Default for TailState {
+    fn default() -> Self {
+        Self {
+            live: true,
+            level: 2,
+            rect: None,
+            overview_pending: false,
+            raw: None,
+            last_version: None,
+            cursor: None,
+            checks: 0,
+            reads: 0,
+            unchanged: 0,
+            outside: 0,
+            identical: 0,
+        }
+    }
+}
+
+impl TailState {
+    pub fn status_json(&self) -> Value {
+        json!({
+            "live": self.live,
+            "level": self.level,
+            "rect": self.rect,
+            "overviewPending": self.overview_pending,
+            "remaining": Value::Null,
+            "stats": {
+                "checks": self.checks,
+                "reads": self.reads,
+                "unchanged": self.unchanged,
+                "outside": self.outside,
+                "identical": self.identical,
+            }
+        })
+    }
+
+    pub fn set_level(&mut self, value: u8) -> Result<(), CoreError> {
+        if value > 3 {
+            return Err(CoreError::new("invalid_level"));
+        }
+        if self.level != value {
+            self.level = value;
+            self.last_version = None;
+        }
+        Ok(())
+    }
+
+    pub fn set_crop(&mut self, rect: Option<[f64; 4]>, overview: bool) -> Result<(), CoreError> {
+        if let Some([x, y, w, h]) = rect {
+            if ![x, y, w, h].iter().all(|v| v.is_finite())
+                || x < 0.0
+                || y < 0.0
+                || w <= 0.0
+                || h <= 0.0
+                || x + w > 1.000_000_1
+                || y + h > 1.000_000_1
+            {
+                return Err(CoreError::new("invalid_crop"));
+            }
+        } else if overview {
+            return Err(CoreError::new("invalid_overview"));
+        }
+        self.rect = rect;
+        self.overview_pending = overview;
+        self.cursor = None;
+        self.raw = None;
+        self.last_version = None;
+        Ok(())
+    }
+
+    pub fn max_edge(&self) -> u32 {
+        match self.level {
+            1 => 512,
+            2 => 1024,
+            _ => 0,
+        }
+    }
+
+    pub fn sample(
+        &mut self,
+        channel: &NativeChannel,
+        session: &str,
+        refresh: bool,
+        cancel: &AtomicBool,
+    ) -> Result<SampleOutput, CoreError> {
+        if !self.live {
+            return Err(CoreError::new("binding_changed"));
+        }
+        self.checks += 1;
+        let st_reply = channel.call(json!({ "op": "status", "session": session }), cancel)?;
+        let state = &st_reply.json;
+        if state["session"].as_str() == Some(session) && state["suspended"].as_bool() == Some(true)
+        {
+            self.raw = None;
+            self.cursor = None;
+            self.last_version = None;
+            return Err(CoreError::new("suspended"));
+        }
+        let version = state["vision"]["version"].as_u64().filter(|&v| v > 0);
+        if state["session"].as_str() != Some(session)
+            || state["active"].as_bool() != Some(true)
+            || version.is_none()
+        {
+            self.live = false;
+            return Err(CoreError::new("source_unavailable"));
+        }
+        let version = version.unwrap();
+        let epoch = state["captureEpoch"].as_u64().unwrap_or(0);
+        let overview_wanted = self.overview_pending;
+        let comparable = !refresh
+            && self.last_version.is_some()
+            && !overview_wanted
+            && self.raw.as_ref().is_some_and(|r| r.capture_epoch == epoch);
+
+        if comparable && self.last_version == Some(version) {
+            self.unchanged += 1;
+            return Ok(SampleOutput {
+                image_id: self.raw.as_ref().map(|r| r.image_id.clone()),
+                size: None,
+                pixels: None,
+                image_size: None,
+                png: None,
+                overview: None,
+                unchanged: true,
+                identical_to: None,
+            });
+        }
+
+        let state_seq = state["seq"].as_u64();
+        if comparable && self.rect.is_some() {
+            if let (Some(cur), Some(sseq), Some(raw_ref)) = (self.cursor, state_seq, self.raw.as_ref())
+            {
+                if sseq > cur && sseq - cur <= 256 {
+                    if let Ok(batch) = channel.call(
+                        json!({ "op": "events", "session": session, "since": cur }),
+                        cancel,
+                    ) {
+                        if outside_crop(&batch.json, cur, state, raw_ref) {
+                            self.last_version = Some(version);
+                            self.cursor = state_seq;
+                            self.outside += 1;
+                            self.unchanged += 1;
+                            return Ok(SampleOutput {
+                                image_id: Some(raw_ref.image_id.clone()),
+                                size: None,
+                                pixels: None,
+                                image_size: None,
+                                png: None,
+                                overview: None,
+                                unchanged: true,
+                                identical_to: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        self.reads += 1;
+        let mut req = Map::new();
+        req.insert("op".into(), json!("image"));
+        req.insert("session".into(), json!(session));
+        req.insert("version".into(), json!(version));
+        req.insert("maxEdge".into(), json!(self.max_edge()));
+        req.insert("delivery".into(), json!("binary"));
+        if let Some(r) = self.rect {
+            req.insert("rect".into(), json!(r));
+        }
+        let img = channel.call(Value::Object(req), cancel)?;
+        let fjson = &img.json;
+        if fjson["session"].as_str() != Some(session)
+            || fjson["version"].as_u64() != Some(version)
+            || fjson["captureEpoch"].as_u64() != Some(epoch)
+        {
+            return Err(CoreError::new("frame_changed"));
+        }
+        let png = img.png.ok_or_else(|| CoreError::new("invalid_image"))?;
+
+        let mut overview = None;
+        if overview_wanted {
+            if let Ok(wide) = channel.call(
+                json!({ "op": "image", "session": session, "version": version, "maxEdge": 512, "delivery": "binary" }),
+                cancel,
+            ) {
+                if wide.json["session"].as_str() == Some(session)
+                    && wide.json["version"].as_u64() == Some(version)
+                    && wide.json["captureEpoch"].as_u64() == Some(epoch)
+                {
+                    overview = wide.png;
+                }
+            }
+        }
+
+        let size = parse_f64_2(&fjson["size"]).unwrap_or([0.0, 0.0]);
+        let pixels = parse_f64_4(&fjson["pixels"]).unwrap_or([0.0, 0.0, size[0], size[1]]);
+        let image_size = parse_u32_2(&fjson["imageSize"]).unwrap_or([0, 0]);
+        let image_id = fjson["imageID"].as_str().unwrap_or("").to_string();
+
+        if comparable {
+            if let Some(prev) = self.raw.as_ref() {
+                if prev.size == size
+                    && prev.pixels == pixels
+                    && prev.image_size == image_size
+                    && prev.png == png
+                {
+                    self.last_version = Some(version);
+                    self.cursor = state_seq;
+                    self.identical += 1;
+                    self.unchanged += 1;
+                    return Ok(SampleOutput {
+                        image_id: Some(prev.image_id.clone()),
+                        size: None,
+                        pixels: None,
+                        image_size: None,
+                        png: None,
+                        overview: None,
+                        unchanged: true,
+                        identical_to: None,
+                    });
+                }
+            }
+        }
+
+        let identical_to = self
+            .raw
+            .as_ref()
+            .filter(|prev| prev.capture_epoch == epoch && prev.png == png)
+            .map(|prev| prev.image_id.clone());
+
+        let captured = CapturedFrame {
+            version,
+            capture_epoch: epoch,
+            image_id: image_id.clone(),
+            size,
+            pixels,
+            image_size,
+            png: png.clone(),
+        };
+        self.raw = Some(captured);
+        self.overview_pending = false;
+        self.last_version = Some(version);
+        self.cursor = state_seq;
+
+        Ok(SampleOutput {
+            image_id: Some(image_id),
+            size: Some(size),
+            pixels: Some(pixels),
+            image_size: Some(image_size),
+            png: Some(png),
+            overview,
+            unchanged: false,
+            identical_to,
+        })
+    }
+}
+
+pub fn parse_f64_2(v: &Value) -> Option<[f64; 2]> {
+    let a = v.as_array()?;
+    if a.len() != 2 {
+        return None;
+    }
+    Some([a[0].as_f64()?, a[1].as_f64()?])
+}
+
+pub fn parse_f64_4(v: &Value) -> Option<[f64; 4]> {
+    let a = v.as_array()?;
+    if a.len() != 4 {
+        return None;
+    }
+    Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?, a[3].as_f64()?])
+}
+
+pub fn parse_u32_2(v: &Value) -> Option<[u32; 2]> {
+    let a = v.as_array()?;
+    if a.len() != 2 {
+        return None;
+    }
+    Some([a[0].as_u64()? as u32, a[1].as_u64()? as u32])
+}

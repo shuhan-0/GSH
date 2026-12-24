@@ -1,0 +1,24 @@
+[package]
+name = "gsh-local"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+gsh-local-engine = { path = "engine-rs" }
+png = "0.17"
+serde_json = "1"
+
+[dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus",
+    "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading",
+    "Win32_System_DataExchange", "Win32_System_Memory",
+    "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Controls", "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Ime",
+]
+
+[profile.release]
+strip = true

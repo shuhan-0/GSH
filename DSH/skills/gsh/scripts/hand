@@ -1,0 +1,148 @@
+#!/usr/bin/python3 -I
+"""Explicit GSH actions. One dispatch per invocation. The observation command stays read only."""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+import time
+import uuid
+
+eye = runpy.run_path(str(Path(__file__).resolve().with_name("gsh")))
+Failure = eye["Failure"]
+actions = ("press", "set", "scroll-to", "move", "click", "scroll", "key", "type", "flow")
+updates = ("flow-status", "flow-stop", "flow-patch", "flow-aim")
+
+
+def call(path, session, op, **params):
+    if op not in actions + updates + ("ax", "request", "hand-status", "release", "receipt"):
+        raise Failure("unsupported", op)
+    reply = eye["exchange"](path, op, session, params, 18)
+    if not reply.get("ok"):
+        message=reply.get("error","error")
+        code=message if message.isascii() and message.isidentifier() else "refused"
+        if "结果未知" in message: code="unknown"
+        if "会话" in message: code="session_changed"
+        hints={"scope_mismatch":"控制范围不一致。在已配对的 DSH 会话调用 vision control 指定 scope，无需再 hand request。",
+               "use_vision_control":"共享由 DSH 管理。用 vision control 返回的 client 和 session 调用 hand。",
+               "needs_foreground":"目标窗口已失去前台。需要后台操作时用 vision control scope=background 并选择 AX 控件。需要系统输入时重新请求 foreground。",
+               "display_required":"仅整屏共享支持窗口列表，单窗可直接用 vision control。"}
+        raise Failure(code,hints.get(code,message))
+    return reply["result"]
+
+
+def main():
+    parser=argparse.ArgumentParser(description="GSH 窗口操作。绑定 GSH_SESSION 和 GSH_CLIENT 或传同名选项。")
+    sub=parser.add_subparsers(dest="op",required=True)
+    sub.add_parser("controls",help="控件和 @引用，不回退到 OCR")
+    sub.add_parser("request",help="请求 Studio 授权，默认定向后台输入").add_argument(
+        "--scope",choices=["background","foreground"],default="background")
+    sub.add_parser("status",help="当前客户端的授权状态")
+    sub.add_parser("release",help="释放本客户端请求或授权")
+    sub.add_parser("receipt",help="按动作 ID 查回执").add_argument("action_id")
+    for name in updates:
+        p=sub.add_parser(name)
+        p.add_argument("action_id")
+        if name=="flow-aim":
+            p.add_argument("x",type=float)
+            p.add_argument("y",type=float)
+            p.add_argument("--step",type=int,required=True)
+            p.add_argument("--version",type=int,required=True)
+        if name=="flow-patch":
+            p.add_argument("--from",type=int,required=True)
+            p.add_argument("--version",type=int,required=True)
+            p.add_argument("steps",type=json.loads)
+    for name in actions:
+        p=sub.add_parser(name)
+        if name in ("flow","move","click","scroll"):
+            p.add_argument("--pointer-route",dest="pointerRoute",choices=("pid","local-pid","skylight"),help="后台指针路由实验，flow 的键盘仍走 PID")
+        if name=="flow":
+            p.add_argument("steps",type=json.loads,help="JSON 动作数组，窗口归一化坐标")
+        if name in ("press","set","scroll-to"):
+            p.add_argument("target",help="控件精确名称或 @引用")
+            p.add_argument("--role")
+        if name in ("type","set"):
+            p.add_argument("text")
+        if name=="scroll-to":
+            p.add_argument("fraction",type=float,help="可写滚动条位置，0 到 1")
+        if name=="key":
+            p.add_argument("key",help="return、cmd+a、cmd+shift+z 等")
+        if name in ("move","click","scroll"):
+            p.add_argument("x",type=float)
+            p.add_argument("y",type=float)
+            spec=p.add_mutually_exclusive_group(required=True)
+            spec.add_argument("--image",dest="imageID",help="imageID，坐标按图片像素")
+            spec.add_argument("--unit",action="store_true",help="目标窗口比例坐标 [0,1)，整屏自动模式为显示器比例")
+            p.add_argument("--strict",action="store_true",default=None,help="仅在所给图片仍是当前版本时执行")
+            p.add_argument("--display",type=int,nargs=2,help="图片被等比例重新缩放后的实际宽高")
+        if name=="click":
+            p.add_argument("--via",choices=("mouse","ax"),help="ax 直接按下该位置的链接或按钮，mouse 定向发送鼠标事件")
+            p.add_argument("--button",choices=("left","right"),default="left")
+            p.add_argument("--count",type=int,default=1)
+        if name=="scroll":
+            p.add_argument("delta",type=int)
+            p.add_argument("--via",choices=("wheel","line","ax"),help="ax 按方向翻页或推进一次滚动条，line 按行，wheel 按像素")
+            p.add_argument("--dx",type=int,default=0)
+        p.add_argument("--window",type=int,help="共享显示器内的目标窗口编号")
+        p.add_argument("--revision",type=int,help="可选，要求指定观察版本")
+        p.add_argument("--id",dest="action_id")
+        p.add_argument("--look",type=int,metavar="MS",help="派发后隔 0 至 5000 毫秒取当前图，不判断成功")
+        p.add_argument("--max-edge",type=int,dest="edge")
+    for p in sub.choices.values():
+        p.add_argument("--session",default=os.getenv("GSH_SESSION"))
+        p.add_argument("--client",default=os.getenv("GSH_CLIENT"))
+    opts={k:v for k,v in vars(parser.parse_args()).items() if v is not None}
+    op=opts.pop("op")
+    session=opts.pop("session",None)
+    if not session: raise Failure("session_required","先用 gsh status 获取 session")
+    path=eye["endpoint"]()
+    info=eye["request"](path,"status",session,{},5)
+    if info["session"]!=session:raise Failure("session_changed","来源已更换")
+    if "hand.v1" not in info.get("features",[]):raise Failure("update_required","需要 GSH Studio 0.9")
+    if op in updates+("flow",) and "motion.v1" not in info.get("features",[]):raise Failure("update_required","需要 motion.v1")
+    if "pointerRoute" in opts and "pointer-route.v1" not in info.get("features",[]):raise Failure("update_required","需要支持 pointer-route.v1 的 GSH Studio")
+    client=opts.pop("client",None)
+    if op=="request" and not client:client=str(uuid.uuid4())
+    exercise=info["mode"]=="lab" and info.get("exercise") is True
+    if op not in ("controls","receipt") and not (exercise and op in actions):
+        if info["mode"]!="window":raise Failure("window_required","请选择真实窗口")
+        if not client:raise Failure("client_required","DSH 共享请用 vision control 返回的 client，手动共享请用 hand request 返回的 client。")
+        opts["client"]=client
+    if "target" in opts:
+        target=opts.pop("target")
+        opts["ref" if target.startswith("@") else "name"]=target
+    if opts.pop("unit",False) and "display" in opts:
+        raise Failure("invalid_display","--display 仅用于 --image")
+    look=opts.pop("look",None)
+    edge=opts.pop("edge",None)
+    if look is not None and not 0<=look<=5000 or edge is not None and (look is None or not 1<=edge<=16384):
+        raise Failure("invalid_look","检查 --look 和 --max-edge")
+    if op in actions:
+        opts.setdefault("action_id",str(uuid.uuid4()))
+    actual={"status":"hand-status","controls":"ax"}.get(op,op)
+    try:
+        result=call(path,session,actual,**opts)
+    except (OSError,ValueError,KeyError,Failure) as err:
+        if op not in actions:raise
+        code=err.code if isinstance(err,Failure) and err.code!="interrupted" else "unknown"
+        return dict(error=code,message=str(err),action_id=opts["action_id"],session=session)
+    if op=="request":result["client"]=client
+    if exercise:result["exercise"]=True
+    if look is not None:
+        time.sleep(look/1000)
+        try:
+            result["view"]=eye["request"](path,"image",session,dict(delivery="attachment",maxEdge=edge or 0),6)
+        except (OSError,ValueError,KeyError,Failure) as err:
+            result["viewError"]=str(err)
+    return dict(result,session=session)
+
+
+if __name__=="__main__":
+    try:
+        result=main()
+    except (OSError,ValueError,KeyError,Failure) as err:
+        result=dict(error=getattr(err,"code","connection_error"),message=str(err))
+    failed="error" in result
+    print(json.dumps(result,ensure_ascii=False,separators=(",",":")),file=sys.stderr if failed else sys.stdout)
+    sys.exit(1 if failed else 0)

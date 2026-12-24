@@ -243,11 +243,17 @@ impl Session {
         }
         ensure!(self.paired, "pair_required");
         // Always allow clearing annotations or turning off audio even while suspended (minimized).
-        if op == "annotate" && q["clear"] == true {
+        if op == "annotate" && q["clear"] == true && q["marks"].as_array().is_none_or(Vec::is_empty) {
             if let Some(overlay) = &mut self.overlay {
                 let _ = overlay.handle(q);
             }
             return Ok(Some(json!({"annotated": false, "count": 0, "cleared": true})));
+        }
+        if op == "action-fx" && q["clear"] == true {
+            if let Some(overlay) = &mut self.overlay {
+                overlay.clear();
+            }
+            return Ok(Some(json!({"ok": true, "cleared": true})));
         }
         if op == "audio" && q["enable"] == false {
             self.audio = None;
@@ -347,6 +353,19 @@ impl Session {
                     Err(e) if e.to_string() == "overlay_closed" => {
                         self.overlay = Some(Overlay::spawn(self.source)?);
                         self.overlay.as_mut().unwrap().handle(q)?
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            "action-fx" => {
+                if self.overlay.is_none() {
+                    self.overlay = Some(Overlay::spawn(self.source)?);
+                }
+                match self.overlay.as_mut().unwrap().play_fx(q) {
+                    Ok(v) => v,
+                    Err(e) if e.to_string() == "overlay_closed" => {
+                        self.overlay = Some(Overlay::spawn(self.source)?);
+                        self.overlay.as_mut().unwrap().play_fx(q)?
                     }
                     Err(e) => return Err(e),
                 }

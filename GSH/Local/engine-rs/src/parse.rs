@@ -718,6 +718,111 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
         ] {
             args.remove(extra);
         }
+    } else if target.tool == "annotate" {
+        if !args.contains_key("marks") && args.get("clear").and_then(Value::as_bool) != Some(true) {
+            let has_mark_field = ["type", "kind", "label", "text", "message", "content", "question", "reply", "options", "choices"]
+                .iter()
+                .any(|k| args.contains_key(*k));
+            if has_mark_field {
+                let mut m = Map::new();
+                for k in [
+                    "type", "kind", "x", "y", "width", "height", "w", "h", "toX", "toY", "radius",
+                    "title", "label", "text", "message", "content", "body", "question", "reply", "answer",
+                    "options", "choices", "buttons", "position", "pos", "voiceHint", "badge", "color", "fill",
+                ] {
+                    if let Some(v) = args.remove(k) {
+                        m.insert(k.into(), v);
+                    }
+                }
+                if !m.contains_key("type") && !m.contains_key("kind") {
+                    if m.contains_key("question") || m.contains_key("options") || m.contains_key("choices") {
+                        m.insert("type".into(), Value::String("question".into()));
+                    } else if m.contains_key("reply") || m.contains_key("answer") || m.contains_key("message") {
+                        m.insert("type".into(), Value::String("reply".into()));
+                    }
+                }
+                args.insert("marks".into(), Value::Array(vec![Value::Object(m)]));
+            }
+        }
+        if let Some(marks) = args.get_mut("marks") {
+            if marks.is_object() {
+                let single = marks.clone();
+                *marks = Value::Array(vec![single]);
+            }
+            if let Some(arr) = marks.as_array_mut() {
+                for item in arr.iter_mut() {
+                    let Some(obj) = item.as_object_mut() else {
+                        continue;
+                    };
+                    if !obj.contains_key("type") {
+                        if let Some(k) = obj.remove("kind") {
+                            obj.insert("type".into(), k);
+                        }
+                    } else {
+                        obj.remove("kind");
+                    }
+                    if let Some(t) = obj.get("type").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()) {
+                        let mapped = match t.as_str() {
+                            "ask" | "prompt" | "confirm" => Some("question"),
+                            "card" | "answer" | "message" | "toast" => Some("reply"),
+                            "rect" | "highlight" => Some("box"),
+                            "ring" => Some("circle"),
+                            "step" => Some("pin"),
+                            "dot" | "cursor" => Some("pulse"),
+                            _ => None,
+                        };
+                        if let Some(m) = mapped {
+                            obj.insert("type".into(), Value::String(m.into()));
+                        }
+                    }
+                    if !obj.contains_key("label") && !obj.contains_key("text") {
+                        for alias in ["message", "content", "body", "question", "reply", "answer"] {
+                            if let Some(v) = obj.remove(alias) {
+                                obj.insert("label".into(), v);
+                                break;
+                            }
+                        }
+                    }
+                    for alias in ["message", "content", "body", "question", "reply", "answer", "reason"] {
+                        obj.remove(alias);
+                    }
+                    if !obj.contains_key("options") {
+                        for alias in ["choices", "buttons"] {
+                            if let Some(v) = obj.remove(alias) {
+                                obj.insert("options".into(), v);
+                                break;
+                            }
+                        }
+                    }
+                    obj.remove("choices");
+                    obj.remove("buttons");
+                    if let Some(opt) = obj.get_mut("options") {
+                        if let Some(s) = opt.as_str() {
+                            *opt = Value::Array(vec![Value::String(s.to_string())]);
+                        }
+                    }
+                    if !obj.contains_key("position") {
+                        if let Some(p) = obj.remove("pos") {
+                            obj.insert("position".into(), p);
+                        }
+                    }
+                    obj.remove("pos");
+                    if !obj.contains_key("width") {
+                        if let Some(w) = obj.remove("w") {
+                            obj.insert("width".into(), w);
+                        }
+                    }
+                    obj.remove("w");
+                    if !obj.contains_key("height") {
+                        if let Some(h) = obj.remove("h") {
+                            obj.insert("height".into(), h);
+                        }
+                    }
+                    obj.remove("h");
+                }
+            }
+        }
+        args.remove("reason");
     }
 
     if let Some(schema) = tools.get(&target.tool) {

@@ -349,6 +349,53 @@ fn compile_annotations_maps_pixels_and_guards_bounds() {
             .code,
         "arrow_target_required"
     );
+
+    // Skydive-style reply & question cards: optional x/y, work even without a cached frame when unanchored.
+    let unanchored = compile_annotations(
+        &json!({
+            "marks": [{
+                "type": "question",
+                "title": "请确认",
+                "text": "要保存还是取消？",
+                "options": ["保存", "取消"],
+                "position": "top"
+            }]
+        }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(unanchored["marks"][0]["type"], json!("question"));
+    assert_eq!(unanchored["marks"][0]["label"], json!("要保存还是取消？"));
+    assert_eq!(unanchored["marks"][0]["options"], json!(["保存", "取消"]));
+    assert!(unanchored["marks"][0].get("x").is_none());
+
+    let anchored = compile_annotations(
+        &json!({
+            "marks": [{
+                "type": "reply",
+                "x": 500,
+                "y": 250,
+                "label": "概览码是 SIMPLE-4021"
+            }]
+        }),
+        Some(&frame),
+    )
+    .unwrap();
+    assert!((anchored["marks"][0]["x"].as_f64().unwrap() - 0.5005).abs() < 1e-6);
+    assert!((anchored["marks"][0]["y"].as_f64().unwrap() - 0.501).abs() < 1e-6);
+
+    assert_eq!(
+        compile_annotations(&json!({ "marks": [{ "type": "reply" }] }), None)
+            .unwrap_err()
+            .code,
+        "card_text_required"
+    );
+    assert_eq!(
+        compile_annotations(&json!({ "marks": [{ "type": "reply", "x": 10, "label": "hi" }] }), Some(&frame))
+            .unwrap_err()
+            .code,
+        "point_required"
+    );
 }
 
 #[test]

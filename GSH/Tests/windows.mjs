@@ -213,7 +213,10 @@ try {
     assert.equal(quiet.context.until.timeout, true)
     assert.equal((await checkBackground()).presses, 2)
 
-    // Skydive-style click-through visual annotation overlay: draw, verify zero foreground, and clear.
+    // Skydive-style click-through visual annotation overlay: spatial marks + unanchored question card,
+    // verify zero foreground steal, zero WGC capture pollution, and clean clear.
+    await vision('view')
+    const beforeOverlay = await vision('status')
     const drawn = await tool('annotate', {
       marks: [
         { type: 'spotlight', x: 100, y: 380, width: 140, height: 70, label: '确认按钮', color: 'blue' },
@@ -227,6 +230,27 @@ try {
     assert.ok(drawn.overlayHwnd > 0)
     await sleep(120)
     await checkBackground()
+    const cardDrawn = await tool('annotate', {
+      marks: [
+        {
+          type: 'question',
+          title: '语音确认',
+          text: '是否继续执行批量提交？',
+          options: ['继续提交', '先取消'],
+          position: 'bottom',
+          voiceHint: true,
+        },
+      ],
+      ttlMs: 5000,
+    })
+    assert.equal(cardDrawn.annotated, true)
+    assert.equal(cardDrawn.count, 1)
+    assert.ok(cardDrawn.overlayHwnd > 0)
+    await sleep(160)
+    await checkBackground()
+    // Overlay (including pulsing Skydive question card) must remain excluded from WGC capture.
+    assert.equal((await vision('view', { changedOnly: true })).images.length, 0)
+    assert.equal((await vision('status')).vision.readbacks, beforeOverlay.vision.readbacks)
     const cleared = await tool('annotate', { clear: true })
     assert.equal(cleared.cleared, true)
     assert.equal(cleared.count, 0)

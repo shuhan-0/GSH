@@ -46,7 +46,7 @@ pub const HELP_TOOLS: &str = concat!(
     "- vision: action in windows (optional app), connect (app, window, or pid — never url), browser (full https:// URL), view, elements (document?), context, wait, recall, audio, disconnect. Examples: call:vision{action:<|\"|>connect<|\"|>,window:12345,pid:6789}, call:vision{action:<|\"|>windows<|\"|>,app:<|\"|>notepad<|\"|>}.\n",
     "- screen: PNG pixels of latest screenshot. Click: call:screen{x:200,y:150}; scroll down: call:screen{dy:500} (negative=UP); type: call:screen{x:200,y:150,text:<|\"|>hi<|\"|>,key:<|\"|>enter<|\"|>}; drag: call:screen{x:100,y:120,toX:300,toY:220}; fresh screenshot: call:screen{}.\n",
     "- gsh: accessibility controls by ref, name, or contains: op in press, set, check, reveal, center, wait, read, run (e.g. call:gsh{op:<|\"|>press<|\"|>,name:<|\"|>Submit<|\"|>}, call:gsh{op:<|\"|>set<|\"|>,name:<|\"|>Key<|\"|>,text:<|\"|>abc<|\"|>}, call:gsh{op:<|\"|>check<|\"|>,role:<|\"|>AXCheckBox<|\"|>,name:<|\"|>Agree<|\"|>,checked:true}).\n",
-    "- annotate: click-through visual overlay on the connected window in PNG pixels: marks:[{type:<|\"|>box|circle|arrow|pin|callout|spotlight|pulse<|\"|>,x,y,width?,height?,toX?,toY?,radius?,label?,badge?,color?}] or clear:true.\n",
+    "- annotate: click-through overlay & Skydive-style reply/question cards on the connected window: marks:[{type:<|\"|>box|circle|arrow|pin|callout|spotlight|pulse|reply|question<|\"|>,x?,y?,width?,height?,toX?,toY?,radius?,title?,label?,options?:[<|\"|>选项1<|\"|>,<|\"|>选项2<|\"|>],position?:<|\"|>top|bottom<|\"|>,badge?,color?}] or clear:true. Use type:<|\"|>reply<|\"|> or type:<|\"|>question<|\"|> (with options when asking the user to choose, especially on voice input) so the user sees answers and questions right on screen.\n",
     "Keep emitting tool calls without filler narration until the user’s goal is actually complete; never stop mid-task saying you will wait or continue later. When live screen updates or [实时补充] user steering (text or audio) arrive, adapt immediately."
 );
 
@@ -56,7 +56,7 @@ pub const HELP_QUEEN: &str = concat!(
     "Available calls:\n",
     "- delegate: hand ONE focused concrete next step (1-3 actions) to an isolated GSH worker:\n",
     "  <|tool_call>call:delegate{goal:<|\"|>Scroll down to the Settings section and click Save<|\"|>}<tool_call|>\n",
-    "- annotate: ONLY when the user explicitly asks to visually mark/highlight on screen: marks:[{type:<|\"|>box|circle|arrow|pin|callout|spotlight|pulse<|\"|>,x,y,width?,height?,toX?,toY?,radius?,label?,badge?,color?}] or clear:true.\n",
+    "- annotate: when visually guiding the user or asking/answering directly on screen (e.g. voice confirmation): marks:[{type:<|\"|>box|circle|arrow|pin|callout|spotlight|pulse|reply|question<|\"|>,x?,y?,width?,height?,toX?,toY?,radius?,title?,label?,options?,position?,badge?,color?}] or clear:true.\n",
     "When the user’s top-level goal is satisfied (or needs user input), do NOT call delegate — reply directly and concisely in the user’s language."
 );
 

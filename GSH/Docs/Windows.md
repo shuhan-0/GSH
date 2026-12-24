@@ -18,7 +18,7 @@
 | screen | `{"x":100,"y":200,"toX":400,"toY":200,"durationMs":350}` | 按截图像素拖动 |
 | gsh | `{"op":"press","name":"Search"}` / `{"op":"set","ref":"@…","text":"abc"}` | 按唯一名称、子串或引用操作控件 |
 | gsh | `{"op":"run","steps":[...],"feedback":"context","until":[...]}` | 本机批量执行多个控件步骤并等待条件成立 |
-| annotate | `{"marks":[{"type":"box","x":120,"y":80,"width":200,"height":48,"label":"点这里","color":"blue"}]}` | 在目标窗口上方绘制点击穿透、不抢焦点的半透明视觉标注（支持 `box`/`circle`/`arrow`/`pin`/`callout`/`spotlight`/`pulse` 与 `clear:true`） |
+| annotate | `{"marks":[{"type":"question","title":"请确认","label":"保存草稿还是立即发布？","options":["保存草稿","立即发布"]}]}` | 在目标窗口上方绘制点击穿透、不抢焦点的半透明空间标注（`box`/`circle`/`arrow`/`pin`/`callout`/`spotlight`/`pulse`）与 Skydive 风格回复/提问卡片（`reply`/`question`，支持 `title`/`options`/`position`/`voiceHint` 与可选 `x,y` 锚点及 `clear:true`） |
 | vision | `{"action":"disconnect"}` | 释放采集进程、屏幕标注浮层、临时浏览器与快照 |
 
 同一服务进程一次绑定一个采集源；断开、换窗或进程退出时自动清理。
@@ -68,14 +68,14 @@ codex mcp add gsh -- (Resolve-Path .\build\windows\gsh-mcp.exe).Path
 codex mcp get gsh
 ```
 
-默认不开放整屏捕获；只有用户主动添加 `--allow-display` 启动参数时才开放 `display` 与 `control`。
+默认不开放整屏捕获；只有用户主动添加 `--allow-display` 启动参数时才开放 `display` 与 `control`。`gsh-mcp.exe` 默认会在执行 `screen`、`gsh` 与 `vision browser` 时于目标窗口上方实时播放点击穿透的 60fps 操作动画（光标滑行、点击涟漪、翻页箭头、拖动路径、输入预览、按键键帽），传 `--no-animations`（或环境变量 `GSH_ANIMATIONS=0`）可关闭。
 
 ## 原生实现
 
 - `GSH/core-rs/`：纯 Rust Layer 2 窗口工具核心库与独立 `gsh-mcp.exe` stdio MCP 服务（含 `screen`、`context`、`program`、`chromium` Win32 `lpReserved2` 私有管道 CDP、`native` 二进制帧通道与可选 `--live-stream` 推送，同时以库形式零拷贝直接嵌入 `GSH-Local.exe`）。
 - `GSH/Windows/src/desktop.rs`：每显示器 DPI 感知窗口目录与句柄校验。
 - `capture.rs` / `gpu.rs` / `compare.hlsl`：Windows Graphics Capture + D3D11 compute shader 逐通道差分，常规变化检测仅回读 20 字节，并输出精确变化矩形 `lastChange` 供自适应静稳等待与 `--live-stream` 推送使用。
-- `overlay.rs`：纯 Rust Win32 `UpdateLayeredWindow` + GDI+ 预乘透明屏幕标注浮层（`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` 点击穿透不抢焦点，默认 `WDA_EXCLUDEFROMCAPTURE` 避免污染采集流，自动跟踪目标窗口几何与最小化状态）。
+- `overlay.rs`：纯 Rust Win32 `UpdateLayeredWindow` + GDI+ 预乘透明双层浮层（`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` 点击穿透不抢焦点，缓存 `DIBSection` + 自适应 16ms/70ms/0ms 帧率，Layer 1 为持久空间标注与 Skydive 风格 `reply`/`question` 卡片，Layer 2 为瞬态 60fps `action-fx` 操作动画且始终强制 `WDA_EXCLUDEFROMCAPTURE` 绝不污染采集流，自动跟踪目标窗口几何与最小化状态）。
 - `audio.rs`：纯 Rust WASAPI Loopback 有界内存环回音频采集（16 kHz 单声道 `s16le` + RMS dB，不落盘，断开即释放）。
 - `input.rs` / `uia.rs`：子窗口命中、后台输入保护与 UIA 控件树缓存及引用复核。
 - `render.rs`：纯 Rust `--render` 子命令，提供 PNG 像素等价比较、虚拟页切图缩放与标注绘制。

@@ -317,6 +317,7 @@ pub fn hint_for(code: &str) -> Option<&'static str> {
         "element_not_actionable" => Some("The control is visible but has no usable accessibility action."),
         "no_actionable_control" => Some("No unique actionable control at that point in the native accessibility tree."),
         "marks_required" => Some("Provide a non-empty marks array or set clear:true."),
+        "card_text_required" => Some("reply and question cards require non-empty label or text."),
         "invalid_mark_size" => Some("box and spotlight marks require positive integer width and height in PNG pixels."),
         "arrow_target_required" => Some("arrow marks require toX and toY pixel coordinates."),
         _ => None,
@@ -507,6 +508,7 @@ pub struct McpServerOptions {
     pub native_input: bool,
     pub isolated_browser: bool,
     pub page_input_flag: bool,
+    pub no_animations: bool,
     pub helper_home: Option<PathBuf>,
 }
 
@@ -586,6 +588,7 @@ pub fn run_stdio(opts: McpServerOptions) {
         same_tab: isolated,
         page_input,
         isolated,
+        action_animations: !opts.no_animations,
         helper_home: opts.helper_home,
         on_live_frame,
     }));

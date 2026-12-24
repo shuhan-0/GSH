@@ -11,6 +11,7 @@ fn main() {
         native_input: has("--native-input"),
         isolated_browser: has("--isolated-browser"),
         page_input_flag: has("--page-input"),
+        no_animations: has("--no-animations"),
         helper_home: None,
     });
 }

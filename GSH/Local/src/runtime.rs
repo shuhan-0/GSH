@@ -119,6 +119,10 @@ impl Runtime {
                         app.handle_voice(msg);
                         Ok(())
                     }
+                    "listening" => {
+                        app.notify_listening(msg["active"].as_bool().unwrap_or(true));
+                        Ok(())
+                    }
                     "clear_annotations" => {
                         app.clear_annotations();
                         Ok(())

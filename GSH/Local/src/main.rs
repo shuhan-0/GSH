@@ -424,6 +424,7 @@ impl Window {
                             self.view.mic_level = 0;
                             self.view.error.clear();
                             self.sync_edit_hint();
+                            self.send(json!({"type":"listening","id":id,"active":true}));
                             SetTimer(self.hwnd, MIC_TIMER, 80, None);
                         }
                         Err(msg) => self.notice(&msg),
@@ -571,6 +572,10 @@ impl Window {
                 "多步蜂后     {}",
                 if v.hive { "自动接管 (>2 步)" } else { "已关闭" }
             ));
+            info(&format!(
+                "操作动画     {}",
+                if v.animations { "已开启（光标/翻页/卡片）" } else { "已关闭" }
+            ));
             if let Some(t) = v.turns.last() {
                 line();
                 for (name, k) in [
@@ -620,6 +625,7 @@ impl Window {
         item(20, "快速模式", v.fast, v.adjustable());
         item(21, "多步蜂后接管", v.hive, v.idle());
         item(22, "实时感知（流式预填充）", v.stream, v.idle());
+        item(25, "操作动画与屏幕卡片", v.animations, v.idle());
         item(23, "电脑操作", v.control, v.adjustable());
         if v.state["annotated"] == true {
             line();
@@ -654,6 +660,9 @@ impl Window {
             }
             22 if self.view.idle() => {
                 self.view.stream = !self.view.stream;
+            }
+            25 if self.view.idle() => {
+                self.view.animations = !self.view.animations;
             }
             23 if self.view.adjustable() => {
                 self.view.control = !self.view.control;

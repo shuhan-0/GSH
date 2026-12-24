@@ -124,6 +124,7 @@ pub struct View {
     pub control: bool,
     pub stream: bool,
     pub hive: bool,
+    pub animations: bool,
     pub model: String,
     pub error: String,
     pub waiting: bool,
@@ -162,6 +163,7 @@ impl View {
             control: true,
             stream: true,
             hive: true,
+            animations: true,
             ..Self::default()
         }
     }
@@ -214,7 +216,7 @@ impl View {
         json!({
             "id": self.state["id"], "type": "config",
             "live": self.live, "model": self.model, "fast": self.fast, "control": self.control,
-            "stream": self.stream, "hive": self.hive
+            "stream": self.stream, "hive": self.hive, "animations": self.animations
         })
     }
 

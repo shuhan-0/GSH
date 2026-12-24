@@ -159,12 +159,12 @@ pub fn make_annotate_tool() -> Value {
     let pixel = json!({ "type": "integer", "minimum": 0 });
     json!({
         "name": "annotate",
-        "description": "Draw or clear non-activating, click-through visual annotations on top of the connected window to guide or communicate with the user (without moving their mouse or stealing focus). Coordinates use PNG pixels of the latest screenshot. Pass marks (box, circle, arrow, pin, callout, spotlight, pulse) or clear:true.",
+        "description": "Draw or clear non-activating, click-through visual annotations and Skydive-style reply/question cards on top of the connected window to communicate visually with the user (especially alongside voice input, without stealing focus). Spatial marks (box, circle, arrow, pin, callout, spotlight, pulse) use PNG pixels of the latest screenshot; reply and question cards can optionally anchor to x,y or dock cleanly at top/bottom with numbered options.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "clear": { "type": "boolean", "description": "Remove all current screen annotations." },
+                "clear": { "type": "boolean", "description": "Remove all current screen annotations and cards." },
                 "replace": { "type": "boolean", "description": "Replace existing annotations (default true). Set false to layer more marks." },
                 "ttlMs": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Auto-clear timeout in ms (default 15000; 0 keeps until cleared)." },
                 "captureVisible": { "type": "boolean", "description": "Allow screen capture to see the overlay (default false)." },
@@ -175,9 +175,9 @@ pub fn make_annotate_tool() -> Value {
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["type", "x", "y"],
+                        "required": ["type"],
                         "properties": {
-                            "type": { "type": "string", "enum": ["box", "circle", "arrow", "pin", "callout", "spotlight", "pulse"] },
+                            "type": { "type": "string", "enum": ["box", "circle", "arrow", "pin", "callout", "spotlight", "pulse", "reply", "question"] },
                             "x": pixel,
                             "y": pixel,
                             "width": { "type": "integer", "minimum": 1, "description": "For box/spotlight: width in screenshot PNG pixels." },
@@ -185,8 +185,18 @@ pub fn make_annotate_tool() -> Value {
                             "toX": pixel,
                             "toY": pixel,
                             "radius": { "type": "integer", "minimum": 4, "description": "For circle: radius in screenshot PNG pixels." },
-                            "label": { "type": "string", "description": "Short caption shown beside the mark." },
+                            "title": { "type": "string", "description": "For reply/question cards: short header title." },
+                            "label": { "type": "string", "description": "Short caption for marks, or full reply/question message text for reply/question cards." },
                             "text": { "type": "string", "description": "Alias for label." },
+                            "options": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 6,
+                                "items": { "type": "string" },
+                                "description": "For question/reply cards: numbered choice chips so the user can answer by voice (e.g. [\"保存草稿\", \"立即发布\"])."
+                            },
+                            "position": { "type": "string", "enum": ["auto", "top", "bottom"], "description": "For unanchored reply/question cards: HUD dock edge." },
+                            "voiceHint": { "type": "boolean", "description": "For question cards: show voice-reply hint footer (default true)." },
                             "badge": { "type": "string", "description": "Short step number or badge, e.g. \"1\", \"2\"." },
                             "color": { "type": "string", "description": "Color preset (blue, red, green, amber, purple, cyan) or #RRGGBB." },
                             "fill": { "type": "boolean", "description": "For box: subtle tinted fill (default true)." }
@@ -248,6 +258,20 @@ pub fn pixel_to_source(x: i64, y: i64, frame: Option<&FrameMeta>) -> Result<(f64
     ))
 }
 
+pub fn annotations_need_frame(args: &Value) -> bool {
+    let Some(marks) = args["marks"].as_array() else {
+        return false;
+    };
+    marks.iter().any(|m| {
+        let k = m["type"].as_str().unwrap_or("");
+        if matches!(k, "reply" | "question") {
+            m.get("x").is_some_and(|v| !v.is_null()) || m.get("y").is_some_and(|v| !v.is_null())
+        } else {
+            true
+        }
+    })
+}
+
 pub fn compile_annotations(args: &Value, frame: Option<&FrameMeta>) -> Result<Value, CoreError> {
     let clear = args["clear"].as_bool() == Some(true);
     let marks_arr = args["marks"].as_array();
@@ -257,12 +281,16 @@ pub fn compile_annotations(args: &Value, frame: Option<&FrameMeta>) -> Result<Va
     let Some(marks_in) = marks_arr.filter(|a| !a.is_empty()) else {
         return Err(CoreError::new("marks_required"));
     };
-    let f = frame.ok_or_else(|| CoreError::new("refresh_view_first"))?;
-    let iw = f.image_size[0] as i64;
-    let ih = f.image_size[1] as i64;
-    let [vl, vt, vw, vh] = viewport(f);
+    let needs_frame = annotations_need_frame(args);
+    let frame_ref = if needs_frame {
+        Some(frame.ok_or_else(|| CoreError::new("refresh_view_first"))?)
+    } else {
+        frame
+    };
 
-    let check_point = |x: Option<i64>, y: Option<i64>| -> Result<(i64, i64), CoreError> {
+    let check_point = |f: &FrameMeta, x: Option<i64>, y: Option<i64>| -> Result<(i64, i64), CoreError> {
+        let iw = f.image_size[0] as i64;
+        let ih = f.image_size[1] as i64;
         let (Some(xv), Some(yv)) = (x, y) else {
             return Err(CoreError::with_hint(
                 "point_outside_image",
@@ -286,8 +314,11 @@ pub fn compile_annotations(args: &Value, frame: Option<&FrameMeta>) -> Result<Va
         Ok((xv, yv))
     };
 
-    let map_point = |x: Option<i64>, y: Option<i64>| -> Result<(f64, f64), CoreError> {
-        let (xv, yv) = check_point(x, y)?;
+    let map_point = |f: &FrameMeta, x: Option<i64>, y: Option<i64>| -> Result<(f64, f64), CoreError> {
+        let iw = f.image_size[0] as i64;
+        let ih = f.image_size[1] as i64;
+        let [vl, vt, vw, vh] = viewport(f);
+        let (xv, yv) = check_point(f, x, y)?;
         Ok((
             vl + vw * ((xv as f64 + 0.5) / iw as f64),
             vt + vh * ((yv as f64 + 0.5) / ih as f64),
@@ -304,15 +335,43 @@ pub fn compile_annotations(args: &Value, frame: Option<&FrameMeta>) -> Result<Va
                 obj.insert("label".into(), cap.clone());
             }
         }
-        for key in ["badge", "color", "fill"] {
+        for key in ["badge", "color", "fill", "title", "options", "position", "voiceHint"] {
             if let Some(v) = m.get(key) {
                 if !v.is_null() {
                     obj.insert(key.into(), v.clone());
                 }
             }
         }
+        let has_x = m.get("x").is_some_and(|v| !v.is_null());
+        let has_y = m.get("y").is_some_and(|v| !v.is_null());
         let mx = m.get("x").and_then(exact_i64);
         let my = m.get("y").and_then(exact_i64);
+
+        if kind == "reply" || kind == "question" {
+            let has_text = obj
+                .get("label")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_text {
+                return Err(CoreError::new("card_text_required"));
+            }
+            if has_x != has_y {
+                return Err(CoreError::new("point_required"));
+            }
+            if has_x {
+                let f = frame_ref.ok_or_else(|| CoreError::new("refresh_view_first"))?;
+                let (px, py) = map_point(f, mx, my)?;
+                obj.insert("x".into(), json!(px));
+                obj.insert("y".into(), json!(py));
+            }
+            compiled.push(Value::Object(obj));
+            continue;
+        }
+
+        let f = frame_ref.ok_or_else(|| CoreError::new("refresh_view_first"))?;
+        let iw = f.image_size[0] as i64;
+        let ih = f.image_size[1] as i64;
+        let [vl, vt, vw, vh] = viewport(f);
         if kind == "box" || kind == "spotlight" {
             let mw = m.get("width").and_then(exact_i64);
             let mh = m.get("height").and_then(exact_i64);
@@ -322,7 +381,7 @@ pub fn compile_annotations(args: &Value, frame: Option<&FrameMeta>) -> Result<Va
             if w < 1 || h < 1 {
                 return Err(CoreError::new("invalid_mark_size"));
             }
-            let (xv, yv) = check_point(mx, my)?;
+            let (xv, yv) = check_point(f, mx, my)?;
             let x1 = iw.min(xv + w);
             let y1 = ih.min(yv + h);
             obj.insert("x".into(), json!(vl + vw * (xv as f64 / iw as f64)));
@@ -333,8 +392,9 @@ pub fn compile_annotations(args: &Value, frame: Option<&FrameMeta>) -> Result<Va
             if m.get("toX").is_none_or(Value::is_null) || m.get("toY").is_none_or(Value::is_null) {
                 return Err(CoreError::new("arrow_target_required"));
             }
-            let (ax, ay) = map_point(mx, my)?;
+            let (ax, ay) = map_point(f, mx, my)?;
             let (bx, by) = map_point(
+                f,
                 m.get("toX").and_then(exact_i64),
                 m.get("toY").and_then(exact_i64),
             )?;
@@ -343,7 +403,7 @@ pub fn compile_annotations(args: &Value, frame: Option<&FrameMeta>) -> Result<Va
             obj.insert("toX".into(), json!(bx));
             obj.insert("toY".into(), json!(by));
         } else {
-            let (px, py) = map_point(mx, my)?;
+            let (px, py) = map_point(f, mx, my)?;
             obj.insert("x".into(), json!(px));
             obj.insert("y".into(), json!(py));
             if kind == "circle" {

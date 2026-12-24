@@ -165,6 +165,26 @@ fn parse_call_matches_js_gemma_aliases_json_and_coercion() {
         ),
         json!({ "name": "screen", "args": { "x": 100, "y": 120, "toX": 300, "toY": 240, "durationMs": 250 } })
     );
+    assert_eq!(
+        as_json(
+            parse_call(
+                r#"call:annotate{type:<|"|>ask<|"|>,title:<|"|>确认<|"|>,message:<|"|>要保存吗？<|"|>,choices:[<|"|>保存<|"|>,<|"|>取消<|"|>]}"#,
+                &tools
+            )
+            .unwrap()
+        ),
+        json!({
+            "name": "annotate",
+            "args": {
+                "marks": [{
+                    "type": "question",
+                    "title": "确认",
+                    "label": "要保存吗？",
+                    "options": ["保存", "取消"]
+                }]
+            }
+        })
+    );
 
     // JSON fallback, shorthand tools, unicode escapes, bare call, unknown error
     assert_eq!(

@@ -10,7 +10,10 @@ use crate::{
         window_at, CapturedFrame, NativeChannel, SampleOutput, SourceChoice, SourceSpec, TailState,
     },
     program::{execute_program, ActionOutcome, IoCaps, ProgramIo, ProgramStepError},
-    screen::{compile_annotations, pixel_to_source, screen_steps, CoreError, FrameMeta, ScreenPlan},
+    screen::{
+        annotations_need_frame, compile_annotations, pixel_to_source, screen_steps, CoreError,
+        FrameMeta, ScreenPlan,
+    },
 };
 use serde_json::{json, Map, Value};
 use std::{
@@ -612,6 +615,7 @@ pub struct ClientConfig {
     pub same_tab: bool,
     pub page_input: bool,
     pub isolated: bool,
+    pub action_animations: bool,
     pub helper_home: Option<PathBuf>,
     pub on_live_frame: Option<LiveFrameCallback>,
 }
@@ -624,6 +628,7 @@ impl Default for ClientConfig {
             same_tab: false,
             page_input: WINDOWS,
             isolated: false,
+            action_animations: WINDOWS,
             helper_home: None,
             on_live_frame: None,
         }
@@ -653,6 +658,7 @@ struct Connection {
     isolated: AtomicBool,
     abort: Arc<AtomicBool>,
     tail: Mutex<TailState>,
+    last_size: Mutex<Option<[f64; 2]>>,
     journal: Mutex<ContextJournal>,
     browser: Mutex<Option<Arc<ChromiumSession>>>,
     page_session: Mutex<Option<Arc<PageSession>>>,
@@ -752,6 +758,7 @@ struct BrowserPrepared {
 
 pub struct GshClient {
     config: ClientConfig,
+    action_animations: AtomicBool,
     helper: PathBuf,
     job: Option<JobGroup>,
     sync: Arc<(Mutex<SyncState>, Condvar)>,
@@ -761,10 +768,12 @@ pub struct GshClient {
 impl GshClient {
     pub fn new(mut config: ClientConfig) -> Self {
         config.same_tab = config.same_tab || config.page_input;
+        let anim = WINDOWS && config.action_animations;
         let helper = helper_path(config.helper_home.as_deref());
         let job = JobGroup::new().ok();
         Self {
             config,
+            action_animations: AtomicBool::new(anim),
             helper,
             job,
             sync: Arc::new((
@@ -775,6 +784,28 @@ impl GshClient {
                 Condvar::new(),
             )),
             current: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn set_action_animations(&self, enabled: bool) {
+        self.action_animations.store(WINDOWS && enabled, Ordering::Relaxed);
+    }
+
+    pub fn action_animations(&self) -> bool {
+        self.action_animations.load(Ordering::Relaxed)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.current.lock().unwrap().is_some()
+    }
+
+    /// Fire-and-forget DeepSeek-Harness-style overlay animation / HUD banner on the connected window.
+    pub fn play_fx(&self, fx: Value) {
+        if !self.action_animations() {
+            return;
+        }
+        if let Some(c) = self.current_conn() {
+            emit_fx(&c, true, fx);
         }
     }
 
@@ -835,7 +866,8 @@ impl GshClient {
                 .is_some_and(|m| !m.is_empty());
             let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
             let frame_meta = c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta);
-            if !clear || has_marks {
+            let needs_frame = (!clear || has_marks) && annotations_need_frame(&args);
+            if needs_frame {
                 let raw_epoch = c.tail.lock().unwrap().raw.as_ref().map(|r| r.capture_epoch);
                 let cur_state = c.read(json!({ "op": "visual-check", "token": c.token }), cancel)?;
                 if raw_epoch.is_none() || cur_state["captureEpoch"].as_u64() != raw_epoch {
@@ -1070,7 +1102,7 @@ impl GshClient {
 
         let (mut result, raw_change) = if let Some(plan) = screen_plan {
             let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
-            run_screen(&c, &plan, cancel)
+            run_screen(&c, &plan, self.action_animations(), cancel)
         } else {
             (self.dispatch_op(tool, input, cancel, first_controls)?, None)
         };
@@ -1165,6 +1197,9 @@ impl GshClient {
                 if let (Some(page), false) = (ps, fresh) {
                     let url = browser_url(&args)?;
                     check_page(c, cancel, None)?;
+                    if let Some(host) = short_url_host(&url) {
+                        emit_fx(c, self.action_animations(), json!({ "kind": "banner", "text": format!("跳转网页 · {host}") }));
+                    }
                     c.needs_view.store(true, Ordering::Relaxed);
                     let ms = args.get("ms").and_then(is_safe_positive_int);
                     let detected = visit_page(c, &page, &url, ms, cancel)?;
@@ -1400,7 +1435,12 @@ impl GshClient {
                     }
                     Ok(out)
                 }
-                "gsh" => Ok(CallOutput::from_value(run_program(&c, &args, cancel)?)),
+                "gsh" => Ok(CallOutput::from_value(run_program(
+                    &c,
+                    &args,
+                    self.action_animations(),
+                    cancel,
+                )?)),
                 _ => Err(CoreError::new("invalid_action")),
             }
         }
@@ -1580,6 +1620,7 @@ impl GshClient {
                 .is_some_and(|r| r["foreground"].as_bool() == Some(true));
             let background_only = WINDOWS && !desktop && (background || !fg_true);
 
+            let init_size = parse_f64_2(&st["size"]);
             Ok(Arc::new(Connection {
                 id: conn_id,
                 channel: Arc::clone(&channel),
@@ -1596,6 +1637,7 @@ impl GshClient {
                 isolated: AtomicBool::new(false),
                 abort: Arc::new(AtomicBool::new(false)),
                 tail: Mutex::new(TailState::default()),
+                last_size: Mutex::new(init_size),
                 journal: Mutex::new(ContextJournal::new()),
                 browser: Mutex::new(None),
                 page_session: Mutex::new(None),
@@ -1623,6 +1665,7 @@ impl GshClient {
             let mut scan: Option<Value> = None;
             let mut browser_arc: Option<Arc<ChromiumSession>> = None;
 
+            let is_browser_url = browser_prep.as_ref().map(|p| p.url.clone());
             if let Some(prep) = browser_prep {
                 browser_arc = Some(Arc::clone(&prep.browser));
                 *next.browser.lock().unwrap() = Some(Arc::clone(&prep.browser));
@@ -1734,6 +1777,15 @@ impl GshClient {
             *self.current.lock().unwrap() = Some(Arc::clone(&next));
 
             self.start_live_stream(Arc::clone(&next));
+            if let Some(ref url) = is_browser_url {
+                if let Some(host) = short_url_host(url) {
+                    emit_fx(
+                        &next,
+                        self.action_animations(),
+                        json!({ "kind": "banner", "text": format!("打开网页 · {host}") }),
+                    );
+                }
+            }
 
             let has_page = next.page_session.lock().unwrap().is_some();
             let mut meta = Map::new();
@@ -2466,12 +2518,81 @@ where
     res
 }
 
+fn short_url_host(url: &str) -> Option<String> {
+    let (_, after) = url.split_once("://")?;
+    let auth = after.split(['/', '?', '#']).next()?;
+    if auth.is_empty() {
+        None
+    } else {
+        Some(auth.chars().take(36).collect())
+    }
+}
+
+fn human_key_badge(key: &str) -> String {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "enter" | "return" => "Enter".into(),
+        "back" | "alt+left" => "← 返回上一页".into(),
+        "forward" | "alt+right" => "→ 前进".into(),
+        "escape" | "esc" => "Esc".into(),
+        "tab" => "Tab".into(),
+        "backspace" => "Backspace".into(),
+        "delete" => "Delete".into(),
+        "space" => "Space".into(),
+        "up" | "arrowup" => "↑ 上".into(),
+        "down" | "arrowdown" => "↓ 下".into(),
+        "left" | "arrowleft" => "← 左".into(),
+        "right" | "arrowright" => "→ 右".into(),
+        "pageup" => "PageUp".into(),
+        "pagedown" => "PageDown".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
+        "ctrl+a" | "cmd+a" => "Ctrl + A".into(),
+        "ctrl+c" | "cmd+c" => "Ctrl + C".into(),
+        "ctrl+v" | "cmd+v" => "Ctrl + V".into(),
+        other => other.chars().take(24).collect(),
+    }
+}
+
+fn emit_fx(c: &Connection, enabled: bool, mut fx: Value) {
+    if !WINDOWS || !enabled || c.channel.is_closed() {
+        return;
+    }
+    if let Some(obj) = fx.as_object_mut() {
+        obj.insert("op".into(), json!("action-fx"));
+    }
+    let _ = c.read(fx, &AtomicBool::new(false));
+}
+
+fn item_bounds_norm(c: &Connection, item: &Value) -> Option<[f64; 4]> {
+    let b = parse_f64_4(&item["bounds"])?;
+    if b[2] <= 0.0 || b[3] <= 0.0 {
+        return None;
+    }
+    let size = c
+        .tail
+        .lock()
+        .unwrap()
+        .raw
+        .as_ref()
+        .map(|r| r.size)
+        .or_else(|| *c.last_size.lock().unwrap())?;
+    if size[0] <= 0.0 || size[1] <= 0.0 {
+        return None;
+    }
+    let x = (b[0] / size[0]).clamp(0.0, 0.996);
+    let y = (b[1] / size[1]).clamp(0.0, 0.996);
+    let w = (b[2] / size[0]).clamp(0.004, 1.0 - x);
+    let h = (b[3] / size[1]).clamp(0.004, 1.0 - y);
+    Some([x, y, w, h])
+}
+
 type ScreenRunOk = (CallOutput, Option<[f64; 4]>);
 type ScreenRunErr = (CoreError, usize, Option<String>);
 
 fn run_screen(
     c: &Connection,
     plan: &ScreenPlan,
+    animations: bool,
     cancel: &AtomicBool,
 ) -> (CallOutput, Option<[f64; 4]>) {
     let res = (|| -> Result<ScreenRunOk, ScreenRunErr> {
@@ -2511,6 +2632,7 @@ fn run_screen(
         let mut click_via: Option<String> = None;
         let mut observation: Option<&'static str> = None;
         let mut change_pixels: Option<[f64; 4]> = None;
+        let mut last_pt: Option<(f64, f64)> = None;
         let has_page = c.page_session.lock().unwrap().is_some();
 
         for (idx, step) in steps.iter().enumerate() {
@@ -2527,6 +2649,68 @@ fn run_screen(
                 sleep_until_cancel(ms, cancel, Some(&c.abort)).map_err(|e| (e, done, None))?;
                 done += 1;
                 continue;
+            }
+
+            if let (Some(sx), Some(sy)) = (step["x"].as_f64(), step["y"].as_f64()) {
+                last_pt = Some((sx, sy));
+            }
+            if animations {
+                match sop {
+                    "click" => {
+                        if let Some((sx, sy)) = last_pt {
+                            let label = if let Some(px) = plan.last_click_pixel {
+                                format!("点击 ({}, {})", px[0], px[1])
+                            } else {
+                                "点击".into()
+                            };
+                            emit_fx(c, true, json!({ "kind": "click", "x": sx, "y": sy, "label": label }));
+                        }
+                    }
+                    "scroll" => {
+                        let (sx, sy) = last_pt.unwrap_or((0.5, 0.5));
+                        let native_delta = step["delta"].as_f64().unwrap_or(-300.0);
+                        let dy = -native_delta; // positive = scroll down
+                        let label = if dy >= 0.0 { "向下翻页" } else { "向上翻页" };
+                        emit_fx(c, true, json!({ "kind": "scroll", "x": sx, "y": sy, "delta": dy, "label": label }));
+                    }
+                    "drag" => {
+                        if let (Some(ax), Some(ay), Some(bx), Some(by)) = (
+                            step["x"].as_f64(),
+                            step["y"].as_f64(),
+                            step["toX"].as_f64(),
+                            step["toY"].as_f64(),
+                        ) {
+                            let dur = step["durationMs"].as_u64().unwrap_or(420);
+                            emit_fx(c, true, json!({ "kind": "drag", "x": ax, "y": ay, "toX": bx, "toY": by, "moveMs": dur, "label": "拖动" }));
+                        }
+                    }
+                    "type" => {
+                        let txt = step["text"].as_str().unwrap_or("");
+                        let preview: String = txt.chars().take(28).collect();
+                        let mut fx = json!({ "kind": "type", "text": preview });
+                        if let Some((sx, sy)) = last_pt {
+                            fx["x"] = json!(sx);
+                            fx["y"] = json!(sy);
+                        }
+                        emit_fx(c, true, fx);
+                    }
+                    "key" => {
+                        let k = step["key"].as_str().unwrap_or("");
+                        let next_is_type = steps
+                            .get(idx + 1)
+                            .and_then(|s| s["op"].as_str())
+                            == Some("type");
+                        if !(k.eq_ignore_ascii_case("ctrl+a") && next_is_type) {
+                            let mut fx = json!({ "kind": "key", "key": human_key_badge(k) });
+                            if let Some((sx, sy)) = last_pt {
+                                fx["x"] = json!(sx);
+                                fx["y"] = json!(sy);
+                            }
+                            emit_fx(c, true, fx);
+                        }
+                    }
+                    _ => {}
+                }
             }
 
             let action_id = new_uuid();
@@ -2812,6 +2996,7 @@ fn control_action(
 
 struct ConnProgramIo<'a> {
     conn: &'a Connection,
+    animations: bool,
 }
 
 impl ConnProgramIo<'_> {
@@ -2836,6 +3021,53 @@ impl ConnProgramIo<'_> {
             }
             item.get("ref")
         };
+        if self.animations {
+            let name = item["name"].as_str().unwrap_or("").trim();
+            let short_name: String = name.chars().take(24).collect();
+            let norm_rect = item_bounds_norm(self.conn, item);
+            match op {
+                "press" => {
+                    let is_chk = item["role"].as_str() == Some("AXCheckBox");
+                    let verb = if is_chk { "勾选" } else { "点击" };
+                    let label = if short_name.is_empty() {
+                        verb.to_string()
+                    } else {
+                        format!("{verb} · {short_name}")
+                    };
+                    if let Some(r) = norm_rect {
+                        emit_fx(
+                            self.conn,
+                            true,
+                            json!({ "kind": if is_chk { "check" } else { "click" }, "rect": r, "label": label }),
+                        );
+                    } else {
+                        emit_fx(self.conn, true, json!({ "kind": "banner", "text": label }));
+                    }
+                }
+                "set" => {
+                    let preview: String = text.unwrap_or("").chars().take(26).collect();
+                    let label = if short_name.is_empty() {
+                        "输入内容".to_string()
+                    } else {
+                        format!("输入 · {short_name}")
+                    };
+                    let mut fx = json!({ "kind": "type", "text": preview, "label": label });
+                    if let Some(r) = norm_rect {
+                        fx["rect"] = json!(r);
+                    }
+                    emit_fx(self.conn, true, fx);
+                }
+                "reveal" | "center" => {
+                    let label = if short_name.is_empty() {
+                        "定位控件".to_string()
+                    } else {
+                        format!("定位 · {short_name}")
+                    };
+                    emit_fx(self.conn, true, json!({ "kind": "banner", "text": label }));
+                }
+                _ => {}
+            }
+        }
         let r = control_action(self.conn, op, target, text, cancel)
             .map_err(|e| ProgramStepError::code(e.code))?;
         if r["ok"].as_bool() != Some(true) {
@@ -2898,7 +3130,12 @@ impl ProgramIo for ConnProgramIo<'_> {
     }
 }
 
-fn run_program(c: &Connection, args: &Value, cancel: &AtomicBool) -> Result<Value, CoreError> {
+fn run_program(
+    c: &Connection,
+    args: &Value,
+    animations: bool,
+    cancel: &AtomicBool,
+) -> Result<Value, CoreError> {
     let op = args["op"].as_str().unwrap_or("");
     if matches!(op, "press" | "set" | "center") {
         if args.get("ms").is_some() || args.get("stableMs").is_some() {
@@ -2912,7 +3149,10 @@ fn run_program(c: &Connection, args: &Value, cancel: &AtomicBool) -> Result<Valu
             cancel,
         );
     }
-    let mut io = ConnProgramIo { conn: c };
+    let mut io = ConnProgramIo {
+        conn: c,
+        animations,
+    };
     Ok(execute_program(args, &mut io, cancel))
 }
 

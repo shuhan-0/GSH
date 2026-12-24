@@ -789,3 +789,106 @@ fn live_e2e_4_mspaint_generalization() {
             .status();
     }
 }
+
+#[test]
+#[ignore]
+fn live_e2e_5_voice_skydive_cards_and_action_fx() {
+    let Some(wav) = synthesize_spoken_wav("请告诉我当前页面的概览码是什么？") else {
+        println!("[VOICE_SKYDIVE] SKIPPED (no Windows SAPI TTS)");
+        return;
+    };
+    let srv = TestServer::start();
+    let (app, watcher) = make_app();
+    app.start();
+    let warmed = watcher.wait_for(Duration::from_secs(60), |s| {
+        s["phase"] == "idle" && s["warmMs"].is_number()
+    });
+    assert_eq!(warmed["animations"], true, "action animations should default to enabled");
+
+    let sid = app.session_id();
+    // 1. Open local console in real background Chromium & perform tab clicks so live 60fps
+    //    action-fx (Banner + Click) exercise the overlay on a real browser window while keeping
+    //    the overview code SIMPLE-4021 visible on screen for the follow-up voice query.
+    watcher.reset_turn_telemetry();
+    app.send(&json!({
+        "id": sid,
+        "text": format!(
+            "用临时浏览器打开 {} ，先点击“配置”页签，再点回“总览”页签，然后简短回复“已就绪”。",
+            srv.url
+        ),
+        "model": "gemma4",
+        "control": true,
+        "fast": true,
+        "hive": true
+    }))
+    .expect("send setup browser turn");
+    let s1 = watcher.wait_for(Duration::from_secs(120), |s| {
+        s["id"] == sid && s["count"] == 1 && s["phase"] == "idle" && s["turn"]["elapsed"].is_number()
+    });
+    let t1 = &s1["turn"];
+    let steps1 = turn_steps(t1);
+    println!(
+        "[VOICE_SKYDIVE_1_FX] elapsed={}ms steps={} err={:?} ans={:?}",
+        t1["elapsed"],
+        steps1.len(),
+        t1["error"],
+        turn_text(t1)
+    );
+    assert!(t1["error"].is_null(), "setup turn error: {:?}", t1["error"]);
+    assert!(!steps1.is_empty(), "expected real browser steps triggering live action-fx");
+
+    // 2. Simulate mic recording banner on the connected target window + real 16kHz Chinese voice query.
+    app.notify_listening(true);
+    thread::sleep(Duration::from_millis(120));
+    watcher.reset_turn_telemetry();
+    app.handle_voice(json!({
+        "id": sid,
+        "wavBase64": STANDARD.encode(&wav),
+        "sampleRate": 16000,
+        "text": "",
+        "model": "gemma4",
+        "control": true,
+        "fast": true,
+        "hive": true
+    }));
+    let s2 = watcher.wait_for(Duration::from_secs(90), |s| {
+        s["id"] == sid && s["count"] == 2 && s["phase"] == "idle" && s["turn"]["elapsed"].is_number()
+    });
+    let t2 = &s2["turn"];
+    let ans2 = turn_text(t2);
+    let (_, _, saw_asr, _, errs) = watcher.telemetry();
+    println!(
+        "[VOICE_SKYDIVE_2_CARD] wavBytes={} sawAsrFallback={} annotated={} elapsed={}ms err={:?} ans={:?} errs={:?}",
+        wav.len(),
+        saw_asr,
+        s2["annotated"],
+        t2["elapsed"],
+        t2["error"],
+        ans2,
+        errs
+    );
+    assert!(!saw_asr, "expected native Gemma-4 audio without ASR fallback");
+    assert!(t2["error"].is_null(), "voice turn error: {:?}", t2["error"]);
+    assert!(
+        ans2.contains("SIMPLE-4021"),
+        "expected model to read SIMPLE-4021 from connected browser via voice: {ans2}"
+    );
+    assert_eq!(
+        s2["annotated"], true,
+        "expected Skydive on-screen reply/question card on connected window after voice turn"
+    );
+
+    // 3. Clear on-screen card + verify live animations toggle.
+    app.clear_annotations();
+    let cleared = watcher.wait_for(Duration::from_secs(10), |s| s["annotated"] == false);
+    assert_eq!(cleared["annotated"], false);
+
+    app.configure(&json!({ "animations": false }));
+    let anim_off = watcher.wait_for(Duration::from_secs(10), |s| s["animations"] == false);
+    assert_eq!(anim_off["animations"], false);
+    app.configure(&json!({ "animations": true }));
+    let anim_on = watcher.wait_for(Duration::from_secs(10), |s| s["animations"] == true);
+    assert_eq!(anim_on["animations"], true);
+
+    app.close();
+}

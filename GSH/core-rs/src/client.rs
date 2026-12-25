@@ -659,6 +659,7 @@ struct Connection {
     abort: Arc<AtomicBool>,
     tail: Mutex<TailState>,
     last_size: Mutex<Option<[f64; 2]>>,
+    last_fx_point: Mutex<Option<[f64; 2]>>,
     journal: Mutex<ContextJournal>,
     browser: Mutex<Option<Arc<ChromiumSession>>>,
     page_session: Mutex<Option<Arc<PageSession>>>,
@@ -799,13 +800,28 @@ impl GshClient {
         self.current.lock().unwrap().is_some()
     }
 
-    /// Fire-and-forget DeepSeek-Harness-style overlay animation / HUD banner on the connected window.
+    /// Fire-and-forget overlay animation / HUD banner on the connected window.
     pub fn play_fx(&self, fx: Value) {
         if !self.action_animations() {
             return;
         }
         if let Some(c) = self.current_conn() {
             emit_fx(&c, true, fx);
+        }
+    }
+
+    /// Keep the Cobalt takeover border and virtual pointer persistently alive during a turn,
+    /// and smoothly fade them out once the assistant finishes.
+    pub fn set_fx_session(&self, active: bool, thinking: bool) {
+        if !self.action_animations() {
+            return;
+        }
+        if let Some(c) = self.current_conn() {
+            emit_fx(
+                &c,
+                true,
+                json!({ "kind": "session", "active": active, "thinking": thinking }),
+            );
         }
     }
 
@@ -1638,6 +1654,7 @@ impl GshClient {
                 abort: Arc::new(AtomicBool::new(false)),
                 tail: Mutex::new(TailState::default()),
                 last_size: Mutex::new(init_size),
+                last_fx_point: Mutex::new(None),
                 journal: Mutex::new(ContextJournal::new()),
                 browser: Mutex::new(None),
                 page_session: Mutex::new(None),
@@ -1777,6 +1794,9 @@ impl GshClient {
             *self.current.lock().unwrap() = Some(Arc::clone(&next));
 
             self.start_live_stream(Arc::clone(&next));
+            if self.action_animations() {
+                emit_fx(&next, true, json!({ "kind": "session", "active": true, "thinking": false }));
+            }
             if let Some(ref url) = is_browser_url {
                 if let Some(host) = short_url_host(url) {
                     emit_fx(
@@ -2563,6 +2583,52 @@ fn emit_fx(c: &Connection, enabled: bool, mut fx: Value) {
     let _ = c.read(fx, &AtomicBool::new(false));
 }
 
+/// Phase 1 of continuous action FX: glide the persistent 240Hz virtual cursor smoothly from
+/// its real previous resting point onto the target BEFORE dispatching the real input, so the
+/// impact ripple and actual UI reaction happen at the exact millisecond the cursor lands.
+fn glide_to_target(
+    c: &Connection,
+    animations: bool,
+    target: [f64; 2],
+    rect: Option<[f64; 4]>,
+    label: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<(), CoreError> {
+    if !animations || !WINDOWS {
+        return Ok(());
+    }
+    let prev = {
+        let mut g = c.last_fx_point.lock().unwrap();
+        let p = *g;
+        *g = Some(target);
+        p
+    };
+    let dist = match prev {
+        Some([px, py]) => (target[0] - px).hypot(target[1] - py),
+        None => 0.24,
+    };
+    if dist < 0.014 {
+        return Ok(());
+    }
+    let move_ms = (90.0 + dist * 140.0).clamp(90.0, 170.0).round() as u64;
+    let mut fx = json!({
+        "kind": "move",
+        "x": target[0],
+        "y": target[1],
+        "moveMs": move_ms,
+    });
+    if let Some(r) = rect {
+        fx["rect"] = json!(r);
+    }
+    if let Some(lbl) = label {
+        if !lbl.is_empty() {
+            fx["label"] = json!(lbl);
+        }
+    }
+    emit_fx(c, true, fx);
+    sleep_until_cancel(move_ms, cancel, Some(&c.abort))
+}
+
 fn item_bounds_norm(c: &Connection, item: &Value) -> Option<[f64; 4]> {
     let b = parse_f64_4(&item["bounds"])?;
     if b[2] <= 0.0 || b[3] <= 0.0 {
@@ -2663,6 +2729,8 @@ fn run_screen(
                             } else {
                                 "点击".into()
                             };
+                            glide_to_target(c, true, [sx, sy], None, Some(&label), cancel)
+                                .map_err(|e| (e, done, None))?;
                             emit_fx(c, true, json!({ "kind": "click", "x": sx, "y": sy, "label": label }));
                         }
                     }
@@ -2671,6 +2739,8 @@ fn run_screen(
                         let native_delta = step["delta"].as_f64().unwrap_or(-300.0);
                         let dy = -native_delta; // positive = scroll down
                         let label = if dy >= 0.0 { "向下翻页" } else { "向上翻页" };
+                        glide_to_target(c, true, [sx, sy], None, None, cancel)
+                            .map_err(|e| (e, done, None))?;
                         emit_fx(c, true, json!({ "kind": "scroll", "x": sx, "y": sy, "delta": dy, "label": label }));
                     }
                     "drag" => {
@@ -2681,6 +2751,9 @@ fn run_screen(
                             step["toY"].as_f64(),
                         ) {
                             let dur = step["durationMs"].as_u64().unwrap_or(420);
+                            glide_to_target(c, true, [ax, ay], None, Some("拖动"), cancel)
+                                .map_err(|e| (e, done, None))?;
+                            *c.last_fx_point.lock().unwrap() = Some([bx, by]);
                             emit_fx(c, true, json!({ "kind": "drag", "x": ax, "y": ay, "toX": bx, "toY": by, "moveMs": dur, "label": "拖动" }));
                         }
                     }
@@ -2689,6 +2762,8 @@ fn run_screen(
                         let preview: String = txt.chars().take(28).collect();
                         let mut fx = json!({ "kind": "type", "text": preview });
                         if let Some((sx, sy)) = last_pt {
+                            glide_to_target(c, true, [sx, sy], None, None, cancel)
+                                .map_err(|e| (e, done, None))?;
                             fx["x"] = json!(sx);
                             fx["y"] = json!(sy);
                         }
@@ -3035,6 +3110,9 @@ impl ConnProgramIo<'_> {
                         format!("{verb} · {short_name}")
                     };
                     if let Some(r) = norm_rect {
+                        let center = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+                        glide_to_target(self.conn, true, center, Some(r), Some(&label), cancel)
+                            .map_err(|e| ProgramStepError::code(e.code))?;
                         emit_fx(
                             self.conn,
                             true,
@@ -3053,6 +3131,9 @@ impl ConnProgramIo<'_> {
                     };
                     let mut fx = json!({ "kind": "type", "text": preview, "label": label });
                     if let Some(r) = norm_rect {
+                        let center = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+                        glide_to_target(self.conn, true, center, Some(r), None, cancel)
+                            .map_err(|e| ProgramStepError::code(e.code))?;
                         fx["rect"] = json!(r);
                     }
                     emit_fx(self.conn, true, fx);

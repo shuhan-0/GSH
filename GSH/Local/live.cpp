@@ -287,7 +287,7 @@ class LiveDecoder {
                 }
                 const llama_pos p0 = s.pos;
                 auto tl = clock_type::now();
-                check(mtmd_helper_decode_image_chunk(vision, ctx, chunk, embd_ptr, s.pos, seq, 512, &s.pos, nullptr, nullptr) == 0,
+                check(mtmd_helper_decode_image_chunk(vision, ctx, chunk, embd_ptr, s.pos, seq, 1024, &s.pos, nullptr, nullptr) == 0,
                       "vision prefill failed");
                 llama_synchronize(ctx);
                 llm_us += elapsed_us(tl);
@@ -295,7 +295,7 @@ class LiveDecoder {
             } else {
                 if (type == MTMD_INPUT_CHUNK_TYPE_AUDIO) ++media_idx;
                 auto tl = clock_type::now();
-                check(mtmd_helper_eval_chunk_single(vision, ctx, chunk, s.pos, seq, 512, want_logits, &s.pos) == 0,
+                check(mtmd_helper_eval_chunk_single(vision, ctx, chunk, s.pos, seq, 1024, want_logits, &s.pos) == 0,
                       "prefill failed");
                 llama_synchronize(ctx);
                 llm_us += elapsed_us(tl);
@@ -647,7 +647,7 @@ int main(int argc, char **argv) try {
     auto params = llama_context_default_params();
     params.n_ctx = std::stoi(argv[5]);
     params.n_batch = 1024;
-    params.n_ubatch = 512;
+    params.n_ubatch = 1024;
     params.n_seq_max = MAX_SLOTS;
     params.n_threads = params.n_threads_batch = 4;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;

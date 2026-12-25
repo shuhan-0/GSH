@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::{
     cell::{Cell, RefCell},
     ptr::{null, null_mut},
+    sync::Arc,
 };
 use view::{model_name, seconds, Action, TextPos, View, EXAMPLES};
 use windows_sys::{
@@ -41,6 +42,22 @@ const INPUT: u32 = WM_APP + 3;
 const EDIT_ID: usize = 100;
 const NOTICE: usize = 2;
 const MIC_TIMER: usize = 3;
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on"
+        )
+    })
+}
+
+fn voice_lab_stream_configured() -> bool {
+    env_flag("GSH_VOICE_LAB")
+        && std::env::var("GSH_VOICE_LAB_XASR_STREAM_URL")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+}
 
 fn available_models(v: &View) -> Vec<String> {
     v.state["models"]
@@ -364,22 +381,48 @@ impl Window {
         self.view.recording = false;
         self.view.mic_level = 0;
         self.sync_edit_hint();
+        let stream_enabled = voice_lab_stream_configured();
+        let stream_id = self.view.state["id"].clone();
         let rec_err = rec.take_error();
         let pcm = rec.finish();
         if let Some(err) = rec_err {
+            if stream_enabled {
+                self.send(json!({
+                    "type": "voice_lab_stream_cancel",
+                    "id": stream_id
+                }));
+            }
             self.notice(&err);
             return;
         }
         if !send_audio {
+            if stream_enabled {
+                self.send(json!({
+                    "type": "voice_lab_stream_cancel",
+                    "id": stream_id
+                }));
+            }
             self.notice("已取消录音");
             return;
         }
         if !self.view.can_mic() {
+            if stream_enabled {
+                self.send(json!({
+                    "type": "voice_lab_stream_cancel",
+                    "id": stream_id
+                }));
+            }
             self.notice("当前状态无法发送语音，请稍后重试");
             return;
         }
         // Minimum ~250 ms at 16 kHz mono 16-bit PCM (8,000 bytes).
         if pcm.len() < (mic::SAMPLE_RATE as usize) / 2 {
+            if stream_enabled {
+                self.send(json!({
+                    "type": "voice_lab_stream_cancel",
+                    "id": stream_id
+                }));
+            }
             self.notice("录音过短，请多说几个字再发送");
             return;
         }
@@ -393,8 +436,9 @@ impl Window {
         } else if !draft.trim().is_empty() {
             SetWindowTextW(self.edit, w!(""));
         }
+        let voice_type = env_flag("GSH_VOICE_LAB");
         self.send(json!({
-            "type": "voice",
+            "type": if voice_type { "voice_lab" } else { "voice" },
             "id": id,
             "pcmBase64": pcm_b64,
             "sampleRate": mic::SAMPLE_RATE,
@@ -417,7 +461,30 @@ impl Window {
                 } else if !self.view.can_mic() {
                     self.notice("当前状态不支持录音，请等待就绪或新建对话");
                 } else {
-                    match mic::Recorder::start() {
+                    let stream_sender = if voice_lab_stream_configured() {
+                        self.app.as_ref().map(Runtime::input_sender)
+                    } else {
+                        None
+                    };
+                    if stream_sender.is_some() {
+                        self.send(json!({
+                            "type": "voice_lab_stream_start",
+                            "id": id.clone(),
+                            "sampleRate": mic::SAMPLE_RATE
+                        }));
+                    }
+                    let stream_id = id.as_str().unwrap_or("").to_string();
+                    let callback = stream_sender.map(|sender| {
+                        let stream_id = stream_id.clone();
+                        Arc::new(move |chunk: &[u8]| {
+                            let _ = sender.send(json!({
+                                "type": "voice_lab_stream_chunk",
+                                "id": stream_id,
+                                "pcmBase64": STANDARD.encode(chunk)
+                            }));
+                        }) as mic::ChunkCallback
+                    });
+                    match mic::Recorder::start_with_callback(callback) {
                         Ok(rec) => {
                             self.recorder = Some(rec);
                             self.view.recording = true;

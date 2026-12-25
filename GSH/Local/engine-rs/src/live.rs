@@ -38,53 +38,401 @@ pub const SLOT_WORKER: u32 = 1;
 pub const SLOT_WORKER_BASE: u32 = 2;
 pub const SLOT_QUEEN: u32 = 3;
 
-pub const HELP_TOOLS: &str = concat!(
-    "Reply freely in the user’s language. You can mix ordinary text and actions in the same response. When you want to call a tool, emit:\n",
-    "<|tool_call>call:vision{action:<|\"|>browser<|\"|>,url:<|\"|>https://example.org/<|\"|>}<tool_call|>\n",
-    "Each <tool_call|> immediately inserts the real <|tool_response>...<tool_response|> (and screenshot) into your stream. Continue using that evidence. Never invent tool results.\n",
-    "Tools:\n",
-    "- vision: action in windows (optional app), connect (app, window, or pid — never url), browser (full https:// URL), view, elements (document?), context, wait, recall, audio, disconnect. Examples: call:vision{action:<|\"|>connect<|\"|>,window:12345,pid:6789}, call:vision{action:<|\"|>windows<|\"|>,app:<|\"|>notepad<|\"|>}.\n",
-    "- screen: PNG pixels of latest screenshot. Click: call:screen{x:200,y:150}; scroll down: call:screen{dy:500} (negative=UP); type: call:screen{x:200,y:150,text:<|\"|>hi<|\"|>,key:<|\"|>enter<|\"|>}; drag: call:screen{x:100,y:120,toX:300,toY:220}; fresh screenshot: call:screen{}.\n",
-    "- gsh: accessibility controls by ref, name, or contains: op in press, set, check, reveal, center, wait, read, run (e.g. call:gsh{op:<|\"|>press<|\"|>,name:<|\"|>Submit<|\"|>}, call:gsh{op:<|\"|>set<|\"|>,name:<|\"|>Key<|\"|>,text:<|\"|>abc<|\"|>}, call:gsh{op:<|\"|>check<|\"|>,role:<|\"|>AXCheckBox<|\"|>,name:<|\"|>Agree<|\"|>,checked:true}).\n",
-    "- annotate: click-through overlay & Skydive-style reply/question cards on the connected window: marks:[{type:<|\"|>box|circle|arrow|pin|callout|spotlight|pulse|reply|question<|\"|>,x?,y?,width?,height?,toX?,toY?,radius?,title?,label?,options?:[<|\"|>选项1<|\"|>,<|\"|>选项2<|\"|>],position?:<|\"|>top|bottom<|\"|>,badge?,color?}] or clear:true. Use type:<|\"|>reply<|\"|> or type:<|\"|>question<|\"|> (with options when asking the user to choose, especially on voice input) so the user sees answers and questions right on screen.\n",
-    "Keep emitting tool calls without filler narration until the user’s goal is actually complete; never stop mid-task saying you will wait or continue later. When live screen updates or [实时补充] user steering (text or audio) arrive, adapt immediately."
-);
+pub const HELP_QUEEN: &str =
+    "You oversee a multi-step task on the connected window. Use delegate for the next step, annotate when helpful, or reply directly once done.";
 
-pub const HELP_QUEEN: &str = concat!(
-    "You are the high-altitude coordinator overseeing a multi-step computer task on an already connected window.\n",
-    "Keep your view strictly on the top-level user goal, the latest screenshot, and short worker reports.\n",
-    "Available calls:\n",
-    "- delegate: hand ONE focused concrete next step (1-3 actions) to an isolated GSH worker:\n",
-    "  <|tool_call>call:delegate{goal:<|\"|>Scroll down to the Settings section and click Save<|\"|>}<tool_call|>\n",
-    "- annotate: when visually guiding the user or asking/answering directly on screen (e.g. voice confirmation): marks:[{type:<|\"|>box|circle|arrow|pin|callout|spotlight|pulse|reply|question<|\"|>,x?,y?,width?,height?,toX?,toY?,radius?,title?,label?,options?,position?,badge?,color?}] or clear:true.\n",
-    "When the user’s top-level goal is satisfied (or needs user input), do NOT call delegate — reply directly and concisely in the user’s language."
-);
-
-pub fn help_worker() -> String {
-    format!(
-        concat!(
-            "You are a focused GSH execution worker operating on the already-connected window.\n",
-            "Complete ONLY the single concrete sub-goal assigned to you using vision, screen, gsh, or annotate, then report the observed result in one short sentence.\n",
-            "Do not open a new browser unless the sub-goal explicitly asks for a new URL.\n",
-            "{}"
-        ),
-        HELP_TOOLS
-    )
-}
+pub const HELP_WORKER: &str =
+    "Complete the assigned sub-step on the connected window using your tools, then briefly report what happened.";
 
 pub const TURN_SEP: &str = "<turn|>\n";
 pub const OPEN_USER_HEADER: &str = "<|turn>user\n";
 
-pub fn system_prefix(body: &str, thinking: bool) -> String {
+/// Format a JSON value using the exact Google Gemma 4 Canonical Chat Template rules.
+pub fn format_gemma4_arg(v: &Value, escape_keys: bool) -> String {
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => format!("<|\"|>{}<|\"|>", literal(s)),
+        Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format_gemma4_arg(item, escape_keys));
+            }
+            out.push(']');
+            out
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            let mut out = String::from("{");
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if escape_keys {
+                    out.push_str(&format!("<|\"|>{}<|\"|>", literal(k)));
+                } else {
+                    out.push_str(k);
+                }
+                out.push(':');
+                out.push_str(&format_gemma4_arg(&map[*k], escape_keys));
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
+fn format_gemma4_parameters(props: &Map<String, Value>) -> String {
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort_unstable();
+    let mut out = String::new();
+    for (idx, key) in keys.iter().enumerate() {
+        let Some(val) = props.get(*key).and_then(Value::as_object) else {
+            continue;
+        };
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(key);
+        out.push_str(":{");
+        let mut comma = false;
+        let push_sep = |s: &mut String, c: &mut bool| {
+            if *c {
+                s.push(',');
+            } else {
+                *c = true;
+            }
+        };
+        if let Some(desc) = val.get("description").and_then(Value::as_str) {
+            if !desc.is_empty() {
+                push_sep(&mut out, &mut comma);
+                out.push_str(&format!("description:<|\"|>{}<|\"|>", literal(desc)));
+            }
+        }
+        let ty_upper = val
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("string")
+            .to_ascii_uppercase();
+        if ty_upper == "STRING" {
+            if let Some(en) = val.get("enum") {
+                push_sep(&mut out, &mut comma);
+                out.push_str("enum:");
+                out.push_str(&format_gemma4_arg(en, true));
+            }
+        } else if ty_upper == "ARRAY" {
+            if let Some(items) = val.get("items").and_then(Value::as_object) {
+                push_sep(&mut out, &mut comma);
+                out.push_str("items:{");
+                let mut ikeys: Vec<&String> = items.keys().collect();
+                ikeys.sort_unstable();
+                let mut ifirst = false;
+                for ik in ikeys {
+                    let iv = &items[ik];
+                    if iv.is_null() {
+                        continue;
+                    }
+                    if ifirst {
+                        out.push(',');
+                    }
+                    ifirst = true;
+                    if ik == "properties" {
+                        out.push_str("properties:{");
+                        if let Some(ip) = iv.as_object() {
+                            out.push_str(&format_gemma4_parameters(ip));
+                        }
+                        out.push('}');
+                    } else if ik == "required" {
+                        out.push_str("required:[");
+                        if let Some(req) = iv.as_array() {
+                            for (ri, r) in req.iter().enumerate() {
+                                if ri > 0 {
+                                    out.push(',');
+                                }
+                                if let Some(rs) = r.as_str() {
+                                    out.push_str(&format!("<|\"|>{}<|\"|>", literal(rs)));
+                                }
+                            }
+                        }
+                        out.push(']');
+                    } else if ik == "type" {
+                        if let Some(ts) = iv.as_str() {
+                            out.push_str(&format!("type:<|\"|>{}<|\"|>", ts.to_ascii_uppercase()));
+                        } else {
+                            out.push_str("type:");
+                            out.push_str(&format_gemma4_arg(iv, true));
+                        }
+                    } else {
+                        out.push_str(ik);
+                        out.push(':');
+                        out.push_str(&format_gemma4_arg(iv, true));
+                    }
+                }
+                out.push('}');
+            }
+        }
+        if val.get("nullable").and_then(Value::as_bool) == Some(true) {
+            push_sep(&mut out, &mut comma);
+            out.push_str("nullable:true");
+        }
+        if ty_upper == "OBJECT" {
+            if let Some(sub_props) = val.get("properties").and_then(Value::as_object) {
+                push_sep(&mut out, &mut comma);
+                out.push_str("properties:{");
+                out.push_str(&format_gemma4_parameters(sub_props));
+                out.push('}');
+            }
+            if let Some(req) = val.get("required").and_then(Value::as_array) {
+                if !req.is_empty() {
+                    push_sep(&mut out, &mut comma);
+                    out.push_str("required:[");
+                    for (ri, r) in req.iter().enumerate() {
+                        if ri > 0 {
+                            out.push(',');
+                        }
+                        if let Some(rs) = r.as_str() {
+                            out.push_str(&format!("<|\"|>{}<|\"|>", literal(rs)));
+                        }
+                    }
+                    out.push(']');
+                }
+            }
+        }
+        push_sep(&mut out, &mut comma);
+        out.push_str(&format!("type:<|\"|>{ty_upper}<|\"|>}}"));
+    }
+    out
+}
+
+/// Format an MCP tool definition into Google Gemma 4's native `<|tool>declaration:...<tool|>` block.
+pub fn format_gemma4_declaration(tool: &Value) -> Option<String> {
+    let name = tool["name"].as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let desc = tool["description"].as_str().unwrap_or("");
+    let schema = tool
+        .get("inputSchema")
+        .or_else(|| tool.get("parameters"))
+        .and_then(Value::as_object);
+
+    let mut out = format!("<|tool>declaration:{name}{{description:<|\"|>{}<|\"|>", literal(desc));
+    if let Some(params) = schema {
+        out.push_str(",parameters:{");
+        let mut need_comma = false;
+        if let Some(props) = params.get("properties").and_then(Value::as_object) {
+            if !props.is_empty() {
+                out.push_str("properties:{");
+                out.push_str(&format_gemma4_parameters(props));
+                out.push('}');
+                need_comma = true;
+            }
+        }
+        if let Some(req) = params.get("required").and_then(Value::as_array) {
+            if !req.is_empty() {
+                if need_comma {
+                    out.push(',');
+                }
+                out.push_str("required:[");
+                for (i, item) in req.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if let Some(s) = item.as_str() {
+                        out.push_str(&format!("<|\"|>{}<|\"|>", literal(s)));
+                    }
+                }
+                out.push(']');
+                need_comma = true;
+            }
+        }
+        if let Some(ty) = params.get("type").and_then(Value::as_str) {
+            if need_comma {
+                out.push(',');
+            }
+            out.push_str(&format!("type:<|\"|>{}<|\"|>", ty.to_ascii_uppercase()));
+        }
+        out.push('}');
+    }
+    out.push_str("}<tool|>");
+    Some(out)
+}
+
+pub fn format_gemma4_declarations(tool_defs: &[Value]) -> String {
+    let mut out = String::new();
+    for t in tool_defs {
+        if let Some(decl) = format_gemma4_declaration(t) {
+            out.push_str(&decl);
+        }
+    }
+    out
+}
+
+fn strip_prop_descriptions(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, val) in map {
+                if matches!(
+                    k.as_str(),
+                    "description" | "additionalProperties" | "minimum" | "maximum" | "minItems" | "maxItems"
+                ) {
+                    continue;
+                }
+                out.insert(k.clone(), strip_prop_descriptions(val));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(strip_prop_descriptions).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Project full MCP tool schemas to concise native Gemma 4 declarations for the local 2B
+/// model (cutting ~3.2k tokens of verbose schema prose down to ~550 tokens with every tool
+/// capability intact).
+pub fn local_tool_defs(full_defs: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(full_defs.len());
+    for def in full_defs {
+        let name = def["name"].as_str().unwrap_or("");
+        let schema = def
+            .get("inputSchema")
+            .or_else(|| def.get("parameters"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let Some(full_props) = schema.get("properties").and_then(Value::as_object) else {
+            out.push(def.clone());
+            continue;
+        };
+        let pick = |keys: &[&str]| -> Map<String, Value> {
+            let mut m = Map::new();
+            for k in keys {
+                if let Some(v) = full_props.get(*k) {
+                    m.insert((*k).to_string(), strip_prop_descriptions(v));
+                }
+            }
+            m
+        };
+        let projected = match name {
+            "vision" => json!({
+                "name": "vision",
+                "description": "Observe windows or open a website in a background browser. Use action \"browser\" with url to open a webpage, \"windows\" to list windows, \"connect\" with app/window/pid, \"view\" for a screenshot, \"elements\" or \"context\" to read controls/text (document:true for webpages), \"audio\" with enable, or \"disconnect\".",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": Value::Object(pick(&[
+                        "action", "url", "app", "window", "pid", "document", "level", "rect", "full", "filter", "ms", "enable"
+                    ]))
+                }
+            }),
+            "screen" => json!({
+                "name": "screen",
+                "description": "Act on screenshot PNG pixels (imageSize). Empty {} takes a screenshot. Click with x,y; scroll with dy (positive down, negative up); type with text (pass x,y to click first, replace:true to overwrite); press key with key; drag with x,y,toX,toY.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": Value::Object(pick(&[
+                        "x", "y", "toX", "toY", "dy", "text", "replace", "key", "waitMs"
+                    ]))
+                }
+            }),
+            "gsh" => json!({
+                "name": "gsh",
+                "description": "Operate named controls directly by name, contains, or ref: op \"press\" clicks a button/tab/link, \"set\" fills a field with text, \"check\" toggles a checkbox with checked, \"reveal\" or \"center\" scrolls to it, \"read\" reads text/rows.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["op"],
+                    "properties": Value::Object(pick(&[
+                        "op", "ref", "name", "role", "contains", "text", "checked", "mode", "as", "ms"
+                    ]))
+                }
+            }),
+            "annotate" => {
+                let mut mark_props = Map::new();
+                if let Some(mp) = full_props
+                    .get("marks")
+                    .and_then(|m| m.get("items"))
+                    .and_then(|i| i.get("properties"))
+                    .and_then(Value::as_object)
+                {
+                    for k in [
+                        "type", "x", "y", "width", "height", "toX", "toY", "radius", "title",
+                        "label", "options", "position", "color",
+                    ] {
+                        if let Some(v) = mp.get(k) {
+                            mark_props.insert(k.to_string(), strip_prop_descriptions(v));
+                        }
+                    }
+                }
+                let mut props = pick(&["clear", "replace", "ttlMs"]);
+                props.insert(
+                    "marks".into(),
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["type"],
+                            "properties": Value::Object(mark_props),
+                        }
+                    }),
+                );
+                json!({
+                    "name": "annotate",
+                    "description": "Draw click-through marks or reply/question cards on the connected window (clear:true removes). marks[].type: box, circle, arrow, pin, callout, spotlight, pulse (pixels), or reply/question (label, optional options/position).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": Value::Object(props)
+                    }
+                })
+            }
+            _ => def.clone(),
+        };
+        out.push(projected);
+    }
+    out
+}
+
+/// Canonical Gemma 4 `<|turn>system\n[<|think|>\n]{instructions}{tool_declarations}<turn|>\n`.
+pub fn build_system_turn(instructions: &str, tool_defs: &[Value], thinking: bool) -> String {
     let mut out = String::from("<|turn>system\n");
     if thinking {
         out.push_str("<|think|>\n");
     }
+    let body = instructions.trim();
     if !body.is_empty() {
         out.push_str(body);
-        out.push('\n');
     }
+    if !tool_defs.is_empty() {
+        let lean = local_tool_defs(tool_defs);
+        out.push_str(&format_gemma4_declarations(&lean));
+    }
+    out.push_str(TURN_SEP);
     out
+}
+
+/// Format tool response fields (without closing `}<tool_response|>`) using Gemma 4's
+/// canonical sorted `key:value` syntax.
+pub fn format_gemma4_tool_response_fields(raw_text: &str) -> String {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_text) {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort_unstable();
+        let mut inner = String::new();
+        for (i, k) in keys.iter().enumerate() {
+            if i > 0 {
+                inner.push(',');
+            }
+            inner.push_str(k);
+            inner.push(':');
+            inner.push_str(&format_gemma4_arg(&map[*k], false));
+        }
+        inner
+    } else {
+        format!("value:<|\"|>{}<|\"|>", literal(raw_text))
+    }
 }
 
 pub fn assistant_start(fast: bool) -> &'static str {
@@ -233,12 +581,7 @@ pub fn observation_packet(
     steers: &[SteerItem],
     close_prefix: &str,
 ) -> Packet {
-    let text_joined: String = result
-        .texts
-        .iter()
-        .map(|s| literal(s))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let raw_joined: String = result.texts.join("\n");
     let steer_text: String = steers
         .iter()
         .filter(|s| !s.text.is_empty())
@@ -250,12 +593,18 @@ pub fn observation_packet(
         .filter_map(|s| s.audio_wav.as_deref())
         .collect();
 
+    // Empirically verified on gemma-4-E2B: formatting response fields with Gemma 4's
+    // native sorted `k:v` syntax AND closing `}<tool_response|>` AFTER any image chunks
+    // guarantees trailing text logits in `live.cpp`, avoids stray `<|image|>` artifacts,
+    // and lets the model freely decide whether to think (`<|channel>thought`), call another
+    // tool, or reply directly without leaking thought prose into visible text.
     let tool = if tool_name.is_empty() {
         "tool"
     } else {
         tool_name
     };
-    let head = format!("{close_prefix}<|tool_response>response:{tool}{{value:<|\"|>{text_joined}<|\"|>");
+    let fields = format_gemma4_tool_response_fields(&raw_joined);
+    let head = format!("{close_prefix}<|tool_response>response:{tool}{{{fields}");
     let mut all_frames: Vec<MediaFrame> = result
         .images
         .iter()
@@ -263,7 +612,11 @@ pub fn observation_packet(
         .map(|(i, png)| MediaFrame {
             kind: MEDIA_IMAGE,
             text: if i == 0 {
-                format!("{head},image:")
+                if fields.is_empty() {
+                    format!("{head}image:")
+                } else {
+                    format!("{head},image:")
+                }
             } else {
                 ",".to_string()
             },
@@ -311,12 +664,17 @@ pub fn observation_packet(
         };
     }
 
+    let after = if fast {
+        close_resp
+    } else {
+        format!("{close_resp}<|channel>thought\n")
+    };
     Packet {
         op: 2,
         seq,
         arg: if fast { 0 } else { 1 },
         frames: all_frames,
-        after: format!("{close_resp}{}", if fast { "" } else { "<|channel>thought\n" }),
+        after,
     }
 }
 
@@ -821,6 +1179,7 @@ struct PrimedState {
     context: u64,
     control: bool,
     fast: bool,
+    system_turn: String,
 }
 
 #[derive(Clone, Debug)]
@@ -833,6 +1192,8 @@ struct SpeculatedState {
 struct PendingToolClose {
     tool: String,
     note: String,
+    reply: String,
+    png: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -894,6 +1255,7 @@ pub struct LiveModel {
     pub escalate_steps: usize,
     pub capabilities: Capabilities,
     tools: RwLock<HashMap<String, Value>>,
+    tool_defs: RwLock<Vec<Value>>,
     decoder: Arc<DecoderProcess>,
     active_respond: AtomicBool,
     steering_queue: Mutex<VecDeque<SteerItem>>,
@@ -910,6 +1272,7 @@ struct LiveState {
     speculated: Option<SpeculatedState>,
     latest_live_frame: Option<LiveFrame>,
     last_consumed_frame_key: Option<String>,
+    last_screen_png: Option<Vec<u8>>,
     pending_tool_close: Option<PendingToolClose>,
     last_system_prompt: String,
 }
@@ -928,7 +1291,7 @@ impl LiveModel {
         let image_tokens = env::var("GSH_IMAGE_TOKENS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(448);
+            .unwrap_or(560);
         let tape_keep = env::var("GSH_TAPE_KEEP")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
@@ -936,7 +1299,7 @@ impl LiveModel {
         let escalate_steps = env::var("GSH_ESCALATE_STEPS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(2);
+            .unwrap_or(6);
         let decoder = Arc::new(DecoderProcess::spawn(
             live_exe,
             model,
@@ -953,6 +1316,7 @@ impl LiveModel {
             escalate_steps,
             capabilities,
             tools: RwLock::new(HashMap::new()),
+            tool_defs: RwLock::new(Vec::new()),
             decoder,
             active_respond: AtomicBool::new(false),
             steering_queue: Mutex::new(VecDeque::new()),
@@ -964,18 +1328,31 @@ impl LiveModel {
         })
     }
 
-    pub fn set_tools(&self, tools: HashMap<String, Value>) {
-        *self.tools.write().unwrap() = tools;
+    pub fn set_tool_defs(&self, defs: &[Value]) {
+        let mut map = HashMap::new();
+        for t in defs {
+            if let Some(name) = t["name"].as_str() {
+                map.insert(name.to_string(), t["inputSchema"].clone());
+            }
+        }
+        *self.tools.write().unwrap() = map;
+        *self.tool_defs.write().unwrap() = defs.to_vec();
     }
 
-    pub fn prime(&self, control: bool, fast: bool) -> Result<f64, String> {
+    pub fn prime(&self, control: bool, fast: bool, instructions: &str) -> Result<f64, String> {
         let _spec = self.spec_lock.lock().unwrap();
+        let defs = if control {
+            self.tool_defs.read().unwrap().clone()
+        } else {
+            Vec::new()
+        };
+        let system_turn = build_system_turn(instructions, &defs, !fast);
         let pkt = Packet {
             op: 3,
             seq: SLOT_MAIN,
             arg: 0,
             frames: Vec::new(),
-            after: system_prefix(if control { HELP_TOOLS } else { "" }, !fast),
+            after: system_turn.clone(),
         };
         let OpReply::Primed {
             context,
@@ -985,13 +1362,13 @@ impl LiveModel {
             return Err("Local prompt does not fit in the context.".into());
         };
         let mut worker_primed = false;
-        if control && self.capabilities.slots >= 4 {
+        if control && !defs.is_empty() && self.capabilities.slots >= 4 {
             let wpkt = Packet {
                 op: 3,
                 seq: SLOT_WORKER_BASE,
                 arg: 0,
                 frames: Vec::new(),
-                after: system_prefix(&help_worker(), false),
+                after: build_system_turn(HELP_WORKER, &defs, false),
             };
             if let Ok(OpReply::Primed { .. }) = self.decoder.simple_op(&wpkt) {
                 worker_primed = true;
@@ -1002,6 +1379,7 @@ impl LiveModel {
             context,
             control,
             fast,
+            system_turn,
         });
         st.speculated = None;
         st.worker_base_primed = worker_primed;
@@ -1111,6 +1489,7 @@ impl LiveModel {
             let mut st = self.state.lock().unwrap();
             st.latest_live_frame = None;
             st.last_consumed_frame_key = None;
+            st.last_screen_png = None;
         }
         self.rollback_speculation();
     }
@@ -1186,18 +1565,23 @@ impl LiveModel {
         let mut rt = TurnRuntime::default();
         let mut usage = UsageStats::default();
         let tools_snapshot = self.tools.read().unwrap().clone();
+        let tool_defs_snapshot = self.tool_defs.read().unwrap().clone();
         let control = !tools_snapshot.is_empty();
-        let sys = format!("{}{TURN_SEP}", req.instructions);
+        let system_turn = build_system_turn(
+            &req.instructions,
+            if control { &tool_defs_snapshot } else { &[] },
+            !req.fast,
+        );
         let use_native_audio = req.audio_wav.is_some() && self.capabilities.audio;
 
         let (mut packet, mut last_seen_png) = {
             let mut st = self.state.lock().unwrap();
-            st.last_system_prompt = sys.clone();
+            st.last_system_prompt = system_turn.clone();
             let prior = st.sequence > 0;
             let primed = st
                 .primed
                 .as_ref()
-                .is_some_and(|p| p.control == control && p.fast == req.fast);
+                .is_some_and(|p| p.control == control && p.fast == req.fast && p.system_turn == system_turn);
             if !prior && primed {
                 rt.primed_tokens = st.primed.as_ref().map(|p| p.context);
             }
@@ -1206,18 +1590,26 @@ impl LiveModel {
             } else {
                 ""
             };
-            let pending_closure = if prior {
+            let (pending_closure, pending_png) = if prior {
                 if let Some(p) = st.pending_tool_close.take() {
                     let tool = if p.tool.is_empty() { "tool" } else { &p.tool };
-                    format!(
-                        "<|tool_response>response:{tool}{{value:<|\"|>{}<|\"|>}}<tool_response|>",
-                        literal(&p.note)
+                    let reply_tail = if p.reply.trim().is_empty() {
+                        String::new()
+                    } else {
+                        literal(p.reply.trim())
+                    };
+                    (
+                        format!(
+                            "<|tool_response>response:{tool}{{value:<|\"|>{}<|\"|>}}<tool_response|>{reply_tail}",
+                            literal(&p.note)
+                        ),
+                        p.png,
                     )
                 } else {
-                    String::new()
+                    (String::new(), None)
                 }
             } else {
-                String::new()
+                (String::new(), None)
             };
 
             let now = now_ms();
@@ -1298,32 +1690,44 @@ impl LiveModel {
                 let prefix_block = if prior {
                     format!("{closing}{pending_closure}{TURN_SEP}")
                 } else if primed {
-                    sys.clone()
+                    String::new()
                 } else {
-                    format!(
-                        "{}{}",
-                        system_prefix(if control { HELP_TOOLS } else { "" }, !req.fast),
-                        sys
-                    )
+                    system_turn.clone()
                 };
                 let mut frames = Vec::new();
                 let mut header = format!("{prefix_block}{OPEN_USER_HEADER}");
-                if prior && has_fresh_unseen_live {
-                    if let Some(ref f) = latest_live {
+                let attach_screen = if prior && has_fresh_unseen_live {
+                    latest_live.as_ref().map(|f| {
                         st.last_consumed_frame_key = Some(f.key());
-                        frames.push(MediaFrame {
-                            kind: MEDIA_IMAGE,
-                            text: format!("{header}{}", literal(&f.format_meta())),
-                            media: f.png.clone(),
-                        });
-                        header = "\n".to_string();
-                    }
-                }
+                        (literal(&f.format_meta()), f.png.clone())
+                    })
+                } else if prior && control {
+                    let screen_png = if use_native_audio {
+                        pending_png
+                            .or_else(|| latest_live.as_ref().map(|f| f.png.clone()))
+                            .or_else(|| st.last_screen_png.clone())
+                    } else {
+                        pending_png
+                    };
+                    screen_png
+                        .filter(|b| !b.is_empty())
+                        .map(|png| ("[当前画面]\n".to_string(), png))
+                } else {
+                    None
+                };
                 if use_native_audio {
                     frames.push(MediaFrame {
                         kind: MEDIA_AUDIO_BUF,
                         text: header,
                         media: req.audio_wav.clone().unwrap_or_default(),
+                    });
+                    header = "\n".to_string();
+                }
+                if let Some((meta, png)) = attach_screen {
+                    frames.push(MediaFrame {
+                        kind: MEDIA_IMAGE,
+                        text: format!("{header}{meta}"),
+                        media: png,
                     });
                     header = "\n".to_string();
                 }
@@ -1458,11 +1862,7 @@ impl LiveModel {
                         recent.join("; ")
                     )
                 };
-                let prefix = format!(
-                    "{}{}",
-                    system_prefix(if control { HELP_TOOLS } else { "" }, !req.fast),
-                    sys
-                );
+                let prefix = system_turn.clone();
                 let (frames, text_body) = if let Some(ref png) = last_seen_png {
                     (
                         vec![MediaFrame {
@@ -1636,12 +2036,15 @@ impl LiveModel {
 
             if let Some(png) = feedback.last_png() {
                 last_seen_png = Some(png.to_vec());
+                self.state.lock().unwrap().last_screen_png = Some(png.to_vec());
             }
             if cancel.load(Ordering::Relaxed) {
                 if kind == "CALL" {
                     self.state.lock().unwrap().pending_tool_close = Some(PendingToolClose {
                         tool: last_tool_name,
                         note: "{\"error\":\"interrupted\"}".into(),
+                        reply: String::new(),
+                        png: last_seen_png.clone(),
                     });
                 }
                 break;
@@ -1659,7 +2062,8 @@ impl LiveModel {
                 && calls == self.escalate_steps + 1
                 && kind == "CALL"
             {
-                let ledger = self.run_queen_escalation(
+                let pre_queen_len = reply_text.len();
+                let (ledger, queen_png) = self.run_queen_escalation(
                     &req.prompt,
                     last_seen_png.as_deref(),
                     cancel,
@@ -1668,6 +2072,7 @@ impl LiveModel {
                     &mut usage,
                     &mut rt,
                 )?;
+                let queen_reply: String = reply_text[pre_queen_len..].chars().take(400).collect();
                 let note = if ledger.is_empty() {
                     "[蜂后已接管并直接回复]".to_string()
                 } else {
@@ -1677,6 +2082,8 @@ impl LiveModel {
                 self.state.lock().unwrap().pending_tool_close = Some(PendingToolClose {
                     tool: last_tool_name,
                     note,
+                    reply: queen_reply,
+                    png: queen_png.or(last_seen_png),
                 });
                 break;
             }
@@ -1737,12 +2144,13 @@ impl LiveModel {
     ) -> Result<(String, Option<Vec<u8>>), String> {
         let worker_base_primed = self.state.lock().unwrap().worker_base_primed;
         if !worker_base_primed {
+            let defs = self.tool_defs.read().unwrap().clone();
             let wpkt = Packet {
                 op: 3,
                 seq: SLOT_WORKER_BASE,
                 arg: 0,
                 frames: Vec::new(),
-                after: system_prefix(&help_worker(), false),
+                after: build_system_turn(HELP_WORKER, &defs, false),
             };
             if let Ok(OpReply::Primed { .. }) = self.decoder.simple_op(&wpkt) {
                 self.state.lock().unwrap().worker_base_primed = true;
@@ -1778,7 +2186,7 @@ impl LiveModel {
             (
                 vec![MediaFrame {
                     kind: MEDIA_IMAGE,
-                    text: format!("{TURN_SEP}{OPEN_USER_HEADER}[当前画面]\n"),
+                    text: format!("{OPEN_USER_HEADER}[当前画面]\n"),
                     media: png.to_vec(),
                 }],
                 format!("\n子任务：{}\n{}", literal(goal), assistant_start(true)),
@@ -1787,7 +2195,7 @@ impl LiveModel {
             (
                 Vec::new(),
                 format!(
-                    "{TURN_SEP}{OPEN_USER_HEADER}子任务：{}\n{}",
+                    "{OPEN_USER_HEADER}子任务：{}\n{}",
                     literal(goal),
                     assistant_start(true)
                 ),
@@ -1911,19 +2319,32 @@ impl LiveModel {
         reply_text: &mut String,
         usage: &mut UsageStats,
         rt: &mut TurnRuntime,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<(Vec<String>, Option<Vec<u8>>), String> {
         let queen_fast = false;
-        let mut queen_tools = HashMap::new();
-        queen_tools.insert(
-            "delegate".to_string(),
-            json!({
+        let delegate_def = json!({
+            "name": "delegate",
+            "description": "Delegate a concrete next step (click, type, scroll, inspect controls, etc.) to a worker on the connected window.",
+            "inputSchema": {
                 "type": "object",
-                "properties": { "goal": { "type": "string" } },
+                "properties": {
+                    "goal": { "type": "string" }
+                },
                 "required": ["goal"]
-            }),
-        );
-        if let Some(ann) = self.tools.read().unwrap().get("annotate") {
-            queen_tools.insert("annotate".to_string(), ann.clone());
+            }
+        });
+        let mut queen_defs = vec![delegate_def.clone()];
+        let mut queen_tools = HashMap::new();
+        queen_tools.insert("delegate".to_string(), delegate_def["inputSchema"].clone());
+        if let Some(ann_def) = self
+            .tool_defs
+            .read()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"].as_str() == Some("annotate"))
+            .cloned()
+        {
+            queen_tools.insert("annotate".to_string(), ann_def["inputSchema"].clone());
+            queen_defs.push(ann_def);
         }
 
         rt.escalated = true;
@@ -1951,16 +2372,16 @@ impl LiveModel {
             .join("\n");
 
         let queen_init_text = format!(
-            "顶级目标：{}\n已完成的前置步骤：\n{}\n请基于最新画面思考并决定：如目标尚未完成，调用 delegate 指派下一个具体小步骤（如切换页签、查看控件、填写或点击）；如已完成则直接回复用户。",
+            "目标：{}\n已完成：\n{}",
             literal(prompt),
             literal(&done_ledger)
         );
-        let queen_sys = system_prefix(HELP_QUEEN, !queen_fast);
+        let queen_sys = build_system_turn(HELP_QUEEN, &queen_defs, !queen_fast);
         let (init_frames, init_after) = if let Some(png) = initial_png {
             (
                 vec![MediaFrame {
                     kind: MEDIA_IMAGE,
-                    text: format!("{queen_sys}{TURN_SEP}{OPEN_USER_HEADER}[当前最新画面]\n"),
+                    text: format!("{queen_sys}{OPEN_USER_HEADER}[当前最新画面]\n"),
                     media: png.to_vec(),
                 }],
                 format!("\n{queen_init_text}{}", assistant_start(queen_fast)),
@@ -1969,7 +2390,7 @@ impl LiveModel {
             (
                 Vec::new(),
                 format!(
-                    "{queen_sys}{TURN_SEP}{OPEN_USER_HEADER}{queen_init_text}{}",
+                    "{queen_sys}{OPEN_USER_HEADER}{queen_init_text}{}",
                     assistant_start(queen_fast)
                 ),
             )
@@ -2001,7 +2422,7 @@ impl LiveModel {
         let mut has_text = !reply_text.is_empty();
         let mut ledger = Vec::new();
 
-        for _ in 0..10 {
+        for _ in 0..14 {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
@@ -2240,6 +2661,6 @@ impl LiveModel {
             sink.on_turn_metrics(rt);
         }
 
-        Ok(ledger)
+        Ok((ledger, latest_png))
     }
 }

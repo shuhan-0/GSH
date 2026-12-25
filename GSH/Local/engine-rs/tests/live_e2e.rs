@@ -290,6 +290,10 @@ fn make_app() -> (Arc<Assistant>, StateWatcher) {
     let app_home = repo_root.join("build/GSH-Local");
     let mut paths = EnginePaths::from_runtime_root(&app_home);
     paths.models_dir = repo_root.join("build/models");
+    let fresh_live = repo_root.join("build/llama-b13368/gsh-live.exe");
+    if fresh_live.is_file() {
+        paths.live_exe = fresh_live;
+    }
     let (watcher, cb) = StateWatcher::new();
     let app = Assistant::new(paths, cb);
     (app, watcher)
@@ -827,10 +831,23 @@ fn live_e2e_5_voice_skydive_cards_and_action_fx() {
     });
     let t1 = &s1["turn"];
     let steps1 = turn_steps(t1);
+    let trace1: Vec<String> = steps1
+        .iter()
+        .map(|st| {
+            format!(
+                "{}({}{})",
+                st["label"].as_str().unwrap_or("?"),
+                if st["ok"] == true { "ok" } else { "ERR:" },
+                st["error"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
     println!(
-        "[VOICE_SKYDIVE_1_FX] elapsed={}ms steps={} err={:?} ans={:?}",
+        "[VOICE_SKYDIVE_1_FX] elapsed={}ms steps={} escalated={} trace={:?} err={:?} ans={:?}",
         t1["elapsed"],
         steps1.len(),
+        t1["escalated"],
+        trace1,
         t1["error"],
         turn_text(t1)
     );
@@ -857,11 +874,33 @@ fn live_e2e_5_voice_skydive_cards_and_action_fx() {
     let t2 = &s2["turn"];
     let ans2 = turn_text(t2);
     let (_, _, saw_asr, _, errs) = watcher.telemetry();
+    let steps2 = turn_steps(t2);
+    if let Some(last_shot) = steps1.iter().rev().filter_map(|st| st["image"].as_u64()).next() {
+        if let Some(png) = app.screenshot(&sid, last_shot as usize) {
+            let dir = std::path::Path::new(r"C:\Users\han\.gemini\antigravity\brain\f8a36304-8f84-4740-8460-548d57d60173\scratch\skydive_shots");
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join("turn1_last.png"), png);
+        }
+    }
+    let trace2: Vec<String> = steps2
+        .iter()
+        .map(|st| {
+            format!(
+                "{}({}{})",
+                st["label"].as_str().unwrap_or("?"),
+                if st["ok"] == true { "ok" } else { "ERR:" },
+                st["error"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
     println!(
-        "[VOICE_SKYDIVE_2_CARD] wavBytes={} sawAsrFallback={} annotated={} elapsed={}ms err={:?} ans={:?} errs={:?}",
+        "[VOICE_SKYDIVE_2_CARD] wavBytes={} sawAsrFallback={} annotated={} steps2={:?} specHit={} ctx={} elapsed={}ms err={:?} ans={:?} errs={:?}",
         wav.len(),
         saw_asr,
         s2["annotated"],
+        trace2,
+        t2["speculativeHit"],
+        t2["context"],
         t2["elapsed"],
         t2["error"],
         ans2,
@@ -891,4 +930,103 @@ fn live_e2e_5_voice_skydive_cards_and_action_fx() {
     assert_eq!(anim_on["animations"], true);
 
     app.close();
+}
+
+#[test]
+#[ignore]
+fn live_e2e_6_real_python_org_autonomy() {
+    let (app, watcher) = make_app();
+    app.start();
+    watcher.wait_for(Duration::from_secs(60), |s| {
+        s["phase"] == "idle" && s["warmMs"].is_number()
+    });
+    let sid = app.session_id();
+    watcher.reset_turn_telemetry();
+    let fast = std::env::var("GSH_TEST_FAST")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    app.send(&json!({
+        "id": sid,
+        "text": "打开 https://www.python.org/ ，帮我找到页面上最新的两条新闻（Latest News）的标题和日期。",
+        "model": "gemma4",
+        "control": true,
+        "fast": fast,
+        "hive": true
+    }))
+    .expect("send python.org task");
+
+    let s = watcher.wait_for(Duration::from_secs(120), |s| {
+        s["id"] == sid && s["count"] == 1 && s["phase"] == "idle" && s["turn"]["elapsed"].is_number()
+    });
+    let t = &s["turn"];
+    let ans = turn_text(t);
+    let steps = turn_steps(t);
+    let step_trace: Vec<String> = steps
+        .iter()
+        .map(|st| {
+            format!(
+                "{}({}{})",
+                st["label"].as_str().unwrap_or("?"),
+                if st["ok"] == true { "ok" } else { "ERR:" },
+                st["error"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    let dec_trace: Vec<String> = t["decoding"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| {
+            format!(
+                "{}(in={} out={} th={} pre={:.0}ms)",
+                d["kind"].as_str().unwrap_or("?"),
+                d["inputTokens"].as_u64().unwrap_or(0),
+                d["outputTokens"].as_u64().unwrap_or(0),
+                d["thoughtTokens"].as_u64().unwrap_or(0),
+                d["prefillMs"].as_f64().unwrap_or(0.0),
+            )
+        })
+        .collect();
+    if let Ok(dump_dir) = std::env::var("GSH_DUMP_SHOTS") {
+        let _ = std::fs::create_dir_all(&dump_dir);
+        for (idx, st) in steps.iter().enumerate() {
+            if let Some(shot_num) = st["image"].as_u64() {
+                if let Some(png) = app.screenshot(&sid, shot_num as usize) {
+                    let p = std::path::Path::new(&dump_dir).join(format!("step_{idx}.png"));
+                    let _ = std::fs::write(p, png);
+                }
+            }
+            println!(
+                "  [STEP {idx}] label={:?} ok={} err={:?} obs={}",
+                st["label"], st["ok"], st["error"], st["observation"]
+            );
+        }
+    }
+    println!(
+        "[PYTHON_ORG] elapsed={}ms steps={} escalated={} prunedImages={} stepTrace={:?} decTrace={:?} err={:?}\nANS:\n{}",
+        t["elapsed"],
+        steps.len(),
+        t["escalated"],
+        t["prunedImages"],
+        step_trace,
+        dec_trace,
+        t["error"],
+        ans
+    );
+    app.close();
+    assert!(t["error"].is_null(), "unexpected error: {:?}", t["error"]);
+    assert!(!steps.is_empty(), "expected autonomous browser steps");
+    assert!(
+        ans.trim().len() >= 20,
+        "expected substantive news answer, got: {ans:?}"
+    );
+    assert!(
+        !ans.contains("请您手动")
+            && !ans.contains("云端AI模型")
+            && !ans.contains("call:vision")
+            && !ans.contains("Please wait while")
+            && !ans.contains("I can't directly")
+            && !ans.contains("```json"),
+        "model should act autonomously rather than deferring or printing pseudo-tool JSON:\n{ans}"
+    );
 }

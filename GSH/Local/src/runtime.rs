@@ -1,6 +1,7 @@
 //! In-process pure-Rust local engine bridge for the Win32 GUI.
 //! Keeps inference orchestration, MCP I/O, and PNG decoding off the window thread
 //! with zero Node worker process or base64 screenshot IPC overhead.
+use base64::{engine::general_purpose::STANDARD, Engine};
 use gsh_local_engine::assistant::{Assistant, EnginePaths};
 use serde_json::{json, Value};
 use std::{
@@ -119,6 +120,35 @@ impl Runtime {
                         app.handle_voice(msg);
                         Ok(())
                     }
+                    "voice_lab" => {
+                        let mut voice_msg = msg;
+                        if let Some(id) = voice_msg["id"].as_str() {
+                            if let Ok(Some(stream_result)) = app.finish_voice_lab_stream(id) {
+                                voice_msg["streamXasr"] = stream_result;
+                            }
+                        }
+                        app.handle_voice_lab(voice_msg);
+                        Ok(())
+                    }
+                    "voice_lab_stream_start" => app.start_voice_lab_stream(&msg),
+                    "voice_lab_stream_chunk" => {
+                        let id = msg["id"].as_str().unwrap_or("");
+                        let pcm = msg["pcmBase64"]
+                            .as_str()
+                            .ok_or_else(|| "语音流缺少音频块".to_string())
+                            .and_then(|b64| {
+                                STANDARD
+                                    .decode(b64)
+                                    .map_err(|_| "语音流音频块无效".to_string())
+                            });
+                        match pcm {
+                            Ok(pcm) => app.push_voice_lab_stream(id, &pcm),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    "voice_lab_stream_cancel" => {
+                        app.cancel_voice_lab_stream(msg["id"].as_str().unwrap_or(""))
+                    }
                     "listening" => {
                         app.notify_listening(msg["active"].as_bool().unwrap_or(true));
                         Ok(())
@@ -162,6 +192,10 @@ impl Runtime {
 
     pub fn send(&self, msg: Value) {
         let _ = self.input.send(msg);
+    }
+
+    pub fn input_sender(&self) -> Sender<Value> {
+        self.input.clone()
     }
 }
 

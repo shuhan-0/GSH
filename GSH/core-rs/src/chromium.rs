@@ -261,10 +261,18 @@ mod win_spawn {
         }
 
         pub fn is_alive(&self) -> bool {
+            self.exit_code().is_none()
+        }
+
+        pub fn exit_code(&self) -> Option<u32> {
             use std::os::windows::io::AsRawHandle;
             let mut code: u32 = 0;
             unsafe {
-                GetExitCodeProcess(self.process.as_raw_handle(), &mut code) != 0 && code == 259
+                if GetExitCodeProcess(self.process.as_raw_handle(), &mut code) != 0 && code != 259 {
+                    Some(code)
+                } else {
+                    None
+                }
             }
         }
 
@@ -332,7 +340,7 @@ mod win_spawn {
         exe: &Path,
         args: &[String],
         temp_override: Option<&Path>,
-    ) -> Result<(BrowserProcess, File, File), CoreError> {
+    ) -> Result<(BrowserProcess, File, File, File), CoreError> {
         unsafe {
             let sa = SECURITY_ATTRIBUTES {
                 nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -358,7 +366,19 @@ mod win_spawn {
             }
             let _ = SetHandleInformation(p_read, HANDLE_FLAG_INHERIT, 0);
 
-            // Open NUL for stdio 0/1/2 so Chrome never touches our own MCP stdio pipes!
+            // Pipe 3: child stderr -> parent reads bounded diagnostic tail if Chrome exits early
+            let mut err_read: HANDLE = null_mut();
+            let mut err_write: HANDLE = null_mut();
+            if CreatePipe(&mut err_read, &mut err_write, &sa, 0) == 0 {
+                CloseHandle(c_read);
+                CloseHandle(p_write);
+                CloseHandle(p_read);
+                CloseHandle(c_write);
+                return Err(CoreError::new("browser_unavailable"));
+            }
+            let _ = SetHandleInformation(err_read, HANDLE_FLAG_INHERIT, 0);
+
+            // Open NUL for stdio 0/1 so Chrome never touches our own MCP stdio pipes!
             let nul_w: Vec<u16> = OsStr::new("NUL").encode_wide().chain([0]).collect();
             let nul_in = CreateFileW(
                 nul_w.as_ptr(),
@@ -381,8 +401,8 @@ mod win_spawn {
 
             // Build Windows CRT lpReserved2 table for 5 descriptors (0..=4):
             //   u32 count = 5
-            //   u8 flags[5] = [FOPEN|FDEV (0x41) or 0, ..., FOPEN|FPIPE (0x09), FOPEN|FPIPE (0x09)]
-            //   HANDLE handles[5] = [nul_in, nul_out, nul_out, c_read, c_write]
+            //   u8 flags[5] = [FOPEN|FDEV, FOPEN|FDEV, FOPEN|FPIPE, FOPEN|FPIPE, FOPEN|FPIPE]
+            //   HANDLE handles[5] = [nul_in, nul_out, err_write, c_read, c_write]
             const FOPEN: u8 = 0x01;
             const FPIPE: u8 = 0x08;
             const FDEV: u8 = 0x40;
@@ -392,10 +412,10 @@ mod win_spawn {
             reserved.extend_from_slice(&count.to_le_bytes());
             reserved.push(if nul_in != INVALID_HANDLE_VALUE { FOPEN | FDEV } else { 0 });
             reserved.push(if nul_out != INVALID_HANDLE_VALUE { FOPEN | FDEV } else { 0 });
-            reserved.push(if nul_out != INVALID_HANDLE_VALUE { FOPEN | FDEV } else { 0 });
             reserved.push(FOPEN | FPIPE);
             reserved.push(FOPEN | FPIPE);
-            for h in [nul_in, nul_out, nul_out, c_read, c_write] {
+            reserved.push(FOPEN | FPIPE);
+            for h in [nul_in, nul_out, err_write, c_read, c_write] {
                 let raw = h as usize;
                 reserved.extend_from_slice(&raw.to_le_bytes());
             }
@@ -405,7 +425,7 @@ mod win_spawn {
             si.dwFlags = STARTF_USESTDHANDLES;
             si.hStdInput = nul_in;
             si.hStdOutput = nul_out;
-            si.hStdError = nul_out;
+            si.hStdError = err_write;
             si.cbReserved2 = reserved.len() as u16;
             si.lpReserved2 = reserved.as_mut_ptr();
 
@@ -434,6 +454,7 @@ mod win_spawn {
             // Always close child-side handles in parent immediately!
             CloseHandle(c_read);
             CloseHandle(c_write);
+            CloseHandle(err_write);
             if nul_in != INVALID_HANDLE_VALUE {
                 CloseHandle(nul_in);
             }
@@ -444,6 +465,7 @@ mod win_spawn {
             if ok == 0 {
                 CloseHandle(p_write);
                 CloseHandle(p_read);
+                CloseHandle(err_read);
                 return Err(CoreError::new("browser_unavailable"));
             }
             CloseHandle(pi.hThread);
@@ -454,7 +476,8 @@ mod win_spawn {
             };
             let writer = File::from_raw_handle(p_write);
             let reader = File::from_raw_handle(p_read);
-            Ok((proc, writer, reader))
+            let stderr_reader = File::from_raw_handle(err_read);
+            Ok((proc, writer, reader, stderr_reader))
         }
     }
 }
@@ -464,11 +487,14 @@ pub type DomReadyCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct ChromiumSession {
     pub pid: u32,
+    exe_name: String,
     profile_dir: PathBuf,
     serial: AtomicU64,
     closed: Arc<AtomicBool>,
     closing: AtomicBool,
     pending: Arc<Mutex<HashMap<u64, Sender<CdpResult>>>>,
+    stderr_tail: Arc<Mutex<String>>,
+    stderr_done: Arc<AtomicBool>,
     writer: Mutex<Option<File>>,
     #[cfg(windows)]
     process: win_spawn::BrowserProcess,
@@ -502,6 +528,8 @@ impl ChromiumSession {
         args.extend([
             "--remote-debugging-pipe".into(),
             format!("--user-data-dir={}", profile_dir.to_string_lossy()),
+            "--enable-logging=stderr".into(),
+            "--log-level=2".into(),
             "--no-first-run".into(),
             "--no-default-browser-check".into(),
             "--disable-background-networking".into(),
@@ -511,7 +539,7 @@ impl ChromiumSession {
         ]);
 
         #[cfg(windows)]
-        let (process, writer, mut reader) = match win_spawn::spawn_with_cdp_pipes(
+        let (process, writer, mut reader, mut stderr_reader) = match win_spawn::spawn_with_cdp_pipes(
             &exe,
             &args,
             if windowed { Some(&profile_dir) } else { None },
@@ -529,9 +557,42 @@ impl ChromiumSession {
         }
 
         let pid = process.pid;
+        let exe_name = exe
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "browser".into());
         let closed = Arc::new(AtomicBool::new(false));
         let pending: Arc<Mutex<HashMap<u64, Sender<CdpResult>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let stderr_done = Arc::new(AtomicBool::new(false));
+
+        #[cfg(windows)]
+        {
+            let tail_bg = Arc::clone(&stderr_tail);
+            let done_bg = Arc::clone(&stderr_done);
+            thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stderr_reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let chunk = String::from_utf8_lossy(&buf[..n]);
+                            let mut g = tail_bg.lock().unwrap();
+                            g.push_str(&chunk);
+                            if g.len() > 2400 {
+                                let mut cut = g.len() - 2400;
+                                while cut < g.len() && !g.is_char_boundary(cut) {
+                                    cut += 1;
+                                }
+                                g.drain(..cut);
+                            }
+                        }
+                    }
+                }
+                done_bg.store(true, Ordering::SeqCst);
+            });
+        }
 
         let closed_bg = Arc::clone(&closed);
         let pending_bg = Arc::clone(&pending);
@@ -582,11 +643,14 @@ impl ChromiumSession {
 
         Ok(Arc::new(Self {
             pid,
+            exe_name,
             profile_dir,
             serial: AtomicU64::new(0),
             closed,
             closing: AtomicBool::new(false),
             pending,
+            stderr_tail,
+            stderr_done,
             writer: Mutex::new(Some(writer)),
             #[cfg(windows)]
             process,
@@ -597,6 +661,49 @@ impl ChromiumSession {
         self.closed.load(Ordering::SeqCst)
     }
 
+    fn browser_closed_err(&self, method: Option<&str>) -> CoreError {
+        // Give the stderr reader & OS exit status a tiny window to flush after pipe EOF.
+        let wait_until = Instant::now() + Duration::from_millis(80);
+        while !self.stderr_done.load(Ordering::SeqCst) && Instant::now() < wait_until {
+            thread::sleep(Duration::from_millis(8));
+        }
+        let code_str = match method {
+            Some(m) => format!("{m} browser_closed"),
+            None => "browser_closed".to_string(),
+        };
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(format!("{} (pid={})", self.exe_name, self.pid));
+        #[cfg(windows)]
+        if let Some(exit) = self.process.exit_code() {
+            parts.push(format!("exit={exit} (0x{exit:08x})"));
+        }
+        let tail = self.stderr_tail.lock().unwrap().trim().to_string();
+        if !tail.is_empty() {
+            let compact: String = tail
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let clipped: String = if compact.chars().count() > 420 {
+                compact
+                    .chars()
+                    .rev()
+                    .take(420)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect()
+            } else {
+                compact
+            };
+            if !clipped.is_empty() {
+                parts.push(format!("stderr: {clipped}"));
+            }
+        }
+        CoreError::with_hint(code_str, parts.join("; "))
+    }
+
     pub fn call(
         &self,
         method: &str,
@@ -605,7 +712,7 @@ impl ChromiumSession {
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, CoreError> {
         if self.is_closed() {
-            return Err(CoreError::new("browser_closed"));
+            return Err(self.browser_closed_err(Some(method)));
         }
         let id = self.serial.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::channel();
@@ -628,7 +735,7 @@ impl ChromiumSession {
         if write_res.is_err() {
             self.pending.lock().unwrap().remove(&id);
             self.closed.store(true, Ordering::SeqCst);
-            return Err(CoreError::new("browser_closed"));
+            return Err(self.browser_closed_err(Some(method)));
         }
 
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -641,7 +748,12 @@ impl ChromiumSession {
             }
             match rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(Ok(val)) => return Ok(val),
-                Ok(Err(msg)) => return Err(CoreError::new(format!("{method} {msg}"))),
+                Ok(Err(msg)) => {
+                    if msg == "browser_closed" {
+                        return Err(self.browser_closed_err(Some(method)));
+                    }
+                    return Err(CoreError::new(format!("{method} {msg}")));
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if Instant::now() >= deadline {
                         self.pending.lock().unwrap().remove(&id);
@@ -650,7 +762,7 @@ impl ChromiumSession {
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.pending.lock().unwrap().remove(&id);
-                    return Err(CoreError::new("browser_closed"));
+                    return Err(self.browser_closed_err(Some(method)));
                 }
             }
         }
@@ -711,6 +823,26 @@ impl Drop for ChromiumSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn cdp_spawn_captures_stderr_and_exit_code_instead_of_nul() {
+        let cmd = PathBuf::from(env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into()));
+        let args = vec![
+            "/C".to_string(),
+            "echo gsh_chromium_diag_test 1>&2 & exit /B 21".to_string(),
+        ];
+        let (proc, _writer, _reader, mut stderr_reader) =
+            win_spawn::spawn_with_cdp_pipes(&cmd, &args, None).expect("spawn");
+        assert!(proc.wait_timeout(5000), "child should exit promptly");
+        assert_eq!(proc.exit_code(), Some(21));
+        let mut stderr = String::new();
+        stderr_reader.read_to_string(&mut stderr).expect("read stderr");
+        assert!(
+            stderr.contains("gsh_chromium_diag_test"),
+            "expected stderr pipe output, got: {stderr:?}"
+        );
+    }
 
     #[test]
     #[ignore]

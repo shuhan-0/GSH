@@ -5,3 +5,4 @@ pub use gsh_core::job;
 pub mod live;
 pub mod parse;
 pub mod voice;
+pub mod voice_lab;

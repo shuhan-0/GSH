@@ -116,6 +116,15 @@ struct OverlayState {
 
 #[derive(Clone, Debug)]
 enum FxKind {
+    Session {
+        active: bool,
+        thinking: bool,
+    },
+    Move {
+        point: [f64; 2],
+        rect: Option<[f64; 4]>,
+        move_ms: u64,
+    },
     Click {
         point: [f64; 2],
         rect: Option<[f64; 4]>,
@@ -249,14 +258,33 @@ impl VirtualCursor {
         pts
     }
 
-    fn alpha_at(&self, now: Instant) -> f32 {
+    fn alpha_at(&self, now: Instant, session_active: bool, session_fade_start: Option<Instant>) -> f32 {
+        if session_active {
+            return 1.0;
+        }
+        if let Some(fs) = session_fade_start {
+            let ms = now.saturating_duration_since(fs).as_secs_f32() * 1000.0;
+            return (1.0 - ms / 420.0).clamp(0.0, 1.0);
+        }
+        // Standalone MCP grace period: keep cursor smoothly resident across consecutive tool calls.
         let idle_ms = now.saturating_duration_since(self.last_active).as_secs_f32() * 1000.0;
-        if idle_ms <= 950.0 {
+        if idle_ms <= 6500.0 {
             1.0
-        } else if idle_ms >= 1280.0 {
+        } else if idle_ms >= 6920.0 {
             0.0
         } else {
-            1.0 - (idle_ms - 950.0) / 330.0
+            1.0 - (idle_ms - 6500.0) / 420.0
+        }
+    }
+
+    fn label_alpha_at(&self, now: Instant) -> f32 {
+        let idle_ms = now.saturating_duration_since(self.last_active).as_secs_f32() * 1000.0;
+        if idle_ms <= 620.0 {
+            1.0
+        } else if idle_ms >= 880.0 {
+            0.0
+        } else {
+            1.0 - (idle_ms - 620.0) / 260.0
         }
     }
 
@@ -279,6 +307,9 @@ impl VirtualCursor {
 struct ActionFxState {
     cursor: Option<VirtualCursor>,
     effects: Vec<FxItem>,
+    session_active: bool,
+    session_thinking: bool,
+    session_fade_start: Option<Instant>,
     border_until: Option<Instant>,
     border_pulse_at: Option<Instant>,
     border_rgb: u32,
@@ -288,6 +319,9 @@ impl ActionFxState {
     fn clear(&mut self) {
         self.cursor = None;
         self.effects.clear();
+        self.session_active = false;
+        self.session_thinking = false;
+        self.session_fade_start = None;
         self.border_until = None;
         self.border_pulse_at = None;
     }
@@ -297,16 +331,36 @@ impl ActionFxState {
             now.saturating_duration_since(e.started_at).as_millis() < e.duration_ms as u128
         });
         if let Some(ref cur) = self.cursor {
-            if cur.alpha_at(now) <= 0.001 {
+            if cur.alpha_at(now, self.session_active, self.session_fade_start) <= 0.001 {
                 self.cursor = None;
             }
         }
-        if self.border_until.is_some_and(|u| now >= u) {
+        if !self.session_active && self.border_until.is_some_and(|u| now >= u) {
             self.border_until = None;
+        }
+        if !self.session_active
+            && self
+                .session_fade_start
+                .is_some_and(|fs| now.saturating_duration_since(fs).as_millis() >= 450)
+        {
+            self.session_fade_start = None;
         }
     }
 
     fn border_alpha(&self, now: Instant) -> f32 {
+        let fade_in = self
+            .border_pulse_at
+            .map(|p| (now.saturating_duration_since(p).as_secs_f32() * 1000.0 / 90.0).clamp(0.35, 1.0))
+            .unwrap_or(1.0);
+        if self.session_active {
+            // Calm subtle presence while thinking; brighter while actively dispatching actions.
+            let base = if self.session_thinking { 0.72 } else { 1.0 };
+            return base * fade_in;
+        }
+        if let Some(fs) = self.session_fade_start {
+            let ms = now.saturating_duration_since(fs).as_secs_f32() * 1000.0;
+            return (1.0 - ms / 420.0).clamp(0.0, 1.0);
+        }
         let Some(until) = self.border_until else {
             return 0.0;
         };
@@ -315,10 +369,6 @@ impl ActionFxState {
         }
         let rem_ms = until.saturating_duration_since(now).as_secs_f32() * 1000.0;
         let fade_out = (rem_ms / 420.0).clamp(0.0, 1.0);
-        let fade_in = self
-            .border_pulse_at
-            .map(|p| (now.saturating_duration_since(p).as_secs_f32() * 1000.0 / 90.0).clamp(0.35, 1.0))
-            .unwrap_or(1.0);
         fade_out * fade_in
     }
 
@@ -335,7 +385,11 @@ impl ActionFxState {
     }
 
     fn has_active(&self, now: Instant) -> bool {
-        self.cursor.as_ref().is_some_and(|c| c.alpha_at(now) > 0.001)
+        self.session_active
+            || self
+                .cursor
+                .as_ref()
+                .is_some_and(|c| c.alpha_at(now, self.session_active, self.session_fade_start) > 0.001)
             || self.border_alpha(now) > 0.001
             || self
                 .effects
@@ -346,6 +400,7 @@ impl ActionFxState {
     fn activate_border(&mut self, now: Instant, rgb: u32, hold_ms: u64) {
         self.border_rgb = rgb;
         self.border_pulse_at = Some(now);
+        self.session_fade_start = None;
         let target = now + Duration::from_millis(hold_ms);
         self.border_until = Some(match self.border_until {
             Some(prev) if prev > target => prev,
@@ -356,8 +411,30 @@ impl ActionFxState {
     fn push_event(&mut self, ev: FxEvent, now: Instant) {
         self.prune(now);
 
+        if let FxKind::Session { active, thinking } = ev.kind {
+            if active {
+                let was_active = self.session_active;
+                self.session_active = true;
+                self.session_thinking = thinking;
+                self.session_fade_start = None;
+                if self.border_rgb == 0 || !was_active {
+                    self.border_rgb = ev.rgb;
+                    self.border_pulse_at = Some(now);
+                }
+            } else {
+                if self.session_active {
+                    self.session_fade_start = Some(now);
+                }
+                self.session_active = false;
+                self.session_thinking = false;
+                self.border_until = None;
+            }
+            return;
+        }
+
         let move_cursor = |cursor: &mut Option<VirtualCursor>,
                            target: [f64; 2],
+                           explicit_ms: Option<f32>,
                            base_ms: f32,
                            curved: bool,
                            smoothstep: bool,
@@ -368,14 +445,21 @@ impl ActionFxState {
                            target_rect: Option<[f64; 4]>| {
             let start_pos = match cursor.as_ref() {
                 Some(c) => c.pos_at(now),
+                // First appearance enters smoothly from a readable offset instead of popping beside target.
                 None => [
-                    (target[0] - 0.065).clamp(0.02, 0.98),
-                    (target[1] + 0.055).clamp(0.02, 0.98),
+                    (target[0] + 0.14).clamp(0.08, 0.92),
+                    (target[1] - 0.12).clamp(0.08, 0.92),
                 ],
             };
             let dist = (target[0] - start_pos[0]).hypot(target[1] - start_pos[1]) as f32;
-            let move_ms = (base_ms * (0.72 + dist * 0.95)).clamp(80.0, 160.0);
-            let ctrl = compute_arc_ctrl(start_pos, target, curved);
+            let move_ms = if let Some(em) = explicit_ms {
+                em.clamp(0.0, 260.0)
+            } else if dist < 0.012 {
+                0.0
+            } else {
+                (base_ms * (0.72 + dist * 0.95)).clamp(80.0, 175.0)
+            };
+            let ctrl = compute_arc_ctrl(start_pos, target, curved && move_ms > 1.0);
             *cursor = Some(VirtualCursor {
                 from: start_pos,
                 ctrl,
@@ -383,7 +467,11 @@ impl ActionFxState {
                 move_start: now,
                 move_ms,
                 smoothstep,
-                press_at: if press { Some(now) } else { None },
+                press_at: if press {
+                    Some(now + Duration::from_millis(move_ms as u64))
+                } else {
+                    None
+                },
                 last_active: now + Duration::from_millis(move_ms as u64),
                 rgb,
                 label,
@@ -397,14 +485,49 @@ impl ActionFxState {
             FxKind::Banner { .. } => ev.rgb,
             _ => 0x3B82F6,
         };
-        let border_hold = ev.duration_ms.unwrap_or(1500).max(1450);
+        let border_hold = ev.duration_ms.unwrap_or(6500).max(6500);
         self.activate_border(now, border_color, border_hold);
 
         match ev.kind {
+            FxKind::Session { .. } => {}
+            FxKind::Move {
+                point,
+                rect,
+                move_ms,
+            } => {
+                move_cursor(
+                    &mut self.cursor,
+                    point,
+                    Some(move_ms as f32),
+                    118.0,
+                    true,
+                    false,
+                    false,
+                    ev.rgb,
+                    ev.label.clone(),
+                    false,
+                    rect,
+                );
+                self.effects.retain(|e| !matches!(e.kind, FxKind::Move { .. }));
+                if rect.is_some() {
+                    self.effects.push(FxItem {
+                        kind: FxKind::Move {
+                            point,
+                            rect,
+                            move_ms,
+                        },
+                        rgb: ev.rgb,
+                        label: ev.label,
+                        started_at: now,
+                        duration_ms: move_ms + 120,
+                    });
+                }
+            }
             FxKind::Click { point, rect } => {
                 move_cursor(
                     &mut self.cursor,
                     point,
+                    None,
                     118.0,
                     true,
                     false,
@@ -414,6 +537,7 @@ impl ActionFxState {
                     false,
                     rect,
                 );
+                self.effects.retain(|e| !matches!(e.kind, FxKind::Move { .. }));
                 self.effects.push(FxItem {
                     kind: FxKind::Click { point, rect },
                     rgb: ev.rgb,
@@ -426,6 +550,7 @@ impl ActionFxState {
                 move_cursor(
                     &mut self.cursor,
                     point,
+                    None,
                     110.0,
                     true,
                     false,
@@ -435,7 +560,7 @@ impl ActionFxState {
                     true,
                     None,
                 );
-                self.effects.retain(|e| !matches!(e.kind, FxKind::Scroll { .. }));
+                self.effects.retain(|e| !matches!(e.kind, FxKind::Scroll { .. } | FxKind::Move { .. }));
                 self.effects.push(FxItem {
                     kind: FxKind::Scroll { point, down },
                     rgb: ev.rgb,
@@ -460,6 +585,7 @@ impl ActionFxState {
                     suppress_pill: false,
                     target_rect: None,
                 });
+                self.effects.retain(|e| !matches!(e.kind, FxKind::Move { .. }));
                 self.effects.push(FxItem {
                     kind: FxKind::Drag { from, to, move_ms },
                     rgb: ev.rgb,
@@ -474,6 +600,7 @@ impl ActionFxState {
                     move_cursor(
                         &mut self.cursor,
                         pt,
+                        None,
                         110.0,
                         true,
                         false,
@@ -484,7 +611,7 @@ impl ActionFxState {
                         rect,
                     );
                 }
-                self.effects.retain(|e| !matches!(e.kind, FxKind::Type { .. }));
+                self.effects.retain(|e| !matches!(e.kind, FxKind::Type { .. } | FxKind::Move { .. }));
                 self.effects.push(FxItem {
                     kind: FxKind::Type { point, rect, preview },
                     rgb: ev.rgb,
@@ -498,6 +625,7 @@ impl ActionFxState {
                     move_cursor(
                         &mut self.cursor,
                         pt,
+                        None,
                         105.0,
                         true,
                         false,
@@ -760,6 +888,19 @@ fn parse_fx_event(q: &Value) -> Result<FxEvent> {
         .filter(|s| !s.is_empty());
     let duration_ms = q["durationMs"].as_u64().map(|d| d.clamp(120, 6000));
     let (kind, default_rgb) = match kind_str.as_str() {
+        "session" => {
+            let active = q["active"].as_bool().unwrap_or(true);
+            let thinking = q["thinking"].as_bool().unwrap_or(false);
+            (FxKind::Session { active, thinking }, 0x3B82F6)
+        }
+        "move" | "approach" => {
+            let rect = read_opt_rect(q);
+            let point = read_opt_pair(q, ("x", "y"))?
+                .or_else(|| rect.map(|r| [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5]))
+                .ok_or_else(|| anyhow!("invalid_fx_point"))?;
+            let move_ms = q["moveMs"].as_u64().unwrap_or(120).clamp(0, 400);
+            (FxKind::Move { point, rect, move_ms }, 0x3B82F6)
+        }
         "click" | "press" | "check" => {
             let rect = read_opt_rect(q);
             let point = read_opt_pair(q, ("x", "y"))?
@@ -1777,14 +1918,49 @@ impl GpuRenderer {
 
         // 1. Per-action effects
         for item in &fx.effects {
-            let elapsed_ms = now.saturating_duration_since(item.started_at).as_secs_f32() * 1000.0;
-            let dur = (item.duration_ms as f32).max(1.0);
-            if elapsed_ms >= dur {
+            let total_elapsed_ms = now.saturating_duration_since(item.started_at).as_secs_f32() * 1000.0;
+            let arrival_ms = if matches!(item.kind, FxKind::Drag { .. }) {
+                0.0
+            } else {
+                fx.cursor
+                    .as_ref()
+                    .filter(|cur| cur.move_start == item.started_at)
+                    .map(|cur| cur.move_ms)
+                    .unwrap_or(0.0)
+            };
+            // The action cue starts when the virtual pointer reaches the
+            // target.  This keeps the cursor approach and the click/type
+            // feedback in one readable sequence.
+            if total_elapsed_ms < arrival_ms {
                 continue;
             }
+            let dur = (item.duration_ms as f32).max(1.0);
+            if total_elapsed_ms >= dur {
+                continue;
+            }
+            let elapsed_ms = total_elapsed_ms - arrival_ms;
             let progress = (elapsed_ms / dur).clamp(0.0, 1.0);
 
             match &item.kind {
+                FxKind::Session { .. } => {}
+                FxKind::Move { rect, .. } => {
+                    if let Some(r) = rect {
+                        let ease_in = (progress / 0.65).clamp(0.0, 1.0);
+                        let expand = (1.0 - ease_in) * 5.0 * s + 2.0 * s;
+                        let rx = ((r[0] as f32) * wf - expand).max(1.0);
+                        let ry = ((r[1] as f32) * hf - expand).max(1.0);
+                        let rw = (((r[2] as f32) * wf).max(12.0) + expand * 2.0)
+                            .min((wf - rx - 1.0).max(12.0));
+                        let rh = (((r[3] as f32) * hf).max(12.0) + expand * 2.0)
+                            .min((hf - ry - 1.0).max(12.0));
+                        let rr = rrect(rx, ry, rw, rh, 8.5 * s);
+                        self.set_color(item.rgb, 0.11 * ease_in);
+                        self.d2d_ctx.FillRoundedRectangle(&rr, &self.brush);
+                        self.set_color(item.rgb, 0.62 * ease_in);
+                        self.d2d_ctx
+                            .DrawRoundedRectangle(&rr, &self.brush, 2.0 * s, &self.stroke_round);
+                    }
+                }
                 FxKind::Click { point, rect } => {
                     let cx = (point[0] as f32) * wf;
                     let cy = (point[1] as f32) * hf;
@@ -1803,19 +1979,19 @@ impl GpuRenderer {
                         let rh = (((r[3] as f32) * hf).max(12.0) + expand * 2.0)
                             .min((hf - ry - 1.0).max(12.0));
                         let rr = rrect(rx, ry, rw, rh, 8.5 * s);
-                        self.set_color(item.rgb, 0.17 * fade_out);
+                        self.set_color(item.rgb, 0.09 * fade_out);
                         self.d2d_ctx.FillRoundedRectangle(&rr, &self.brush);
-                        self.set_color(item.rgb, 0.36 * fade_out);
+                        self.set_color(item.rgb, 0.24 * fade_out);
                         self.d2d_ctx
                             .DrawRoundedRectangle(&rr, &self.brush, 7.0 * s, &self.stroke_round);
-                        self.set_color(item.rgb, 0.97 * fade_out);
+                        self.set_color(item.rgb, 0.84 * fade_out);
                         self.d2d_ctx
                             .DrawRoundedRectangle(&rr, &self.brush, 2.5 * s, &self.stroke_round);
                     }
                     // Snappy dual concentric expanding click ripples
                     for &(delay_ms, span_ms, max_r, base_a) in &[
-                        (0.0_f32, 360.0_f32, 36.0_f32, 0.92_f32),
-                        (75.0_f32, 410.0_f32, 52.0_f32, 0.65_f32),
+                        (0.0_f32, 330.0_f32, 30.0_f32, 0.72_f32),
+                        (70.0_f32, 380.0_f32, 44.0_f32, 0.38_f32),
                     ] {
                         if elapsed_ms >= delay_ms && elapsed_ms <= delay_ms + span_ms {
                             let t = ((elapsed_ms - delay_ms) / span_ms).clamp(0.0, 1.0);
@@ -2083,9 +2259,9 @@ impl GpuRenderer {
             }
         }
 
-        // 2. Smooth 240Hz curved Bézier virtual cursor + GPU gradient comet ribbon + floating intent pill
+        // 2. Persistent 240Hz curved Bézier virtual cursor + GPU gradient comet ribbon + floating intent pill
         if let Some(ref cur) = fx.cursor {
-            let alpha = cur.alpha_at(now);
+            let alpha = cur.alpha_at(now, fx.session_active, fx.session_fade_start);
             if alpha > 0.02 {
                 let pos = cur.pos_at(now);
                 let cx = (pos[0] as f32) * wf;
@@ -2140,7 +2316,7 @@ impl GpuRenderer {
                                 },
                                 D2D1_GRADIENT_STOP {
                                     position: 1.0,
-                                    color: color_f(cur.rgb, 0.80 * alpha),
+                                    color: color_f(cur.rgb, 0.52 * alpha),
                                 },
                             ];
                             if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
@@ -2172,10 +2348,21 @@ impl GpuRenderer {
                     }
                 }
 
-                // Soft glowing ring under cursor tip (omitted during drag/scroll to stay crisp)
+                // Soft glowing ring under cursor tip (subtle breathing halo when thinking/resting)
                 if !has_active_drag && !has_active_scroll {
-                    let ring_r = 8.5 * s;
-                    self.set_color(cur.rgb, 0.60 * alpha);
+                    let resting = cur.raw_progress(now) >= 0.99;
+                    let pulse = if resting && fx.session_thinking {
+                        0.5 + 0.5 * (now_sec * 3.4).sin()
+                    } else {
+                        0.0
+                    };
+                    let ring_r = (8.5 + pulse * 3.2) * s;
+                    let ring_a = if resting && fx.session_thinking {
+                        (0.32 + 0.34 * (1.0 - pulse * 0.4)) * alpha
+                    } else {
+                        0.60 * alpha
+                    };
+                    self.set_color(cur.rgb, ring_a);
                     self.d2d_ctx
                         .DrawEllipse(&ellipse(cx, cy, ring_r, ring_r), &self.brush, 1.8 * s, None);
                 }
@@ -2197,7 +2384,8 @@ impl GpuRenderer {
                 self.fill_polygon(&pointer, 0xFFFFFF, alpha);
 
                 if let Some(ref lbl) = cur.label {
-                    if !cur.suppress_pill {
+                    let lbl_alpha = alpha * cur.label_alpha_at(now);
+                    if !cur.suppress_pill && lbl_alpha > 0.02 {
                         let (pill_x, pill_y) = if let Some(r) = cur.target_rect {
                             let rx = (r[0] as f32) * wf;
                             let rw = ((r[2] as f32) * wf).max(12.0);
@@ -2206,7 +2394,7 @@ impl GpuRenderer {
                         } else {
                             (cx + 22.0 * s, cy + 20.0 * s)
                         };
-                        self.draw_pill_label_alpha(wf, hf, s, pill_x, pill_y, false, lbl, cur.rgb, alpha);
+                        self.draw_pill_label_alpha(wf, hf, s, pill_x, pill_y, false, lbl, cur.rgb, lbl_alpha);
                     }
                 }
             }
@@ -3297,6 +3485,51 @@ mod tests {
         assert!(ctrl[1] < 0.5, "horizontal sweep should bow upward: {ctrl:?}");
         let end = eval_quad([0.1, 0.5], ctrl, [0.8, 0.5], 1.0);
         assert!((end[0] - 0.8).abs() < 1e-6 && (end[1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn action_fx_sequences_approach_press_and_rest() {
+        let now = Instant::now();
+        let mut fx = ActionFxState::default();
+        fx.push_event(
+            parse_fx_event(&json!({"kind": "session", "active": true, "thinking": false})).unwrap(),
+            now,
+        );
+        fx.push_event(
+            parse_fx_event(&json!({"kind": "move", "x": 0.72, "y": 0.38, "moveMs": 130})).unwrap(),
+            now,
+        );
+        let first = fx.cursor.as_ref().expect("move should create cursor");
+        assert!(first.move_ms >= 100.0, "approach should be visible");
+        assert!(first.alpha_at(now + Duration::from_secs(10), fx.session_active, fx.session_fade_start) > 0.99);
+        let first_to = first.to;
+
+        let click_at = now + Duration::from_millis(135);
+        fx.push_event(
+            parse_fx_event(&json!({"kind": "click", "x": 0.72, "y": 0.38})).unwrap(),
+            click_at,
+        );
+        let landed = fx.cursor.as_ref().expect("click should keep cursor at target");
+        assert!(landed.press_at.is_some());
+
+        // Even 3 seconds later (while model thinks), cursor stays parked and glides from first_to!
+        let later = now + Duration::from_secs(3);
+        fx.push_event(
+            parse_fx_event(&json!({"kind": "move", "x": 0.30, "y": 0.66, "moveMs": 140})).unwrap(),
+            later,
+        );
+        let second = fx.cursor.as_ref().expect("second move should continue from previous point");
+        assert!((second.from[0] - first_to[0]).abs() < 1e-6);
+        assert!((second.from[1] - first_to[1]).abs() < 1e-6);
+
+        // Ending the session fades both border and resting cursor cleanly out.
+        let end_t = later + Duration::from_millis(500);
+        fx.push_event(
+            parse_fx_event(&json!({"kind": "session", "active": false, "thinking": false})).unwrap(),
+            end_t,
+        );
+        assert!(fx.has_active(end_t + Duration::from_millis(100)));
+        assert!(!fx.has_active(end_t + Duration::from_millis(600)));
     }
 
     #[test]

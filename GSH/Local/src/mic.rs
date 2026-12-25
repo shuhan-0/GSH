@@ -10,6 +10,8 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
+
+pub type ChunkCallback = Arc<dyn Fn(&[u8]) + Send + Sync + 'static>;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
     System::Threading::{CreateEventW, SetEvent, WaitForSingleObject},
@@ -101,7 +103,12 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    #[allow(dead_code)]
     pub fn start() -> Result<Self, String> {
+        Self::start_with_callback(None)
+    }
+
+    pub fn start_with_callback(callback: Option<ChunkCallback>) -> Result<Self, String> {
         unsafe {
             if waveInGetNumDevs() == 0 {
                 return Err("未检测到可用麦克风设备。".into());
@@ -143,6 +150,7 @@ impl Recorder {
             let error_c = error.clone();
             let level_c = level.clone();
             let pcm_c = pcm.clone();
+            let callback_c = callback.clone();
             let hwi_raw = hwi as usize;
             let ev_raw = event as isize;
 
@@ -218,6 +226,9 @@ impl Recorder {
                             let data_ptr = ptr::read_volatile(ptr::addr_of!((*p).lp_data));
                             let slice = std::slice::from_raw_parts(data_ptr, n);
                             level_c.store(rms_level(slice), Ordering::Relaxed);
+                            if let Some(callback) = callback_c.as_ref() {
+                                callback(slice);
+                            }
                             if let Ok(mut guard) = pcm_c.lock() {
                                 let room = MAX_PCM_BYTES.saturating_sub(guard.len());
                                 if room > 0 {
@@ -262,6 +273,9 @@ impl Recorder {
                         if n > 0 && (flags & WHDR_DONE) != 0 {
                             let data_ptr = ptr::read_volatile(ptr::addr_of!((*p).lp_data));
                             let slice = std::slice::from_raw_parts(data_ptr, n);
+                            if let Some(callback) = callback_c.as_ref() {
+                                callback(slice);
+                            }
                             if let Ok(mut guard) = pcm_c.lock() {
                                 let room = MAX_PCM_BYTES.saturating_sub(guard.len());
                                 if room > 0 {

@@ -2,8 +2,8 @@
 use gsh_local_engine::{
     assistant::{build_flow, describe, SteerRecord, StepRecord},
     live::{
-        model_files, observation_packet, LiveFrame, SteerItem, ToolFeedback, MEDIA_AUDIO_BUF,
-        MEDIA_IMAGE, PROFILE_KEYS,
+        build_system_turn, format_gemma4_declarations, model_files, observation_packet, LiveFrame,
+        SteerItem, ToolFeedback, MEDIA_AUDIO_BUF, MEDIA_IMAGE, PROFILE_KEYS,
     },
     parse::{close_open_tag, literal, parse_call, parse_gemma_call},
     voice::pcm16_to_wav,
@@ -185,6 +185,76 @@ fn parse_call_matches_js_gemma_aliases_json_and_coercion() {
             }
         })
     );
+    assert_eq!(
+        as_json(
+            parse_call(
+                r#"call:vision{action:<|"|>elements<|"|>,document:<|"|>Latest News<|"|>}"#,
+                &tools
+            )
+            .unwrap()
+        ),
+        json!({ "name": "vision", "args": { "action": "elements", "document": true } })
+    );
+    assert_eq!(
+        as_json(
+            parse_call(r#"call:vision{action:<|"|>elements<|"|>,document:1}"#, &tools).unwrap()
+        ),
+        json!({ "name": "vision", "args": { "action": "elements", "document": true } })
+    );
+    assert_eq!(
+        as_json(
+            parse_call(r#"call:vision{action:<|"|>open<|"|>,url:<|"|>https://www.python.org/<|"|>}"#, &tools).unwrap()
+        ),
+        json!({ "name": "vision", "args": { "action": "browser", "url": "https://www.python.org/" } })
+    );
+    assert_eq!(
+        as_json(
+            parse_call(r#"call:vision{action:<|"|>elements<|"|>,url:<|"|>https://www.python.org/<|"|>}"#, &tools).unwrap()
+        ),
+        json!({ "name": "vision", "args": { "action": "elements" } })
+    );
+    assert_eq!(
+        as_json(
+            parse_call(r#"call:gsh{op:<|"|>press<|"|>,ref:<|"|>@12<|"|>,name:<|"|>Submit<|"|>}"#, &tools).unwrap()
+        ),
+        json!({ "name": "gsh", "args": { "op": "press", "ref": "@12" } })
+    );
+    assert_eq!(
+        as_json(
+            parse_call(r#"call:gsh{op:<|"|>check<|"|>,ref:<|"|>我已核对<|"|>}"#, &tools).unwrap()
+        ),
+        json!({ "name": "gsh", "args": { "op": "check", "name": "我已核对", "role": "AXCheckBox", "checked": true } })
+    );
+    assert_eq!(
+        as_json(
+            parse_call(r#"call:gsh{op:<|"|>check<|"|>,contains:<|"|>我已核对<|"|>}"#, &tools).unwrap()
+        ),
+        json!({ "name": "gsh", "args": { "op": "check", "name": "我已核对", "role": "AXCheckBox", "checked": true } })
+    );
+    assert_eq!(
+        as_json(
+            parse_call(r#"call:gsh{op:<|"|>read<|"|>,name:<|"|>Latest News<|"|>}"#, &tools).unwrap()
+        ),
+        json!({ "name": "gsh", "args": { "op": "read", "contains": "Latest News", "mode": "text", "as": "text" } })
+    );
+    assert_eq!(
+        as_json(
+            parse_call(r#"call:screen{x:100,y:200,key:<|"|>click<|"|>}"#, &tools).unwrap()
+        ),
+        json!({ "name": "screen", "args": { "x": 100, "y": 200 } })
+    );
+    assert_eq!(
+        as_json(
+            parse_call(r#"call:annotate{clear:true,position:<|"|>bottom<|"|>}"#, &tools).unwrap()
+        ),
+        json!({ "name": "annotate", "args": { "clear": true } })
+    );
+    assert_eq!(
+        as_json(
+            parse_call(r#"call:annotate{marks:[{type:<|"|>box<|"|>,x:10,y:20,width:50,height:30,options:[]}]}"#, &tools).unwrap()
+        ),
+        json!({ "name": "annotate", "args": { "marks": [{ "type": "box", "x": 10, "y": 20, "width": 50, "height": 30 }] } })
+    );
 
     // JSON fallback, shorthand tools, unicode escapes, bare call, unknown error
     assert_eq!(
@@ -223,9 +293,23 @@ fn close_tags_literal_and_profiles_match_js() {
 }
 
 #[test]
-fn observation_packet_closes_tool_response_after_images_and_appends_steers() {
+fn gemma4_native_declarations_and_observation_packet_match_canonical_template() {
+    let tools = gsh_core::mcp::tools(false, true, true);
+    let decls = format_gemma4_declarations(&tools);
+    assert!(decls.contains("<|tool>declaration:vision{description:<|\"|>"));
+    assert!(decls.contains("<|tool>declaration:screen{description:<|\"|>"));
+    assert!(decls.contains("<|tool>declaration:gsh{description:<|\"|>"));
+    assert!(decls.contains("<|tool>declaration:annotate{description:<|\"|>"));
+    assert!(decls.contains("document:{description:<|\"|>"));
+    assert!(decls.contains("type:<|\"|>BOOLEAN<|\"|>"));
+    assert!(decls.contains("type:<|\"|>OBJECT<|\"|>}}<tool|>"));
+
+    let sys = build_system_turn("You are GSH.", &tools, true);
+    assert!(sys.starts_with("<|turn>system\n<|think|>\nYou are GSH.<|tool>declaration:"));
+    assert!(sys.ends_with("<tool|><turn|>\n"));
+
     let fb = ToolFeedback {
-        texts: vec![r#"{"ok":true}"#.into()],
+        texts: vec![r#"{"ok":true,"count":2}"#.into()],
         images: vec![vec![1, 2, 3], vec![4, 5]],
     };
     let pkt = observation_packet(0, &fb, true, "vision", &[], "");
@@ -235,7 +319,7 @@ fn observation_packet_closes_tool_response_after_images_and_appends_steers() {
     assert_eq!(pkt.frames[0].kind, MEDIA_IMAGE);
     assert_eq!(
         pkt.frames[0].text,
-        r#"<|tool_response>response:vision{value:<|"|>{"ok":true}<|"|>,image:"#
+        r#"<|tool_response>response:vision{count:2,ok:true,image:"#
     );
     assert_eq!(pkt.frames[1].text, ",");
     assert_eq!(pkt.after, "}<tool_response|>");
@@ -250,7 +334,9 @@ fn observation_packet_closes_tool_response_after_images_and_appends_steers() {
     assert_eq!(pkt2.arg, 1);
     assert_eq!(pkt2.frames.len(), 3);
     assert_eq!(pkt2.frames[2].kind, MEDIA_AUDIO_BUF);
-    assert!(pkt2.frames[2].text.contains("}<tool_response|><turn|>\n<|turn>user\n[实时补充] 改点取消\n"));
+    assert!(pkt2.frames[2]
+        .text
+        .contains("<turn|>\n<|turn>user\n[实时补充] 改点取消\n"));
     assert_eq!(pkt2.after, "<turn|>\n<|turn>model\n<|channel>thought\n");
 }
 

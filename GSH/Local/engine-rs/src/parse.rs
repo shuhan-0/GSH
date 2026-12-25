@@ -542,20 +542,42 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
                 args.remove("action");
             }
         }
-    } else if target.tool == "vision" && !args.contains_key("action") {
-        if let Some(op) = args.get("op").and_then(Value::as_str).map(str::to_owned) {
-            let valid_actions = tools
-                .get("vision")
-                .map(|s| schema_enum(s, "action"))
+    } else if target.tool == "vision" {
+        if !args.contains_key("action") {
+            if let Some(op) = args.get("op").and_then(Value::as_str).map(str::to_owned) {
+                let valid_actions = tools
+                    .get("vision")
+                    .map(|s| schema_enum(s, "action"))
+                    .unwrap_or_default();
+                if valid_actions.iter().any(|v| v == &op) {
+                    args.insert("action".into(), Value::String(op));
+                    args.remove("op");
+                }
+            }
+        }
+        if args.contains_key("url") {
+            let act = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_default();
-            if valid_actions.iter().any(|v| v == &op) {
-                args.insert("action".into(), Value::String(op));
-                args.remove("op");
+            if act.is_empty()
+                || matches!(
+                    act.as_str(),
+                    "open" | "navigate" | "visit" | "goto" | "browse" | "load" | "web" | "connect"
+                )
+            {
+                args.insert("action".into(), Value::String("browser".into()));
+            } else if act != "browser" {
+                args.remove("url");
             }
         }
     }
 
     if target.tool == "gsh" {
+        if !args.contains_key("op") && args.contains_key("checked") {
+            args.insert("op".into(), Value::String("check".into()));
+        }
         if let Some(op) = args.get("op").and_then(Value::as_str) {
             if let Some(mapped) = gsh_op_alias(op) {
                 args.insert("op".into(), Value::String(mapped.to_string()));
@@ -566,7 +588,47 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
                 args.insert("text".into(), val);
             }
         }
-        if args.get("op").and_then(Value::as_str) == Some("check") {
+        let gsh_op = args.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+        if gsh_op != "set" {
+            if let Some(txt) = args.remove("text") {
+                if !args.contains_key("name") && !args.contains_key("contains") && !args.contains_key("ref") {
+                    if let Some(s) = txt.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        args.insert("name".into(), Value::String(s.to_string()));
+                    }
+                }
+            }
+        }
+        if gsh_op != "read" {
+            args.remove("mode");
+            args.remove("limit");
+            args.remove("within");
+        }
+        if let Some(ref_str) = args.get("ref").and_then(Value::as_str).map(str::trim).map(str::to_owned) {
+            let looks_like_ref = (ref_str.starts_with('@') && ref_str.len() >= 2)
+                || (ref_str.starts_with('e')
+                    && ref_str.len() >= 2
+                    && ref_str[1..].bytes().all(|b| b.is_ascii_digit()));
+            let supports_direct_ref = matches!(gsh_op.as_str(), "press" | "set" | "center");
+            if supports_direct_ref && looks_like_ref {
+                args.remove("name");
+                args.remove("contains");
+                args.remove("role");
+            } else {
+                args.remove("ref");
+                if !args.contains_key("name") && !args.contains_key("contains") && !ref_str.is_empty() && !looks_like_ref {
+                    args.insert("name".into(), Value::String(ref_str));
+                }
+            }
+        }
+        if args.contains_key("name") && args.contains_key("contains") {
+            args.remove("contains");
+        }
+        if gsh_op == "check" {
+            if !args.contains_key("name") {
+                if let Some(c) = args.remove("contains") {
+                    args.insert("name".into(), c);
+                }
+            }
             if !args.contains_key("ref")
                 && !args.contains_key("role")
                 && (args.contains_key("name") || args.contains_key("contains"))
@@ -576,6 +638,24 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
             if !args.contains_key("checked") {
                 args.insert("checked".into(), Value::Bool(true));
             }
+        }
+        if gsh_op == "read" {
+            if !args.contains_key("contains") {
+                if let Some(n) = args.remove("name") {
+                    args.insert("contains".into(), n);
+                }
+            } else {
+                args.remove("name");
+            }
+            if !args.contains_key("mode") {
+                args.insert("mode".into(), Value::String("text".into()));
+            }
+            if !args.contains_key("as") {
+                args.insert("as".into(), Value::String("text".into()));
+            }
+        }
+        for extra in ["target", "element", "label", "description", "reason"] {
+            args.remove(extra);
         }
     } else if target.tool == "screen" {
         for (target_key, aliases) in [
@@ -715,10 +795,35 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
             "drag",
             "button",
             "type",
+            "target",
+            "element",
+            "label",
+            "description",
         ] {
             args.remove(extra);
         }
+        if let Some(k) = args.get("key").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()) {
+            if matches!(k.as_str(), "" | "click" | "press" | "tap" | "left" | "mouse") {
+                args.remove("key");
+            }
+        }
+        if let Some(f) = args.get("filter") {
+            let empty_filter = f.as_object().is_some_and(Map::is_empty) || f.is_null();
+            if empty_filter {
+                args.remove("filter");
+            } else if !args.contains_key("feedback") {
+                args.insert("feedback".into(), Value::String("both".into()));
+            }
+        }
     } else if target.tool == "annotate" {
+        if args.get("clear").and_then(Value::as_bool) == Some(true)
+            && args
+                .get("marks")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        {
+            args.retain(|k, _| k == "clear");
+        }
         if !args.contains_key("marks") && args.get("clear").and_then(Value::as_bool) != Some(true) {
             let has_mark_field = ["type", "kind", "label", "text", "message", "content", "question", "reply", "options", "choices"]
                 .iter()
@@ -819,11 +924,29 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
                         }
                     }
                     obj.remove("h");
+                    let is_card = matches!(
+                        obj.get("type").and_then(Value::as_str),
+                        Some("reply" | "question")
+                    );
+                    if !is_card {
+                        obj.remove("options");
+                        obj.remove("position");
+                        obj.remove("voiceHint");
+                    } else if obj
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                    {
+                        obj.remove("options");
+                    }
+                    obj.retain(|_, v| !v.is_null());
                 }
             }
         }
         args.remove("reason");
     }
+
+    args.retain(|_, v| !v.is_null());
 
     if let Some(schema) = tools.get(&target.tool) {
         let props = &schema["properties"];
@@ -837,12 +960,20 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
                     args.insert(k.clone(), coerced);
                 }
             } else if ptype == Some("boolean") {
-                if let Some(s) = args.get(&k).and_then(Value::as_str) {
-                    let lower = s.trim().to_ascii_lowercase();
-                    if lower == "true" {
-                        args.insert(k.clone(), Value::Bool(true));
-                    } else if lower == "false" {
-                        args.insert(k.clone(), Value::Bool(false));
+                if let Some(val) = args.get(&k) {
+                    if let Some(s) = val.as_str() {
+                        let lower = s.trim().to_ascii_lowercase();
+                        if matches!(lower.as_str(), "true" | "1" | "yes") {
+                            args.insert(k.clone(), Value::Bool(true));
+                        } else if matches!(lower.as_str(), "false" | "0" | "no") {
+                            args.insert(k.clone(), Value::Bool(false));
+                        } else if target.tool == "vision" && k == "document" && !lower.is_empty() {
+                            args.insert(k.clone(), Value::Bool(true));
+                        }
+                    } else if let Some(n) = val.as_i64() {
+                        if n == 0 || n == 1 {
+                            args.insert(k.clone(), Value::Bool(n == 1));
+                        }
                     }
                 }
             } else if ptype == Some("array") {

@@ -80,6 +80,54 @@ pub fn page_point(
     Ok((px * scale, py * scale))
 }
 
+pub(crate) fn validate_page_key(key: &str) -> Result<(), CoreError> {
+    let name = key.to_ascii_lowercase();
+    if matches!(name.as_str(), "back" | "forward" | "alt+left" | "alt+right") {
+        return Ok(());
+    }
+    page_key(&name).map(|_| ())
+}
+
+fn page_key(name: &str) -> Result<(String, String, u32), CoreError> {
+    let all = name == "ctrl+a";
+    let control = all || name == "ctrl+home" || name == "ctrl+end";
+    let single = if control { &name[5..] } else { name };
+    let is_single_alnum = single.len() == 1 && single.as_bytes()[0].is_ascii_alphanumeric();
+    let (code, key_str, vk): (String, String, u32) = if is_single_alnum {
+        let b = single.as_bytes()[0];
+        let prefix = if b.is_ascii_digit() { "Digit" } else { "Key" };
+        let upper = (b as char).to_ascii_uppercase();
+        (format!("{prefix}{upper}"), single.to_string(), upper as u32)
+    } else {
+        let named: &[(&str, u32)] = &[
+            ("Enter", 13),
+            ("Escape", 27),
+            ("Tab", 9),
+            ("Backspace", 8),
+            ("Delete", 46),
+            ("Home", 36),
+            ("End", 35),
+            ("PageUp", 33),
+            ("PageDown", 34),
+            ("ArrowLeft", 37),
+            ("ArrowUp", 38),
+            ("ArrowRight", 39),
+            ("ArrowDown", 40),
+            ("Space", 32),
+        ];
+        let found = named.iter().find(|(k, _)| {
+            let kl = k.to_ascii_lowercase();
+            kl == single || kl.strip_prefix("arrow") == Some(single)
+        });
+        let Some(&(kname, kvk)) = found else {
+            return Err(CoreError::new("unsupported_page_key"));
+        };
+        let kstr = if kname == "Space" { " " } else { kname };
+        (kname.to_string(), kstr.to_string(), kvk)
+    };
+    Ok((code, key_str, vk))
+}
+
 pub fn page_input<F>(mut send: F, q: &Value, point: Option<(f64, f64)>) -> Result<Value, CoreError>
 where
     F: FnMut(&str, Value) -> Result<Value, CoreError>,
@@ -88,14 +136,22 @@ where
     match op {
         "click" => {
             let (px, py) = point.ok_or_else(|| CoreError::new("point_required"))?;
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "x": px, "y": py, "button": "left", "clickCount": 1, "type": "mousePressed", "buttons": 1 }),
-            )?;
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "x": px, "y": py, "button": "left", "clickCount": 1, "type": "mouseReleased", "buttons": 0 }),
-            )?;
+            let count = q["clickCount"].as_u64().unwrap_or(1);
+            if !(1..=2).contains(&count) {
+                return Err(CoreError::new("invalid_click_count"));
+            }
+            for n in 1..=count {
+                let press = send(
+                    "Input.dispatchMouseEvent",
+                    json!({ "x": px, "y": py, "button": "left", "clickCount": n, "type": "mousePressed", "buttons": 1 }),
+                );
+                let release = send(
+                    "Input.dispatchMouseEvent",
+                    json!({ "x": px, "y": py, "button": "left", "clickCount": n, "type": "mouseReleased", "buttons": 0 }),
+                );
+                press?;
+                release?;
+            }
         }
         "move" => {
             let (px, py) = point.ok_or_else(|| CoreError::new("point_required"))?;
@@ -139,42 +195,11 @@ where
                 send("Page.navigateToHistoryEntry", json!({ "entryId": entry["id"] }))?;
                 return Ok(json!({ "result": "dispatched", "via": "page" }));
             }
+            let (code, key_str, vk) = page_key(&name)?;
             let all = name == "ctrl+a";
             let control = all || name == "ctrl+home" || name == "ctrl+end";
-            let single = if control { &name[5..] } else { name.as_str() };
+            let single = name.as_str();
             let is_single_alnum = single.len() == 1 && single.as_bytes()[0].is_ascii_alphanumeric();
-            let (code, key_str, vk): (String, String, u32) = if is_single_alnum {
-                let b = single.as_bytes()[0];
-                let prefix = if b.is_ascii_digit() { "Digit" } else { "Key" };
-                let upper = (b as char).to_ascii_uppercase();
-                (format!("{prefix}{upper}"), single.to_string(), upper as u32)
-            } else {
-                let named: &[(&str, u32)] = &[
-                    ("Enter", 13),
-                    ("Escape", 27),
-                    ("Tab", 9),
-                    ("Backspace", 8),
-                    ("Delete", 46),
-                    ("Home", 36),
-                    ("End", 35),
-                    ("PageUp", 33),
-                    ("PageDown", 34),
-                    ("ArrowLeft", 37),
-                    ("ArrowUp", 38),
-                    ("ArrowRight", 39),
-                    ("ArrowDown", 40),
-                    ("Space", 32),
-                ];
-                let found = named.iter().find(|(k, _)| {
-                    let kl = k.to_ascii_lowercase();
-                    kl == single || kl.strip_prefix("arrow") == Some(single)
-                });
-                let Some(&(kname, kvk)) = found else {
-                    return Err(CoreError::new("unsupported_page_key"));
-                };
-                let kstr = if kname == "Space" { " " } else { kname };
-                (kname.to_string(), kstr.to_string(), kvk)
-            };
             let text = if is_single_alnum && !control {
                 Some(single.to_string())
             } else if code == "Enter" {
@@ -198,8 +223,8 @@ where
             if all {
                 down["commands"] = json!(["selectAll"]);
             }
-            send("Input.dispatchKeyEvent", down)?;
-            send(
+            let press = send("Input.dispatchKeyEvent", down);
+            let release = send(
                 "Input.dispatchKeyEvent",
                 json!({
                     "code": code,
@@ -208,10 +233,76 @@ where
                     "modifiers": modifiers,
                     "type": "keyUp",
                 }),
-            )?;
+            );
+            press?;
+            release?;
         }
         _ => return Err(CoreError::new("unsupported_page_input")),
     }
+    Ok(json!({ "result": "dispatched", "via": "page" }))
+}
+
+pub(crate) fn page_drag<F>(
+    mut send: F,
+    from: (f64, f64),
+    to: (f64, f64),
+    duration_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<Value, CoreError>
+where
+    F: FnMut(&str, Value, Option<&AtomicBool>) -> Result<Value, CoreError>,
+{
+    const METHOD: &str = "Input.dispatchMouseEvent";
+    let check = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(CoreError::new("aborted"))
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
+    let mut at = from;
+    let drag = (|| {
+        send(METHOD, json!({
+            "type": "mousePressed", "button": "left", "buttons": 1,
+            "clickCount": 1, "x": at.0, "y": at.1
+        }), Some(cancel))?;
+        let start = Instant::now();
+        let duration = Duration::from_millis(duration_ms);
+        let frame = Duration::from_millis(16);
+        let mut next = frame.min(duration);
+        loop {
+            check()?;
+            let elapsed = start.elapsed();
+            if elapsed < next {
+                thread::sleep(next - elapsed);
+                continue;
+            }
+            // Use wall time so slow CDP replies don't accumulate frame delays.
+            let done = elapsed >= duration;
+            at = if done {
+                to
+            } else {
+                let t = elapsed.as_secs_f64() / duration.as_secs_f64();
+                (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)
+            };
+            send(METHOD, json!({
+                "type": "mouseMoved", "button": "left", "buttons": 1,
+                "x": at.0, "y": at.1
+            }), Some(cancel))?;
+            if done {
+                return check();
+            }
+            next = (elapsed + frame).min(duration);
+        }
+    })();
+    // Even a failed press may have reached the page before its reply was lost.
+    let release = send(METHOD, json!({
+        "type": "mouseReleased", "button": "left", "buttons": 0,
+        "clickCount": 1, "x": at.0, "y": at.1
+    }), None);
+    drag?;
+    release?;
     Ok(json!({ "result": "dispatched", "via": "page" }))
 }
 
@@ -233,6 +324,7 @@ mod win_spawn {
         Security::SECURITY_ATTRIBUTES,
         Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+            FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
         },
         System::{
@@ -334,8 +426,7 @@ mod win_spawn {
         block
     }
 
-    /// Spawn Chromium/Edge with CRT fd 3 (child read) and fd 4 (child write) bound to private
-    /// anonymous Win32 pipes via STARTUPINFOW.lpReserved2 (identical to Node/libuv stdio fd 3/4).
+    /// Spawn Chromium/Edge with private inherited Win32 pipe handles.
     pub fn spawn_with_cdp_pipes(
         exe: &Path,
         args: &[String],
@@ -348,7 +439,7 @@ mod win_spawn {
                 bInheritHandle: 1,
             };
 
-            // Pipe 1: parent writes -> child reads on fd 3
+            // Pipe 1: parent writes -> child reads
             let mut c_read: HANDLE = null_mut();
             let mut p_write: HANDLE = null_mut();
             if CreatePipe(&mut c_read, &mut p_write, &sa, 0) == 0 {
@@ -356,7 +447,7 @@ mod win_spawn {
             }
             let _ = SetHandleInformation(p_write, HANDLE_FLAG_INHERIT, 0);
 
-            // Pipe 2: child writes on fd 4 -> parent reads
+            // Pipe 2: child writes -> parent reads
             let mut p_read: HANDLE = null_mut();
             let mut c_write: HANDLE = null_mut();
             if CreatePipe(&mut p_read, &mut c_write, &sa, 0) == 0 {
@@ -391,7 +482,7 @@ mod win_spawn {
             );
             let nul_out = CreateFileW(
                 nul_w.as_ptr(),
-                FILE_GENERIC_WRITE,
+                FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 &sa,
                 OPEN_EXISTING,
@@ -399,40 +490,26 @@ mod win_spawn {
                 null_mut(),
             );
 
-            // Build Windows CRT lpReserved2 table for 5 descriptors (0..=4):
-            //   u32 count = 5
-            //   u8 flags[5] = [FOPEN|FDEV, FOPEN|FDEV, FOPEN|FPIPE, FOPEN|FPIPE, FOPEN|FPIPE]
-            //   HANDLE handles[5] = [nul_in, nul_out, err_write, c_read, c_write]
-            const FOPEN: u8 = 0x01;
-            const FPIPE: u8 = 0x08;
-            const FDEV: u8 = 0x40;
-            let count: u32 = 5;
-            let h_size = size_of::<HANDLE>();
-            let mut reserved = Vec::with_capacity(4 + 5 + 5 * h_size);
-            reserved.extend_from_slice(&count.to_le_bytes());
-            reserved.push(if nul_in != INVALID_HANDLE_VALUE { FOPEN | FDEV } else { 0 });
-            reserved.push(if nul_out != INVALID_HANDLE_VALUE { FOPEN | FDEV } else { 0 });
-            reserved.push(FOPEN | FPIPE);
-            reserved.push(FOPEN | FPIPE);
-            reserved.push(FOPEN | FPIPE);
-            for h in [nul_in, nul_out, err_write, c_read, c_write] {
-                let raw = h as usize;
-                reserved.extend_from_slice(&raw.to_le_bytes());
-            }
-
+            // Leave lpReserved2 empty. Chromium adopts the handles below itself,
+            // and injecting a CRT descriptor table can crash a child at startup.
             let mut si: STARTUPINFOW = std::mem::zeroed();
             si.cb = size_of::<STARTUPINFOW>() as u32;
             si.dwFlags = STARTF_USESTDHANDLES;
             si.hStdInput = nul_in;
             si.hStdOutput = nul_out;
             si.hStdError = err_write;
-            si.cbReserved2 = reserved.len() as u16;
-            si.lpReserved2 = reserved.as_mut_ptr();
 
             let mut cmdline = quote_arg(&exe.to_string_lossy());
             for a in args {
                 cmdline.push(' ');
                 cmdline.push_str(&quote_arg(a));
+            }
+            if args.iter().any(|arg| arg == "--remote-debugging-pipe") {
+                cmdline.push(' ');
+                cmdline.push_str(&quote_arg(&format!(
+                    "--remote-debugging-io-pipes={},{}",
+                    c_read as u32, c_write as u32
+                )));
             }
             let mut cmdline_w: Vec<u16> = OsStr::new(&cmdline).encode_wide().chain([0]).collect();
             let mut env_block = build_env_block(temp_override);
@@ -485,6 +562,56 @@ mod win_spawn {
 type CdpResult = Result<Value, String>;
 pub type DomReadyCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
+// A new document can be exposed to UIA before it has reached the compositor.
+// Track only top-level lifecycle events for the session we opened, never
+// subframes, and do not treat a previous loader's paint as the new one.
+#[derive(Default)]
+struct PagePaint {
+    session: String,
+    frame: String,
+    loader: String,
+    started: Option<Instant>,
+    painted: Option<Instant>,
+}
+
+impl PagePaint {
+    fn update(&mut self, message: &Value) {
+        if self.session.is_empty() || message["sessionId"] != self.session { return; }
+        let p = &message["params"];
+        let method = message["method"].as_str().unwrap_or("");
+        if method == "Page.frameNavigated" && p["frame"].get("parentId").is_none() {
+            let f = &p["frame"];
+            self.frame = f["id"].as_str().unwrap_or("").to_owned();
+            self.loader = f["loaderId"].as_str().unwrap_or("").to_owned();
+            self.started = Some(Instant::now());
+            self.painted = None;
+        } else if !self.frame.is_empty() && p["frameId"] == self.frame {
+            match method {
+                "Page.frameStartedLoading" => {
+                    self.started = Some(Instant::now());
+                    self.painted = None;
+                    self.loader.clear();
+                }
+                "Page.lifecycleEvent" if p["name"] == "firstContentfulPaint"
+                    && !self.loader.is_empty() && p["loaderId"] == self.loader => {
+                    self.painted = Some(Instant::now());
+                }
+                // Same-document navigation, BFCache and empty pages may have
+                // no new firstContentfulPaint event.
+                "Page.frameStoppedLoading" if self.painted.is_none() => {
+                    self.painted = Some(Instant::now());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        self.started.is_some_and(|at| at.elapsed() < Duration::from_millis(1800))
+            && self.painted.is_none_or(|at| at.elapsed() < Duration::from_millis(65))
+    }
+}
+
 pub struct ChromiumSession {
     pub pid: u32,
     exe_name: String,
@@ -493,6 +620,7 @@ pub struct ChromiumSession {
     closed: Arc<AtomicBool>,
     closing: AtomicBool,
     pending: Arc<Mutex<HashMap<u64, Sender<CdpResult>>>>,
+    paint: Arc<Mutex<PagePaint>>,
     stderr_tail: Arc<Mutex<String>>,
     stderr_done: Arc<AtomicBool>,
     writer: Mutex<Option<File>>,
@@ -501,6 +629,12 @@ pub struct ChromiumSession {
 }
 
 impl ChromiumSession {
+    #[cfg(not(windows))]
+    pub fn start(_: bool, _: Option<DomReadyCallback>, _: Option<&crate::job::JobGroup>) -> Result<Arc<Self>, CoreError> {
+        Err(CoreError::new("browser_unavailable"))
+    }
+
+    #[cfg(windows)]
     pub fn start(
         windowed: bool,
         on_document_ready: Option<DomReadyCallback>,
@@ -596,6 +730,8 @@ impl ChromiumSession {
 
         let closed_bg = Arc::clone(&closed);
         let pending_bg = Arc::clone(&pending);
+        let paint = Arc::new(Mutex::new(PagePaint::default()));
+        let paint_bg = Arc::clone(&paint);
         thread::spawn(move || {
             let mut acc: Vec<u8> = Vec::new();
             let mut buf = [0u8; 8192];
@@ -629,6 +765,8 @@ impl ChromiumSession {
                                 {
                                     cb(sid);
                                 }
+                            } else if msg["method"].as_str().is_some_and(|m| m.starts_with("Page.")) {
+                                paint_bg.lock().unwrap().update(&msg);
                             }
                         }
                     }
@@ -649,6 +787,7 @@ impl ChromiumSession {
             closed,
             closing: AtomicBool::new(false),
             pending,
+            paint,
             stderr_tail,
             stderr_done,
             writer: Mutex::new(Some(writer)),
@@ -659,6 +798,15 @@ impl ChromiumSession {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn track_page(&self, session: &str, cancel: &AtomicBool) {
+        self.paint.lock().unwrap().session = session.to_owned();
+        let _ = self.call("Page.setLifecycleEventsEnabled", json!({"enabled":true}), Some(session), Some(cancel));
+    }
+
+    pub(crate) fn waiting_for_paint(&self) -> bool {
+        self.paint.lock().unwrap().waiting()
     }
 
     fn browser_closed_err(&self, method: Option<&str>) -> CoreError {
@@ -727,6 +875,11 @@ impl ChromiumSession {
 
         let write_res = {
             let mut guard = self.writer.lock().unwrap();
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                drop(guard);
+                self.pending.lock().unwrap().remove(&id);
+                return Err(CoreError::new("aborted"));
+            }
             match guard.as_mut() {
                 Some(w) => w.write_all(&bytes).and_then(|_| w.flush()),
                 None => Err(std::io::Error::other("browser_closed")),
@@ -823,6 +976,48 @@ impl Drop for ChromiumSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_frame_ignores_other_loaders_and_subframes() {
+        let mut paint = PagePaint { session: "s".into(), ..Default::default() };
+        paint.update(&json!({"sessionId":"s","method":"Page.frameNavigated",
+            "params":{"frame":{"id":"main","loaderId":"new"}}}));
+        paint.update(&json!({"sessionId":"s","method":"Page.frameNavigated",
+            "params":{"frame":{"id":"child","parentId":"main","loaderId":"sub"}}}));
+        for (session, frame, loader) in [("s","main","old"), ("s","child","sub"), ("other","main","new")] {
+            paint.update(&json!({"sessionId":session,"method":"Page.lifecycleEvent",
+                "params":{"frameId":frame,"loaderId":loader,"name":"firstContentfulPaint"}}));
+            assert!(paint.painted.is_none());
+        }
+        paint.update(&json!({"sessionId":"s","method":"Page.lifecycleEvent",
+            "params":{"frameId":"main","loaderId":"new","name":"firstContentfulPaint"}}));
+        assert!(paint.painted.is_some());
+        paint.update(&json!({"sessionId":"s","method":"Page.frameStartedLoading","params":{"frameId":"main"}}));
+        assert!(paint.painted.is_none());
+    }
+
+    #[test]
+    fn page_drag_releases_at_last_move_after_cancel() {
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let result = page_drag(|method, event, token| {
+            assert_eq!(method, "Input.dispatchMouseEvent");
+            assert_eq!(token.is_none(), event["type"] == "mouseReleased");
+            if event["type"] == "mouseMoved" {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            events.push(event);
+            Ok(Value::Null)
+        }, (1.0, 2.0), (101.0, 52.0), 420, &cancel);
+        assert_eq!(result.unwrap_err().code, "aborted");
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["type"], "mousePressed");
+        assert_eq!(events[1]["buttons"], 1);
+        assert_eq!(events[2]["type"], "mouseReleased");
+        assert_eq!(events[2]["buttons"], 0);
+        assert_eq!(events[2]["x"], events[1]["x"]);
+        assert_eq!(events[2]["y"], events[1]["y"]);
+    }
 
     #[cfg(windows)]
     #[test]

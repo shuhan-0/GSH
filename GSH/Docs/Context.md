@@ -8,10 +8,12 @@
 
 ```jsonl
 {"action":"connect","window":12345,"feedback":"context"}
-{"op":"run","steps":[{"op":"set","role":"AXTextField","name":"Query","text":"Oslo"},{"op":"press","role":"AXButton","name":"Search"}],"until":[{"role":"AXLink","contains":"Oslo"},{"role":"AXStaticText","contains":"No results"}],"timeoutMs":10000,"filter":{"role":"AXLink","limit":4}}
+{"op":"run","steps":[{"op":"set","role":"AXTextField","name":"Query","text":"Oslo"},{"op":"press","role":"AXButton","name":"Search"}],"feedback":"context","until":[{"role":"AXLink","contains":"Oslo"},{"role":"AXStaticText","contains":"No results"}],"timeoutMs":10000,"filter":{"role":"AXLink","limit":4}}
 ```
 
 GSH 在操作后先检查一次控件，再结合画面变化事件与本机轮询等待任一条件成立，返回首个命中的 `context.until.index`（从 0 起）与实际控件 `item`。匹配只表示控件存在，不保证语义成功；超时（`timeout:true`）或跳过（`skipped:true`）都不会撤销已发出的输入。
+
+Windows 上 `feedback:"image"` 请求截图，`controls` 请求含 `ref` 的控件，`both` 请求两者，`context` 请求紧凑行。观察失败或等待超时都不能证明操作未执行。先检查 `result`、`partial` 与已完成的步骤。若原生操作返回 `actionID`，可在同一连接用 `vision {"action":"receipt","actionID":"收到的编号"}` 查询派发记录。回执缺失时重新观察，避免重复提交。
 
 ## 观察、差量与回查
 

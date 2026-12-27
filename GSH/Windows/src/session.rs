@@ -37,11 +37,21 @@ pub struct Session {
     pin: Option<Window>,
     last: Option<Window>,
     action_seq: u64,
-    worker: Sender<input::Work>,
+    worker: input::Worker,
     pending: Option<(String, Arc<AtomicBool>)>,
     receipts: VecDeque<(String, Value)>,
     overlay: Option<Overlay>,
     audio: Option<AudioLoopback>,
+    allow_audio: bool,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some((_, stop)) = &self.pending {
+            stop.store(true, Ordering::Release);
+        }
+        self.worker.reset();
+    }
 }
 
 impl Session {
@@ -50,6 +60,7 @@ impl Session {
         token: &str,
         tx: Sender<Message>,
         rx: &Receiver<Message>,
+        allow_audio: bool,
     ) -> Result<Self> {
         ensure!(token.len() >= 16 && token.len() <= 100, "invalid_token");
         let source = Source::parse(spec.strip_prefix("--source=").context("invalid_source")?)?;
@@ -74,6 +85,7 @@ impl Session {
             receipts: VecDeque::new(),
             overlay: None,
             audio: None,
+            allow_audio,
         };
         let deadline = Instant::now() + Duration::from_millis(7500);
         while session.eye.size().is_none() {
@@ -156,6 +168,9 @@ impl Session {
         if let Some((_, stop)) = &self.pending {
             stop.store(true, Ordering::Release)
         }
+        if self.eye.size().is_some() {
+            self.worker.reset();
+        }
         if let Some(overlay) = &mut self.overlay {
             overlay.clear();
         }
@@ -213,9 +228,16 @@ impl Session {
         );
         if op == "status" {
             let mut info = self.eye.status();
+            let mut features = vec!["pair.v1","vision.v1","desktop.v1","event-wait.v1","hand.v1","annotate.v1"];
+            if !desktop {
+                features.push("input.v1");
+            }
+            if self.allow_audio {
+                features.push("audio.v1");
+            }
             info.as_object_mut().unwrap().extend(json!({"active":!suspended,"suspended":suspended,"desktop":desktop,
                 "foreground":self.pin.map(Window::foreground),
-                "api":"0.7","mode":"window","features":["pair.v1","vision.v1","desktop.v1","event-wait.v1","hand.v1","annotate.v1","audio.v1"],
+                "api":"0.7","mode":"window","features":features,
                 "actionSeq":self.action_seq,"backgroundPointer":"window-message","audio":self.audio.is_some()}).as_object().unwrap().clone());
             return Ok(Some(info));
         }
@@ -231,6 +253,7 @@ impl Session {
                     stop.store(true, Ordering::Release);
                 }
                 self.overlay = None;
+                self.worker.reset();
                 self.audio = None;
                 return Ok(Some(json!({"forgotten":true})));
             }
@@ -243,11 +266,14 @@ impl Session {
         }
         ensure!(self.paired, "pair_required");
         // Always allow clearing annotations or turning off audio even while suspended (minimized).
-        if op == "annotate" && q["clear"] == true && q["marks"].as_array().is_none_or(Vec::is_empty) {
+        if op == "annotate" && q["clear"] == true && q["marks"].as_array().is_none_or(Vec::is_empty)
+        {
             if let Some(overlay) = &mut self.overlay {
                 let _ = overlay.handle(q);
             }
-            return Ok(Some(json!({"annotated": false, "count": 0, "cleared": true})));
+            return Ok(Some(
+                json!({"annotated": false, "count": 0, "cleared": true}),
+            ));
         }
         if op == "action-fx" && q["clear"] == true {
             if let Some(overlay) = &mut self.overlay {
@@ -255,7 +281,11 @@ impl Session {
             }
             return Ok(Some(json!({"ok": true, "cleared": true})));
         }
-        if op == "audio" && q["enable"] == false {
+        if op == "audio" && q["enable"] == true {
+            ensure!(self.allow_audio, "audio_disabled");
+        }
+        if op == "audio" && (q["enable"] == false || (self.audio.is_none() && q["enable"] != true))
+        {
             self.audio = None;
             return Ok(Some(json!({"enabled": false})));
         }
@@ -378,8 +408,12 @@ impl Session {
                 self.audio.as_ref().unwrap().pull(since)?
             }
             "ax" | "press" | "set" | "reveal" | "center" | "click" | "move" | "scroll" | "type"
-            | "key" | "flow" => {
+            | "key" | "flow" | "input" => {
                 ensure!(self.pending.is_none(), "hand_busy");
+                if op == "input" {
+                    ensure!(self.source.window().is_some(), "single_window_required");
+                    ensure!(q["captureEpoch"] == self.eye.epoch, "capture_changed");
+                }
                 if op != "ax" {
                     ensure!(
                         self.granted && q["client"] == self.client,
@@ -398,6 +432,17 @@ impl Session {
                     !self.receipts.iter().any(|(a, _)| a == &action),
                     "duplicate_action"
                 );
+                let version = q
+                    .get("expectedVersion")
+                    .map(|v| {
+                        let expected = v.as_u64().context("stale_image")?;
+                        ensure!(
+                            expected == self.eye.dispatch_version.load(Ordering::Acquire),
+                            "stale_image"
+                        );
+                        Ok::<_, anyhow::Error>((expected, self.eye.dispatch_version.clone()))
+                    })
+                    .transpose()?;
                 let (target, point) = input::target(self.source, self.pin, self.last, q)?;
                 let stop = Arc::new(AtomicBool::new(false));
                 self.worker
@@ -406,6 +451,7 @@ impl Session {
                         op: op.into(),
                         action: action.clone(),
                         target,
+                        version,
                         point,
                         q: q.clone(),
                         stop: stop.clone(),

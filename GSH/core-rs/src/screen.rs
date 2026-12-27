@@ -52,10 +52,16 @@ pub fn make_screen_tool(page_input: bool, windows: bool) -> Value {
     let mut props = Map::new();
     props.insert(
         "imageID".into(),
-        json!({ "type": "string", "description": "Optional guard matching the latest screenshot." }),
+        json!({ "type": "string", "description": "Optional ID of the PNG used for this action. A stale ID returns a new image without input." }),
     );
     props.insert("x".into(), pixel.clone());
     props.insert("y".into(), pixel.clone());
+    if windows || page_input {
+        props.insert(
+            "clickCount".into(),
+            json!({ "type": "integer", "enum": [1, 2], "description": "Use 2 with x,y alone, without via, text or key. Native Windows supports Edit word selection and window classes with double-click support. Page input supports webpage double-clicks." }),
+        );
+    }
     props.insert("toX".into(), pixel.clone());
     props.insert("toY".into(), pixel.clone());
     props.insert(
@@ -72,19 +78,19 @@ pub fn make_screen_tool(page_input: bool, windows: bool) -> Value {
     );
     props.insert(
         "replace".into(),
-        json!({ "type": "boolean", "description": "With x, y, text: select existing text (ctrl+a) before typing." }),
+        json!({ "type": "boolean", "description": "With x, y, text: select existing text (Ctrl+A or Cmd+A) before typing." }),
     );
     props.insert(
         "key".into(),
-        json!({ "type": "string", "description": "Named key or shortcut, e.g. enter, tab, escape, ctrl+a, back, forward." }),
+        json!({ "type": "string", "description": "Named key (enter, tab, escape, arrows, home, end, etc.) or shortcut. Windows Edit/RichEdit: ctrl/cmd+a or z, home/end with ctrl/cmd and/or shift. Temporary page input: ctrl+a, ctrl+home/end, back/forward or alt+left/right. Use text for literal input." }),
     );
     props.insert(
         "waitMs".into(),
-        json!({ "type": "integer", "minimum": 0, "description": "Explicit settle delay in ms (0 skips wait). Omit for fast GPU-diff adaptive settle." }),
+        json!({ "type": "integer", "minimum": 0, "description": "Override automatic wait in ms. 0 skips waiting." }),
     );
     props.insert(
         "feedback".into(),
-        json!({ "type": "string", "enum": ["image", "controls", "both", "context"], "description": "Default image." }),
+        json!({ "type": "string", "enum": ["image", "controls", "both", "context"], "description": "Default image. context returns compact rows and can wait with until; controls returns refs; both returns PNG and refs." }),
     );
     props.insert(
         "since".into(),
@@ -95,6 +101,7 @@ pub fn make_screen_tool(page_input: bool, windows: bool) -> Value {
         json!({
             "type": "array",
             "minItems": 1,
+            "description": "After input, wait locally for ANY matching control. Timeout does not undo input.",
             "items": {
                 "type": "object",
                 "additionalProperties": false,
@@ -110,7 +117,7 @@ pub fn make_screen_tool(page_input: bool, windows: bool) -> Value {
             }
         }),
     );
-    props.insert("timeoutMs".into(), json!({ "type": "integer", "minimum": 1 }));
+    props.insert("timeoutMs".into(), json!({ "type": "integer", "minimum": 1, "description": "Timeout for until (default 10000)." }));
     props.insert(
         "filter".into(),
         json!({
@@ -125,24 +132,35 @@ pub fn make_screen_tool(page_input: bool, windows: bool) -> Value {
     );
     if windows {
         props.insert(
-            "via".into(),
-            json!({ "type": "string", "enum": ["ax", "mouse"], "description": "Native click mode override (avoid mouse while user works)." }),
-        );
-        props.insert(
             "document".into(),
             json!({ "type": "boolean", "description": "Read the webpage subtree for controls/context feedback." }),
         );
     }
+    let mut via = vec!["window"];
+    if page_input { via.push("page"); }
+    if windows { via.extend(["system", "ax", "mouse"]); }
+    props.insert("via".into(), json!({"type":"string","enum":via,
+        "description":"actions default to window or temporary browser page. system explicitly uses physical foreground input for one authorized window. Legacy x,y accepts ax or mouse on Windows."}));
+    props.insert("actions".into(), json!({
+        "type":"array","minItems":1,"maxItems":256,
+        "description":"Ordered input events. Move to PNG x,y before clicking. moveBy uses signed raw deltas. scroll positive right/down. chord uses keys. wait/hover use ms. Held keys/buttons persist until up, releaseAll or disconnect. state reports capabilities. Do not mix with legacy input fields.",
+        "items":{"type":"object","additionalProperties":false,"required":["op"],"properties":{
+            "op":{"type":"string","enum":["move","moveBy","down","up","click","scroll","keyDown","keyUp","key","text","releaseAll","state","wait","hover","chord"]},
+            "x":pixel,"y":pixel,"dx":{"type":"integer"},"dy":{"type":"integer"},
+            "ms":{"type":"integer","minimum":0},"durationMs":{"type":"integer","minimum":0},
+            "button":{"anyOf":[{"type":"integer","minimum":1},{"type":"string","enum":["left","middle","right","back","forward"]}]},
+            "count":{"type":"integer","enum":[1,2]},
+            "key":{"type":"string","description":"Physical code e.g. KeyA, ShiftLeft, Digit1, Numpad0, F12 or supported scan:0xNN/vk:0xNN."},
+            "keys":{"type":"array","minItems":1,"items":{"type":"string"}},"text":{"type":"string"}
+        }}
+    }));
     let mut description = String::from(
-        "Interact with the current window using PNG pixels of the latest screenshot. \
-         {} returns a fresh screenshot. Click with x,y in pixels. Drag with x,y,toX,toY. \
-         Scroll with dy (positive DOWN, negative UP; optional x,y). \
-         Type literal characters with text (pass x,y together to click a field first; replace:true selects existing text first). \
-         Press a named key or shortcut with key (runs after text if both are given). \
-         Returns a fresh screenshot as soon as the screen updates and settles (or after explicit waitMs) unless feedback specifies controls/context.",
+        "{} refreshes the screenshot. Use latest PNG pixels. Click x,y or drag x,y to toX,toY. \
+         Scroll dy (positive down, optional x,y). Fill with x,y,text and replace:true to overwrite. \
+         Without x,y, text goes to current focus. key runs after text. Returns a PNG and imageID by default; input replies report result:dispatched and optional pixel observation.",
     );
     if page_input {
-        description.push_str(" On the temporary browser page, key \"back\" or \"forward\" navigates history and only the webpage area accepts clicks.");
+        description.push_str(" Temporary browser defaults to page events. Use back/forward keys for history.");
     }
     json!({
         "name": "screen",
@@ -443,6 +461,20 @@ pub fn compile_annotations(args: &Value, frame: Option<&FrameMeta>) -> Result<Va
     Ok(Value::Object(out))
 }
 
+/// Lowercase keys accepted by the Windows helper. Modifier support also depends on the target.
+pub(crate) fn native_key_supported(key: &str) -> bool {
+    (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric())
+        || matches!(
+            key,
+            "enter" | "return" | "space" | "tab" | "delete" | "backspace" | "escape" | "esc"
+                | "home" | "end" | "left" | "arrowleft" | "right" | "arrowright"
+                | "up" | "arrowup" | "down" | "arrowdown" | "pageup" | "pagedown"
+                | "ctrl+a" | "cmd+a" | "ctrl+z" | "cmd+z" | "shift+home" | "shift+end"
+                | "ctrl+home" | "ctrl+end" | "cmd+home" | "cmd+end"
+                | "ctrl+shift+home" | "ctrl+shift+end" | "cmd+shift+home" | "cmd+shift+end"
+        )
+}
+
 pub fn screen_steps(args: &Value, frame: Option<&FrameMeta>) -> Result<ScreenPlan, CoreError> {
     if let Some(img_id) = args.get("imageID").filter(|v| !v.is_null()) {
         if img_id.as_str() != frame.map(|f| f.image_id.as_str()) {
@@ -468,22 +500,29 @@ pub fn screen_steps(args: &Value, frame: Option<&FrameMeta>) -> Result<ScreenPla
     let has_via = args.get("via").is_some_and(|v| !v.is_null());
     let has_dur = args.get("durationMs").is_some_and(|v| !v.is_null());
     let has_wait = args.get("waitMs").is_some_and(|v| !v.is_null());
+    if let Some(count) = args.get("clickCount") {
+        if !matches!(exact_i64(count), Some(1 | 2)) || !point || drag || has_dy || has_via || has_key || has_text || replace {
+            return Err(CoreError::new("invalid_click_count"));
+        }
+    }
 
     if drag && (!point || has_dy || has_text || has_key || replace || has_via) {
         return Err(CoreError::new("invalid_drag"));
     }
-    if has_dur && !drag {
+    if has_dur && (!drag || args.get("durationMs").and_then(exact_i64).is_none_or(|ms| ms <= 0)) {
         return Err(CoreError::new("invalid_drag"));
     }
-    if has_via && (!point || has_dy || drag) {
+    if has_via && (!point || has_dy || drag || !matches!(args["via"].as_str(), Some("ax" | "mouse"))) {
         return Err(CoreError::new("invalid_via"));
     }
-    if replace && (!point || args.get("text").and_then(Value::as_str).is_none() || has_dy) {
+    if args.get("replace").is_some_and(|v| !v.is_boolean())
+        || (replace && (!point || args.get("text").and_then(Value::as_str).is_none() || has_dy))
+    {
         return Err(CoreError::new("replace_requires_field_and_text"));
     }
     if has_dy {
         let dy = args.get("dy").and_then(exact_i64);
-        if dy.is_none_or(|v| v == 0) || has_key || has_text {
+        if dy.is_none_or(|v| v == 0 || v == i64::MIN) || has_key || has_text {
             return Err(CoreError::new("invalid_scroll"));
         }
     }
@@ -542,6 +581,9 @@ pub fn screen_steps(args: &Value, frame: Option<&FrameMeta>) -> Result<ScreenPla
         let (px, py) = pixel_to_source(x, y, Some(f))?;
         last_click_pixel = Some([x, y]);
         let mut click = json!({ "op": "click", "x": px, "y": py });
+        if let Some(count) = args.get("clickCount") {
+            click["clickCount"] = count.clone();
+        }
         if let Some(via) = args.get("via").and_then(Value::as_str) {
             click["via"] = json!(via);
         }
@@ -550,7 +592,7 @@ pub fn screen_steps(args: &Value, frame: Option<&FrameMeta>) -> Result<ScreenPla
 
     if let Some(t) = args.get("text").and_then(Value::as_str) {
         if replace {
-            steps.push(json!({ "op": "key", "key": "ctrl+a" }));
+            steps.push(json!({ "op": "key", "key": if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" } }));
         }
         if !t.is_empty() {
             steps.push(json!({ "op": "type", "text": t }));

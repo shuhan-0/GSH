@@ -8,6 +8,9 @@ stage=$(mktemp -d "$out/.stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/release"
 bash GSH/build.sh "$stage/release"
+cargo build --locked --release --manifest-path GSH/core-rs/Cargo.toml --target-dir "$stage/rust" --bin gsh-mcp
+cp "$stage/rust/release/gsh-mcp" "$stage/release/"
+if [[ "${1:-}" != --mcp-only ]]; then
 cp -R DSH/visual-context "$stage/plugin"
 (
   cd "$stage/plugin"
@@ -30,7 +33,22 @@ JS
 )
 # Keep local source-mode tests on the same helpers shipped in the plugin.
 cp "$stage/package"/gsh-{views,sketch} DSH/visual-context/
+fi
 python3 GSH/package-mac.py "$stage/release"
+unzip -q "$stage/release"/GSH-macOS-*.zip -d "$stage/mac"
+(
+  cd "$stage/mac"
+  unset GSH_HOME
+  test -x 'GSH Studio.app/Contents/MacOS/GSHInspector'
+  python3 - <<'PY'
+import subprocess, json
+request = json.dumps(dict(jsonrpc='2.0',id=1,method='tools/list'))+'\n'
+reply = subprocess.check_output(['./gsh-mcp'],input=request,text=True,timeout=10)
+names = [t['name'] for t in json.loads(reply)['result']['tools']]
+if not {'vision','screen','gsh'} <= set(names):
+    raise SystemExit(f'Unexpected MCP tools: {names}')
+PY
+)
 cp -R DSH/skills "$stage/release/skills"
 if [[ -e "$out/release" ]]; then
   [[ -f "$out/release/GSH Studio.app/Contents/Info.plist" ]] || { echo "Unexpected build/release contents" >&2; exit 1; }

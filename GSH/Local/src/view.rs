@@ -159,10 +159,10 @@ impl View {
     pub fn new() -> Self {
         Self {
             live: true,
-            fast: true,
+            fast: false,
             control: true,
             stream: true,
-            hive: true,
+            hive: false,
             animations: true,
             ..Self::default()
         }
@@ -175,6 +175,10 @@ impl View {
             return false;
         }
         if self.state["id"] != msg["id"] {
+            // Use the engine's defaults on startup and its retained choices on reset.
+            self.hive = msg["hive"].as_bool().unwrap_or(self.hive);
+            self.animations = msg["animations"].as_bool().unwrap_or(self.animations);
+            self.stream = msg["stream"].as_bool().unwrap_or(self.stream);
             self.turns.clear();
             self.preview = None;
             self.selection = None;
@@ -1117,7 +1121,8 @@ impl View {
                     }
                     let r = Rect(left, top, limit, 37);
                     let action = step["image"].as_u64().map(|n| Picture(n as usize));
-                    let bad = step["ok"] == false;
+                    let unverified = step["inputEffect"] == "unverified" || step["error"] == "input_effect_unverified";
+                    let bad = step["ok"] == false && !unverified;
                     let active = action.is_some() && action == self.hover;
                     c.pill(
                         r,
@@ -1133,16 +1138,33 @@ impl View {
                     );
                     let dot = if bad {
                         RED
+                    } else if unverified {
+                        0xb57414
                     } else if step["ok"] == true {
                         0x0ca285
                     } else {
                         0x498bfe
                     };
                     c.pill(Rect(left + 14, top + 15, 7, 7), 4, dot, None);
-                    let status = match step["observation"].as_str() {
-                        Some("pixels_unchanged") => " · 画面未变",
-                        Some("pixels_changed") => " · 画面已变",
-                        _ => "",
+                    let status = if let Some(matched) = step["observation"]["valueMatched"].as_bool() {
+                        if matched { " · 输入框内容已核对" } else { " · 输入框读回内容不符" }.to_owned()
+                    } else if unverified && step["observation"]["movedY"].is_null() {
+                        " · 已发送，效果未核实".to_owned()
+                    } else if let Some(moved) = step["observation"]["movedY"].as_i64() {
+                        let end = if step["observation"]["remainingY"] == 0 { " · 已到底" } else { "" };
+                        if moved == 0 {
+                            format!(" · 主页面未移动{end}")
+                        } else {
+                            let dir = if moved > 0 { "下" } else { "上" };
+                            format!(" · 主页面向{dir} {} px{end}", moved.unsigned_abs())
+                        }
+                    } else {
+                        match step["observation"].as_str() {
+                            Some("pixels_unchanged") => " · 画面未变",
+                            Some("pixels_changed") => " · 画面已变",
+                            Some("timeout") => " · 等待画面超时",
+                            _ => "",
+                        }.to_owned()
                     };
                     let label = format!("{}{}", step["label"].as_str().unwrap_or("GSH"), status);
                     c.label(Rect(left + 31, top, limit - 123, 37), &label, 14, if bad { RED } else { INK }, false);
@@ -1154,6 +1176,8 @@ impl View {
                     } else {
                         let text = if bad {
                             "失败"
+                        } else if unverified {
+                            "待核实"
                         } else if step["ok"].is_null() {
                             "执行中"
                         } else {
@@ -1365,9 +1389,12 @@ mod tests {
     #[test]
     fn view_patch_status_and_picture_navigation() {
         let mut v = View::new();
-        assert!(v.hive);
+        assert!(!v.hive);
         assert_eq!(v.status(), "启动中");
-        assert!(!v.patch(json!({"id":"s1","phase":"idle","model":"gemma4","models":["gemma4"],"warmMs":1200,"count":0})));
+        assert!(!v.patch(json!({"id":"s1","phase":"idle","model":"gemma4","models":["gemma4"],"warmMs":1200,"count":0,
+            "hive":true,"animations":false})));
+        assert_eq!(v.send("hi")["hive"], true);
+        assert_eq!(v.config_msg()["animations"], false);
         assert_eq!(v.model, "gemma4");
         assert_eq!(v.status(), "本地就绪");
         assert!(v.adjustable());

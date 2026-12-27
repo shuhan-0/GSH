@@ -56,6 +56,7 @@ final class Session: ObservableObject {
   private let worker = AXWorker()
   private let motionWorker = AXWorker()
   private var activeMotion: Motion?
+  private var windowInput: WindowInput?
   private var revoke = 0, performing = false
   private var wakeups = [UUID: CheckedContinuation<Void, Never>]()
   private func wake() {
@@ -184,6 +185,7 @@ final class Session: ObservableObject {
       return
     }
     suspended = true
+    windowInput?.releaseAll()
     captureEpoch += 1
     eye.reset()
     cancel()
@@ -261,6 +263,8 @@ final class Session: ObservableObject {
     } catch { info = error.localizedDescription }
   }
   func disarm() {
+    windowInput?.releaseAll()
+    windowInput = nil
     retarget(nil)
     scope = .legacy
     revoke += 1
@@ -511,6 +515,7 @@ final class Session: ObservableObject {
       "mode": m.lab != nil ? "lab" : m.live ? "window" : "demo",
       "status": suspended ? "" : (m.lab?.state ?? ""),
       "controls": !suspended && (armed || m.lab != nil), "audio": m.soundOn,
+      "inputRoutes": ["window"],
       "active": m.running && !suspended,
       "sourceFPS": r.fps, "pending": r.pending,
       "gpuP95": r.p95, "roiHz": r.hot, "backgroundHz": r.cold, "scannedPercent": r.scan,
@@ -661,6 +666,9 @@ final class Session: ObservableObject {
     let source = destination
     let expectedFrame = routedFrame
     func validate() throws {
+      if let expected = q["expectedVersion"] as? String, dispatchAt == nil {
+        try ensure(expected == self.eye.current?.id, "stale_image")
+      }
       try ensure(
         self.token == key && self.revoke == epoch && self.m.running
           && CACurrentMediaTime() < deadline, "已撤销、超时或来源失效")
@@ -1078,6 +1086,41 @@ final class Session: ObservableObject {
         "desktop":desktopEnabled, "window":inputTarget?.id as Any? ?? NSNull(), "autoTarget":desktopEnabled && pinned == nil,
         "windowReady": windowReady as Any? ?? NSNull(), "targetFront": front as Any? ?? NSNull(), "axTrusted": AXIsProcessTrusted(),
       ]
+    case "input":
+      guard q["via"] as? String == "window" else { throw Problem("system_input_unsupported") }
+      guard scope == .background, !desktopEnabled, armed, writer == q["client"] as? String,
+            paired(writer), let target = inputTarget else { throw Problem("control_required") }
+      guard let body = q["event"] as? Object, let id = q["action_id"] as? String,
+            (1...96).contains(id.utf8.count), receipts[id] == nil else { throw Problem("invalid_action_id") }
+      if let expected = q["expectedVersion"] as? String {
+        try ensure(expected == eye.current?.id, "stale_image")
+      }
+      let release = body["op"] as? String == "releaseAll"
+      try ensure(!performing || release, "input_busy")
+      if windowInput?.target != target {
+        windowInput?.releaseAll()
+        windowInput = WindowInput(target)
+      }
+      guard let input = windowInput else { throw Problem("window_required") }
+      if !release { performing = true }
+      defer { if !release { performing = false } }
+      let generation = revoke
+      remember(id,"pending")
+      do {
+        var reply = try await input.send(body)
+        try ensure(generation == revoke && inputTarget == target, "window_changed")
+        remember(id,"dispatched")
+        reply["action_id"] = id
+        if body["op"] as? String != "state" {
+          actionSeq += 1
+          event("dispatch.input",["action_id":id])
+        }
+        return reply
+      } catch {
+        input.releaseAll()
+        if generation == revoke { remember(id,"unknown") }
+        throw error
+      }
     case "flow-stop","flow-status","flow-patch","flow-aim":
       guard let flow=activeMotion, q["action_id"] as? String == flow.id,
         armed, writer == q["client"] as? String else {throw Problem("no_active_flow")}

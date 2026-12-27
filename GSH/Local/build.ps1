@@ -10,8 +10,7 @@ $runtime = Join-Path $out 'runtime'
 $llama = Join-Path $build 'llama-b13368'
 $llamaOut = Join-Path $runtime 'build\llama-b13368'
 
-if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
-$null = New-Item -ItemType Directory -Force -Path $deps,$out,$runtime,$llamaOut
+$null = New-Item -ItemType Directory -Force -Path $deps
 
 function Get-GshDependency([string]$Name,[string]$Url) {
     $file = Join-Path $deps $Name
@@ -58,9 +57,19 @@ function Build-LiveDecoder([string]$RuntimeDir) {
 
 $cache = Join-Path $build 'windows-target'
 $originalFlags = $env:RUSTFLAGS
+$originalPath = $env:PATH
 try {
     if ((rustc -vV) -match '^host: .*windows-gnu$') {
         $env:RUSTFLAGS = "$originalFlags -C link-self-contained=yes".Trim()
+        # Rust's bundled dlltool alone lacks the assembler and resource compiler.
+        $localCompiler = Join-Path $build 'llvm-mingw-20261117\bin\clang++.exe'
+        if ($Compiler -eq 'clang++.exe' -and !(Get-Command windres -ErrorAction SilentlyContinue) -and
+            (Test-Path -LiteralPath $localCompiler -PathType Leaf)) {
+            $Compiler = $localCompiler
+        }
+        if ([IO.Path]::IsPathRooted($Compiler)) {
+            $env:PATH = "$(Split-Path -Parent $Compiler)$([IO.Path]::PathSeparator)$env:PATH"
+        }
     }
     if ($env:USERPROFILE -and $env:USERPROFILE -notmatch '\s') {
         $env:RUSTFLAGS = "$env:RUSTFLAGS --remap-path-prefix=$env:USERPROFILE=/user".Trim()
@@ -69,15 +78,17 @@ try {
     if ($Offline) { $flags += '--offline' }
     & cargo @flags
     if ($LASTEXITCODE) { throw 'Rust desktop build failed' }
+    if (!$SkipDecoder) { Build-LiveDecoder $llama }
 } finally {
     $env:RUSTFLAGS = $originalFlags
+    $env:PATH = $originalPath
 }
 
-Copy-Item -LiteralPath (Get-GshDependency 'LICENSE-llama.cpp.txt' 'https://raw.githubusercontent.com/ggml-org/llama.cpp/b13368/LICENSE') -Destination $runtime
-
-if (!$SkipDecoder) {
-    Build-LiveDecoder $llama
-}
+$license = Get-GshDependency 'LICENSE-llama.cpp.txt' 'https://raw.githubusercontent.com/ggml-org/llama.cpp/b13368/LICENSE'
+# An existing portable installation can have user-supplied weights in
+# models/. Only refresh managed files. ZIP contents use the manifest below.
+$null = New-Item -ItemType Directory -Force -Path $out,$runtime,$llamaOut
+Copy-Item -LiteralPath $license -Destination $runtime
 $libraries = @('gsh-live.exe','llama.dll','mtmd.dll','ggml.dll','ggml-base.dll','ggml-vulkan.dll','libomp.dll','LICENSE-LLVM-OpenMP')
 $libraries += @(Get-ChildItem -LiteralPath $llama -Filter 'ggml-cpu-*.dll' -File -Name)
 foreach ($file in $libraries) {

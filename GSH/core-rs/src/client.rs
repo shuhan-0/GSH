@@ -6,7 +6,7 @@ use crate::{
     context::{match_outcome, validate_context, ContextJournal},
     job::JobGroup,
     native::{
-        catalog, helper_path, match_windows, parse_f64_2, parse_f64_4, parse_u32_2, source_for,
+        catalog, helper_path, match_windows, parse_f64_2, parse_f64_4, source_for,
         window_at, CapturedFrame, NativeChannel, SampleOutput, SourceChoice, SourceSpec, TailState,
     },
     program::{execute_program, ActionOutcome, IoCaps, ProgramIo, ProgramStepError},
@@ -17,6 +17,7 @@ use crate::{
 };
 use serde_json::{json, Map, Value};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -26,8 +27,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod actions;
+
 const WINDOWS: bool = cfg!(windows);
-const LEVEL_EDGE: [u32; 4] = [0, 512, 1024, 1536];
 
 /// Keep ordinary `_blank` links in the same background tab on disposable profiles.
 const SAME_TAB_LINKS: &str = r#"(() => {
@@ -460,6 +462,9 @@ pub fn normalize_call(tool: &str, args: &Value) -> Result<Value, CoreError> {
             .get("feedback")
             .and_then(Value::as_str)
             .map(str::to_string);
+        if fb.as_deref() == Some("context") && (action == "find" || (action == "elements" && obj.contains_key("query"))) {
+            return Err(CoreError::new("invalid_feedback"));
+        }
         if action == "elements" && fb.as_deref() == Some("context") {
             obj.remove("feedback");
             obj.insert("action".into(), json!("context"));
@@ -611,6 +616,7 @@ pub type LiveFrameCallback = Arc<dyn Fn(LiveFrame) + Send + Sync>;
 
 pub struct ClientConfig {
     pub allow_display: bool,
+    pub allow_audio: bool,
     pub allow_downloads: bool,
     pub same_tab: bool,
     pub page_input: bool,
@@ -624,6 +630,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             allow_display: false,
+            allow_audio: false,
             allow_downloads: true,
             same_tab: false,
             page_input: WINDOWS,
@@ -660,9 +667,13 @@ struct Connection {
     tail: Mutex<TailState>,
     last_size: Mutex<Option<[f64; 2]>>,
     last_fx_point: Mutex<Option<[f64; 2]>>,
+    // UIA issues independent refs for document and window reads. Retain only
+    // their geometry for preview. Native dispatch still validates the live ref.
+    fx_bounds: Mutex<[HashMap<String, [f64; 4]>; 2]>,
     journal: Mutex<ContextJournal>,
     browser: Mutex<Option<Arc<ChromiumSession>>>,
     page_session: Mutex<Option<Arc<PageSession>>>,
+    input: Mutex<actions::State>,
 }
 
 impl Connection {
@@ -673,21 +684,21 @@ impl Connection {
         if let Some(obj) = params.as_object_mut() {
             obj.insert("session".into(), json!(self.session));
         }
-        self.channel.call(params, cancel).map(|r| r.json)
-    }
-
-    fn read_binary(&self, mut params: Value, cancel: &AtomicBool) -> Result<(Value, Option<Vec<u8>>), CoreError> {
-        if cancelled(cancel, Some(&self.abort)) {
-            return Err(CoreError::new("aborted"));
+        let scan = WINDOWS && params["op"] == "ax";
+        let document = params["document"] == true;
+        let result = self.channel.call(params, cancel)?.json;
+        if scan {
+            let bounds = result["items"].as_array().into_iter().flatten()
+                .filter_map(|item| Some((item["ref"].as_str()?.to_owned(), parse_f64_4(&item["bounds"])?)))
+                .collect();
+            self.fx_bounds.lock().unwrap()[usize::from(document)] = bounds;
         }
-        if let Some(obj) = params.as_object_mut() {
-            obj.insert("session".into(), json!(self.session));
-        }
-        self.channel.call(params, cancel).map(|r| (r.json, r.png))
+        Ok(result)
     }
 
     fn close(&self) -> Result<(), CoreError> {
         self.abort.store(true, Ordering::SeqCst);
+        actions::cleanup(self);
         {
             self.tail.lock().unwrap().live = false;
             self.tail.lock().unwrap().raw = None;
@@ -727,6 +738,8 @@ impl Drop for StreamSamplingGuard<'_> {
 struct FirstFeedbackOpts {
     filter: Option<Value>,
     context: Option<Value>,
+    include_image: bool,
+    document: Option<bool>,
 }
 
 struct ObserveOpts {
@@ -858,7 +871,24 @@ impl GshClient {
             st.busy = true;
         }
         let _guard = BusyGuard(&self.sync);
-        self.call_inner(tool, args, cancel)
+        let batch = tool == "screen" && args.get("actions").is_some();
+        let mut output = self.call_inner(tool, args, cancel);
+        if batch && (output.is_err() || cancel.load(Ordering::Relaxed)) {
+            if let Some(c) = self.current_conn() {
+                let cleanup = actions::release_held(&c);
+                if let Ok(ref mut reply) = output {
+                    if reply.data["ok"] == true {
+                        reply.merge_json(json!({"ok":false,"error":"aborted"}));
+                    }
+                    match cleanup {
+                        Ok(true) => reply.merge_json(json!({"released":true,"buttons":[],"heldKeys":[]})),
+                        Err(e) => reply.data["releaseError"] = json!(e.code),
+                        Ok(false) => {}
+                    }
+                }
+            }
+        }
+        output
     }
 
     fn current_conn(&self) -> Option<Arc<Connection>> {
@@ -898,7 +928,9 @@ impl GshClient {
             return Ok(CallOutput::from_value(reply));
         }
 
-        let mut screen_plan: Option<ScreenPlan> = None;
+        let explicit_wait = tool == "screen" && args.get("waitMs").is_some();
+        let mut screen_plan = None;
+        let mut actions = None;
         if tool == "screen" {
             let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
             let obj = args.as_object().cloned().unwrap_or_default();
@@ -916,7 +948,8 @@ impl GshClient {
             }
             let has_action = act_fields.keys().any(|k| k != "imageID");
             let has_page = c.page_session.lock().unwrap().is_some();
-            if has_page
+            let batch = act_fields.contains_key("actions");
+            if has_page && !batch
                 && c.needs_view.load(Ordering::Relaxed)
                 && !act_fields.contains_key("imageID")
                 && has_action
@@ -931,24 +964,52 @@ impl GshClient {
                         .as_ref()
                         .is_none_or(|f| want.as_str() != Some(f.image_id.as_str()))
             });
-            if stale || ((needs_view || frame_meta.is_none()) && has_action) {
-                let mut fresh = self.dispatch_op("vision", json!({ "action": "view" }), cancel, None)?;
+            let refresh = |stale: bool| -> Result<CallOutput, CoreError> {
+                let mut fresh = self.dispatch_op("vision", json!({ "action": "view" }), cancel, None, true)?;
                 fresh.merge_json(json!({
                     "ok": false,
                     "sent": false,
                     "error": if stale { "stale_image" } else { "refresh_view_first" },
                     "hint": "No input sent. Check this fresh screenshot before choosing an action."
                 }));
-                return Ok(fresh);
+                Ok(fresh)
+            };
+            if stale && batch { actions::cleanup(&c); }
+            if stale || ((needs_view || frame_meta.is_none()) && has_action && !batch) {
+                return refresh(stale);
             }
-            let plan = screen_steps(&Value::Object(act_fields), frame_meta.as_ref())?;
-            if plan.view_only {
-                tool = "vision";
-                fb_fields.insert("action".into(), json!("view"));
+            if batch {
+                let input = Value::Object(act_fields);
+                let frame = frame_meta.as_ref().filter(|_| !needs_view);
+                match actions::compile(&input, frame, has_page) {
+                    Ok(plan) => actions = Some(plan),
+                    Err(e) => {
+                        if e.code == "refresh_view_first" { actions::cleanup(&c); return refresh(false); }
+                        return Err(e);
+                    }
+                }
                 args = Value::Object(fb_fields);
             } else {
-                screen_plan = Some(plan);
-                args = Value::Object(fb_fields);
+                let check_pixels = act_fields.contains_key("imageID") && act_fields.contains_key("x");
+                let plan = screen_steps(&Value::Object(act_fields), frame_meta.as_ref())?;
+                if WINDOWS && !has_page && plan.steps.iter().any(|s| s["delta"].as_i64().is_some_and(|v| v.unsigned_abs() > 32767)) {
+                    return Err(CoreError::new("invalid_scroll"));
+                }
+                for key in plan.steps.iter().filter_map(|s| s["key"].as_str()) {
+                    if has_page {
+                        crate::chromium::validate_page_key(key)?;
+                    } else if WINDOWS && !crate::screen::native_key_supported(key) {
+                        return Err(CoreError::new("unsupported_key"));
+                    }
+                }
+                if plan.view_only {
+                    tool = "vision";
+                    fb_fields.insert("action".into(), json!("view"));
+                    args = Value::Object(fb_fields);
+                } else {
+                    screen_plan = Some((plan, check_pixels));
+                    args = Value::Object(fb_fields);
+                }
             }
         }
 
@@ -1019,7 +1080,18 @@ impl GshClient {
             return Err(CoreError::new("context_required"));
         }
 
-        let listing = tool == "vision" && action_str == "elements";
+        let finding = tool == "vision" && (action_str == "find"
+            || (action_str == "elements" && input_obj.contains_key("query")));
+        if finding && compact {
+            return Err(CoreError::new("invalid_feedback"));
+        }
+        let listing = tool == "vision" && (action_str == "elements" || finding);
+        if finding && input_obj.get("query").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+            return Err(CoreError::new("query_required"));
+        }
+        if !finding && input_obj.contains_key("query") {
+            return Err(CoreError::new("find_action_required"));
+        }
         let looking = tool == "vision" && matches!(action_str.as_str(), "view" | "wait");
         let connection = tool == "vision" && matches!(action_str.as_str(), "browser" | "connect");
         let action = tool == "screen" || tool == "gsh";
@@ -1071,7 +1143,7 @@ impl GshClient {
                 return Ok(CallOutput::from_value(rec));
             }
             let mut result = if looking {
-                self.dispatch_op(tool, input.clone(), cancel, None)?
+                self.dispatch_op(tool, input.clone(), cancel, None, matches!(feedback_str, Some("image" | "both")))?
             } else {
                 CallOutput::from_value(json!({}))
             };
@@ -1085,42 +1157,87 @@ impl GshClient {
                 result.data = merged;
             }
             if listing {
-                let scan = elements_conn(&c, &input, cancel)?;
-                result.data = if let Some(ref f) = filter {
+                let mut lookup = input.clone();
+                if lookup.get("document").is_none() && c.document.load(Ordering::Relaxed) {
+                    lookup["document"] = json!(true);
+                }
+                let scan = elements_conn(&c, &lookup, cancel)?;
+                result.data = if finding {
+                    find_labels(&scan, input["query"].as_str().unwrap_or(""), filter.as_ref())
+                } else if let Some(ref f) = filter {
                     controls_conn(&c, Some(f), cancel, Some(&scan))?
                 } else {
                     scan
                 };
             } else if with_controls && !compact {
-                let scan = if options.get("document").and_then(Value::as_bool) == Some(true) {
-                    Some(elements_conn(&c, &json!({ "document": true }), cancel)?)
-                } else {
-                    None
-                };
-                let ctrl = controls_conn(&c, filter.as_ref(), cancel, scan.as_ref())?;
-                result.merge_json(ctrl);
+                let document = options.get("document").and_then(Value::as_bool);
+                match supplemental_controls(&c, filter.as_ref(), document, cancel, None, feedback_str == Some("both")) {
+                    Ok(ctrl) => result.merge_json(ctrl),
+                    Err(e) if result.png.is_some() => result.merge_json(json!({ "controlsError": e.code })),
+                    Err(e) => return Err(e),
+                }
             }
             if !looking && matches!(feedback_str, Some("image" | "both")) {
                 let shot = sample_conn(&c, cancel, true)?;
                 result.merge_output(shot);
             }
+            add_image_bounds(&mut result, &c);
+            if listing || live || compact || with_controls {
+                if let Some(meta) = page_metadata(&c, cancel) {
+                    result.merge_json(meta);
+                }
+            }
             return Ok(result);
         }
 
-        let first_controls = if connection && (compact || feedback_str == Some("controls")) {
+        // Keep the image contract independent of the caller. Semantic adapters
+        // are requested explicitly, including by the embedded local model.
+        let first_controls = if connection && (compact || matches!(feedback_str, Some("controls" | "both"))) {
             Some(FirstFeedbackOpts {
                 filter: filter.clone(),
                 context: if compact { Some(options.clone()) } else { None },
+                include_image: feedback_str == Some("both"),
+                document: options.get("document").and_then(Value::as_bool),
             })
         } else {
             None
         };
 
-        let (mut result, raw_change) = if let Some(plan) = screen_plan {
+        let (mut result, raw_change) = if let Some(batch) = actions {
             let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
-            run_screen(&c, &plan, self.action_animations(), cancel)
+            let mut result = actions::run(&c, batch, cancel);
+            if result.data["error"] == "stale_image" && result.data["sent"] == false {
+                c.needs_view.store(true, Ordering::Relaxed);
+                match sample_conn(&c, cancel, true) {
+                    Ok(shot) => result.merge_output(shot),
+                    Err(e) => result.data["viewError"] = json!(e.code),
+                }
+                return Ok(result);
+            }
+            (result, None)
+        } else if let Some((plan, check_pixels)) = screen_plan {
+            let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
+            if c.input.lock().unwrap().held() {
+                return Err(CoreError::with_hint("input_route_held", "Finish held input with actions up, keyUp or releaseAll before using legacy screen input."));
+            }
+            let (mut output, change) = run_screen(&c, &plan, self.action_animations(), check_pixels, cancel);
+            if check_pixels && output.data["done"] == 0 && output.data["error"] == "refresh_view_first" {
+                output.data["error"] = json!("stale_image");
+                output.data.as_object_mut().unwrap().remove("actionID");
+            }
+            if output.data["error"] == "stale_image" && output.data["done"] == 0 {
+                c.needs_view.store(true, Ordering::Relaxed);
+                output.data["sent"] = json!(false);
+                output.data["hint"] = json!("No input sent. Check the fresh screenshot before choosing an action.");
+                match sample_conn(&c, cancel, true) {
+                    Ok(shot) => output.merge_output(shot),
+                    Err(e) => output.data["viewError"] = json!(e.code),
+                }
+                return Ok(output);
+            }
+            (output, change)
         } else {
-            (self.dispatch_op(tool, input, cancel, first_controls)?, None)
+            (self.dispatch_op(tool, input, cancel, first_controls, true)?, None)
         };
 
         let c_opt = self.current_conn();
@@ -1132,14 +1249,31 @@ impl GshClient {
             result.merge_json(json!({ "viewError": "disconnected" }));
             return Ok(result);
         };
-        if compact {
-            if connection {
+        if connection {
+            add_image_bounds(&mut result, &c);
+            if compact || matches!(feedback_str, Some("both" | "controls")) {
+                if let Some(meta) = page_metadata(&c, cancel) {
+                    result.merge_json(meta);
+                }
+            }
+            return Ok(result);
+        }
+        // Automatic waits follow a real main-frame navigation. A caller's
+        // explicit waitMs remains authoritative, including waitMs:0.
+        if !explicit_wait && result.data["ok"] == true && !cancel.load(Ordering::Relaxed) {
+            if let Err(e) = wait_for_page_paint(&c, cancel) {
+                result.merge_json(json!({ "viewError": e.code }));
                 return Ok(result);
             }
+        }
+        if compact {
             c.needs_view.store(true, Ordering::Relaxed);
             match context_feedback(&c, &options, cancel, result.data.clone(), None) {
                 Ok(v) => {
                     result.data = v;
+                    if let Some(meta) = page_metadata(&c, cancel) {
+                        result.merge_json(meta);
+                    }
                     return Ok(result);
                 }
                 Err(e) => {
@@ -1150,9 +1284,6 @@ impl GshClient {
         }
         if feedback_str == Some("controls") {
             c.needs_view.store(true, Ordering::Relaxed);
-            if connection {
-                return Ok(result);
-            }
         } else if action {
             c.needs_view.store(true, Ordering::Relaxed);
             match sample_conn(&c, cancel, true) {
@@ -1171,16 +1302,16 @@ impl GshClient {
             }
         }
         if matches!(feedback_str, Some("controls" | "both")) {
-            let scan_res = if options.get("document").and_then(Value::as_bool) == Some(true) {
-                elements_conn(&c, &json!({ "document": true }), cancel).map(Some)
-            } else {
-                Ok(None)
-            };
-            match scan_res.and_then(|s| controls_conn(&c, filter.as_ref(), cancel, s.as_ref())) {
+            let document = options.get("document").and_then(Value::as_bool);
+            match supplemental_controls(&c, filter.as_ref(), document, cancel, None, feedback_str == Some("both")) {
                 Ok(ctrl) => result.merge_json(ctrl),
                 Err(e) => result.merge_json(json!({ "controlsError": e.code })),
             }
+            if let Some(meta) = page_metadata(&c, cancel) {
+                result.merge_json(meta);
+            }
         }
+        add_image_bounds(&mut result, &c);
         Ok(result)
     }
 
@@ -1190,12 +1321,16 @@ impl GshClient {
         args: Value,
         cancel: &AtomicBool,
         first_controls: Option<FirstFeedbackOpts>,
+        include_image: bool,
     ) -> Result<CallOutput, CoreError> {
         let op = if tool == "vision" {
             args["action"].as_str().unwrap_or("")
         } else {
             tool
         };
+        if op == "audio" && !self.config.allow_audio {
+            return Err(CoreError::new("audio_disabled"));
+        }
         let c_opt = self.current_conn();
 
         if op == "disconnect" {
@@ -1212,6 +1347,7 @@ impl GshClient {
                 let ps = c.page_session.lock().unwrap().clone();
                 if let (Some(page), false) = (ps, fresh) {
                     let url = browser_url(&args)?;
+                    actions::cleanup(c);
                     check_page(c, cancel, None)?;
                     if let Some(host) = short_url_host(&url) {
                         emit_fx(c, self.action_animations(), json!({ "kind": "banner", "text": format!("跳转网页 · {host}") }));
@@ -1227,6 +1363,7 @@ impl GshClient {
                         "temporary": true,
                         "reused": true,
                         "contentDetected": detected,
+                        "inputRoutes": actions::routes(c),
                         "handInput": "page",
                         "source": c.source.label,
                         "pid": c.source.pid,
@@ -1304,6 +1441,7 @@ impl GshClient {
                     let mut fb = first_feedback(c, first_controls.as_ref(), cancel, None)?;
                     fb.merge_json(json!({
                         "connected": true,
+                        "inputRoutes": actions::routes(c),
                         "source": source.label,
                     }));
                     if WINDOWS {
@@ -1322,7 +1460,8 @@ impl GshClient {
             let mut out = Map::new();
             out.insert("connected".into(), json!(true));
             out.insert("source".into(), json!(c.source.label));
-            out.insert("control".into(), json!(c.control.load(Ordering::Relaxed)));
+            out.insert("inputRoutes".into(), actions::routes(&c));
+            out.insert("control".into(), info.get("controls").filter(|v| v.is_boolean()).cloned().unwrap_or_else(|| json!(c.control.load(Ordering::Relaxed))));
             if let Some(v) = info.get("suspended") {
                 out.insert("suspended".into(), v.clone());
             }
@@ -1435,6 +1574,10 @@ impl GshClient {
                             tail.set_crop(None, false)?;
                         }
                     }
+                    if !include_image {
+                        c.needs_view.store(true, Ordering::Relaxed);
+                        return Ok(CallOutput::from_value(json!({})));
+                    }
                     let changed_only = args
                         .get("changedOnly")
                         .and_then(Value::as_bool)
@@ -1445,7 +1588,10 @@ impl GshClient {
                 "wait" => {
                     let ev = wait_conn(&c, &args, cancel, None, false)?;
                     let mut out = CallOutput::from_value(ev.clone());
-                    if ev["event"].as_str() == Some("change") {
+                    if !include_image && ev["event"] == "change" {
+                        c.needs_view.store(true, Ordering::Relaxed);
+                    }
+                    if include_image && ev["event"].as_str() == Some("change") {
                         let shot = sample_conn(&c, cancel, true)?;
                         out.merge_output(shot);
                     }
@@ -1576,13 +1722,14 @@ impl GshClient {
             }
         });
 
-        let channel = NativeChannel::launch(
+        let channel = NativeChannel::launch_with_audio(
             &self.helper,
             &token,
             &spec,
             cancel,
             Some(on_exit),
             self.job.as_ref(),
+            self.config.allow_audio,
         )?;
 
         let init_res = (|| -> Result<Arc<Connection>, CoreError> {
@@ -1631,10 +1778,7 @@ impl GshClient {
             let granted = control_reply
                 .as_ref()
                 .is_some_and(|r| r["granted"].as_bool() == Some(true));
-            let fg_true = control_reply
-                .as_ref()
-                .is_some_and(|r| r["foreground"].as_bool() == Some(true));
-            let background_only = WINDOWS && !desktop && (background || !fg_true);
+            let background_only = WINDOWS && !desktop && background && self.config.isolated;
 
             let init_size = parse_f64_2(&st["size"]);
             Ok(Arc::new(Connection {
@@ -1655,9 +1799,11 @@ impl GshClient {
                 tail: Mutex::new(TailState::default()),
                 last_size: Mutex::new(init_size),
                 last_fx_point: Mutex::new(None),
+                fx_bounds: Mutex::default(),
                 journal: Mutex::new(ContextJournal::new()),
                 browser: Mutex::new(None),
                 page_session: Mutex::new(None),
+                input: Mutex::default(),
             }))
         })();
 
@@ -1687,9 +1833,8 @@ impl GshClient {
                 browser_arc = Some(Arc::clone(&prep.browser));
                 *next.browser.lock().unwrap() = Some(Arc::clone(&prep.browser));
                 if prep.same_tab {
-                    let st = next.read(json!({ "op": "status" }), cancel)?;
-                    if st["foreground"].as_bool() != Some(false) {
-                        return Err(CoreError::new("target_foreground"));
+                    if next.background_only {
+                        check_background(&next, cancel)?;
                     }
                     let attached = prep.browser.call(
                         "Target.attachToTarget",
@@ -1699,6 +1844,7 @@ impl GshClient {
                     )?;
                     let sid = attached["sessionId"].as_str().unwrap_or("").to_string();
                     prep.browser.call("Page.enable", json!({}), Some(&sid), Some(cancel))?;
+                    prep.browser.track_page(&sid, cancel);
                     prep.browser.call(
                         "Page.addScriptToEvaluateOnNewDocument",
                         json!({ "worldName": "GSH single window", "source": SAME_TAB_LINKS }),
@@ -1711,19 +1857,28 @@ impl GshClient {
                         navigating: prep.navigating,
                         dom_ready: prep.dom_ready,
                     });
-                    visit_page(&next, &ps, &prep.url, Some(ms), cancel)?;
+                    content_detected = visit_page(&next, &ps, &prep.url, Some(ms), cancel)?;
                     if self.config.page_input {
                         *next.page_session.lock().unwrap() = Some(ps);
                     }
-                    let st2 = next.read(json!({ "op": "status" }), cancel)?;
-                    if st2["foreground"].as_bool() != Some(false) {
-                        return Err(CoreError::new("target_foreground"));
+                    if next.background_only {
+                        check_background(&next, cancel)?;
                     }
                 }
 
                 let deadline = Instant::now() + Duration::from_millis(ms);
-                loop {
-                    match next.read(json!({ "op": "ax" }), cancel) {
+                // The controlled browser receives page input. Mixing browser
+                // chrome and document refs here makes the address bar look
+                // like an editable field on the webpage.
+                let document = WINDOWS && self.config.same_tab;
+                next.document.store(document, Ordering::Relaxed);
+                // Image-only clients do not need control enumeration or a
+                // successful accessibility tree to see a rendered webpage.
+                if first_controls.is_none() && !prep.same_tab {
+                    sleep_until_cancel(80, cancel, Some(&next.abort))?;
+                }
+                while first_controls.is_some() {
+                    match next.read(json!({ "op": "ax", "document":document }), cancel) {
                         Ok(s) => {
                             if cancel.load(Ordering::Relaxed) {
                                 return Err(CoreError::new("aborted"));
@@ -1731,13 +1886,13 @@ impl GshClient {
                             if page_has_content(&s) {
                                 content_detected = true;
                                 scan = Some(s);
-                                if first_controls.is_none() {
-                                    sleep_until_cancel(80, cancel, Some(&next.abort))?;
-                                }
                                 break;
                             }
                             scan = Some(s);
                         }
+                        // Chromium may expose its window before the new page's
+                        // accessibility root exists. Keep the original deadline.
+                        Err(e) if document && e.code == "document_unavailable" => {}
                         Err(_) => {
                             if cancel.load(Ordering::Relaxed) {
                                 return Err(CoreError::new("aborted"));
@@ -1762,6 +1917,14 @@ impl GshClient {
                 .store(WINDOWS && (is_browser || prev_same_pid_browser), Ordering::Relaxed);
 
             let mut frame = first_feedback(&next, first_controls, cancel, scan.as_ref())?;
+            // The WGC surface can advance while the initial PNG is being encoded.
+            // Recheck once without forcing another readback for a static frame.
+            if WINDOWS && is_browser && first_controls.is_none() {
+                let latest = sample_conn(&next, cancel, false)?;
+                if latest.png.is_some() {
+                    frame = latest;
+                }
+            }
             if cancel.load(Ordering::Relaxed) {
                 return Err(CoreError::new("aborted"));
             }
@@ -1772,6 +1935,7 @@ impl GshClient {
             // Hand off browser ownership if reconnecting to the same browser PID.
             let prev = self.current.lock().unwrap().take();
             if let Some(ref p) = prev {
+                actions::cleanup(p);
                 if browser_arc.is_none() && p.source.pid == source.pid {
                     if let Some(b) = p.browser.lock().unwrap().take() {
                         browser_arc = Some(b);
@@ -1811,6 +1975,7 @@ impl GshClient {
             let mut meta = Map::new();
             meta.insert("connected".into(), json!(true));
             meta.insert("source".into(), json!(source.label));
+            meta.insert("inputRoutes".into(), actions::routes(&next));
             meta.insert(
                 "control".into(),
                 json!(if next.control.load(Ordering::Relaxed) {
@@ -1859,13 +2024,8 @@ impl GshClient {
             let mut subscribed_rect: Option<[f64; 4]> = None;
             let mut cursor: u64 = 0;
             let mut renew_at = Instant::now();
-            let (mut last_pushed_version, mut last_pushed_png) = {
-                let t = c.tail.lock().unwrap();
-                (
-                    t.raw.as_ref().map(|r| r.version).unwrap_or(0),
-                    t.raw.as_ref().map(|r| r.png.clone()),
-                )
-            };
+            let mut last_pushed_version = c.tail.lock().unwrap().raw.as_ref()
+                .map(|r| r.version).unwrap_or(0);
             let mut last_pushed_at: Option<Instant> = None;
             let cancel = Arc::clone(&c.abort);
 
@@ -2001,40 +2161,28 @@ impl GshClient {
                     }
                     st.stream_sampling = true;
                 }
-                let frame_opt = {
-                    let _sg = StreamSamplingGuard(&sync);
-                    sample_live(&c, &cancel)
-                };
-                let Some(frame) = frame_opt else {
-                    continue;
+                // Share the ordinary screen sampler so the next action sees
+                // exactly the image ID, crop and capture epoch sent to the model.
+                let sampling = StreamSamplingGuard(&sync);
+                let (meta, png) = {
+                    let mut tail = c.tail.lock().unwrap();
+                    let Ok(shot) = tail.sample(&c.channel, &c.session, false, &cancel) else {
+                        continue;
+                    };
+                    let (Some(png), Some(raw)) = (shot.png, tail.raw.as_ref()) else {
+                        continue;
+                    };
+                    last_pushed_version = raw.version;
+                    (raw.meta(), png)
                 };
                 if cancel.load(Ordering::Relaxed) || !is_current() {
                     continue;
                 }
-                let same_as_tail = c
-                    .tail
-                    .lock()
-                    .unwrap()
-                    .raw
-                    .as_ref()
-                    .is_some_and(|r| r.png == frame.png);
-                if last_pushed_png.as_deref() == Some(frame.png.as_slice()) || same_as_tail {
-                    last_pushed_version = if frame.version > 0 { frame.version } else { latest_version };
-                    continue;
-                }
-                last_pushed_version = if frame.version > 0 { frame.version } else { latest_version };
-                last_pushed_png = Some(frame.png.clone());
+                c.needs_view.store(false, Ordering::Relaxed);
                 last_pushed_at = Some(Instant::now());
-
-                let change_rect = change_box.and_then(|cb| {
-                    let fm = FrameMeta {
-                        image_id: frame.image_id.clone(),
-                        size: frame.size.unwrap_or([0.0, 0.0]),
-                        pixels: frame.pixels.unwrap_or([0.0, 0.0, 0.0, 0.0]),
-                        image_size: frame.image_size.unwrap_or([0, 0]),
-                    };
-                    source_rect_to_image_pixels(cb, &fm)
-                });
+                let change_rect = change_box.and_then(|cb| source_rect_to_image_pixels(cb, &meta));
+                // A consumer may itself make a tool call from its callback.
+                drop(sampling);
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -2042,12 +2190,12 @@ impl GshClient {
                 emit(LiveFrame {
                     source: c.source.label.clone(),
                     version: last_pushed_version,
-                    image_id: frame.image_id,
-                    size: frame.size,
-                    pixels: frame.pixels,
-                    image_size: frame.image_size,
+                    image_id: meta.image_id,
+                    size: Some(meta.size),
+                    pixels: Some(meta.pixels),
+                    image_size: Some(meta.image_size),
                     change_rect,
-                    png: frame.png,
+                    png,
                     timestamp: ts,
                 });
             }
@@ -2065,50 +2213,6 @@ impl Drop for GshClient {
     fn drop(&mut self) {
         let _ = self.close();
     }
-}
-
-struct LiveSampleRaw {
-    version: u64,
-    image_id: String,
-    size: Option<[f64; 2]>,
-    pixels: Option<[f64; 4]>,
-    image_size: Option<[u32; 2]>,
-    png: Vec<u8>,
-}
-
-fn sample_live(c: &Connection, cancel: &AtomicBool) -> Option<LiveSampleRaw> {
-    let st = c.read(json!({ "op": "status" }), cancel).ok()?;
-    if st["suspended"].as_bool() == Some(true) {
-        return None;
-    }
-    let version = st["vision"]["version"].as_u64().filter(|&v| v > 0)?;
-    let (rect, level) = {
-        let t = c.tail.lock().unwrap();
-        (t.rect, t.level)
-    };
-    let max_edge = LEVEL_EDGE.get(level as usize).copied().unwrap_or(1024);
-    let mut req = json!({
-        "op": "image",
-        "version": version,
-        "maxEdge": max_edge,
-        "delivery": "binary",
-    });
-    if let Some(r) = rect {
-        req["rect"] = json!(r);
-    }
-    let (fjson, png_opt) = c.read_binary(req, cancel).ok()?;
-    let png = png_opt.filter(|p| !p.is_empty())?;
-    if fjson["captureEpoch"].as_u64() != st["captureEpoch"].as_u64() {
-        return None;
-    }
-    Some(LiveSampleRaw {
-        version: fjson["version"].as_u64().unwrap_or(version),
-        image_id: fjson["imageID"].as_str().unwrap_or("").to_string(),
-        size: parse_f64_2(&fjson["size"]),
-        pixels: parse_f64_4(&fjson["pixels"]),
-        image_size: parse_u32_2(&fjson["imageSize"]),
-        png,
-    })
 }
 
 fn sample_conn(c: &Connection, cancel: &AtomicBool, refresh: bool) -> Result<CallOutput, CoreError> {
@@ -2239,7 +2343,25 @@ fn visit_page(
     {
         sleep_until_cancel(40, cancel, Some(&c.abort))?;
     }
+    wait_for_page_paint(c, cancel)?;
     Ok(page.dom_ready.load(Ordering::SeqCst))
+}
+
+fn wait_for_page_paint(c: &Connection, cancel: &AtomicBool) -> Result<(), CoreError> {
+    let Some(browser) = c.browser.lock().unwrap().clone() else { return Ok(()) };
+    let deadline = Instant::now() + Duration::from_millis(1800);
+    while browser.waiting_for_paint() && !browser.is_closed() && Instant::now() < deadline {
+        sleep_until_cancel(12, cancel, Some(&c.abort))?;
+    }
+    Ok(())
+}
+
+fn check_background(c: &Connection, cancel: &AtomicBool) -> Result<(), CoreError> {
+    let status = c.read(json!({ "op": "status" }), cancel)?;
+    if status["foreground"] != false {
+        return Err(CoreError::new("target_foreground"));
+    }
+    Ok(())
 }
 
 fn check_page(c: &Connection, cancel: &AtomicBool, view: Option<&CapturedFrame>) -> Result<(), CoreError> {
@@ -2268,7 +2390,7 @@ fn check_page(c: &Connection, cancel: &AtomicBool, view: Option<&CapturedFrame>)
         return Err(CoreError::new("page_changed"));
     }
     let st = c.read(json!({ "op": "status" }), cancel)?;
-    if st["foreground"].as_bool() != Some(false) {
+    if c.background_only && st["foreground"].as_bool() != Some(false) {
         return Err(CoreError::new("target_foreground"));
     }
     if st["suspended"].as_bool() == Some(true) {
@@ -2285,11 +2407,94 @@ fn check_page(c: &Connection, cancel: &AtomicBool, view: Option<&CapturedFrame>)
     Ok(())
 }
 
+// Top-level CSS scroll positions only. A repaint may be an animation, or
+// a nested panel may scroll while the top-level document stays in place.
+fn document_scroll(before: &Value, after: &Value) -> Option<Value> {
+    let from = before["cssVisualViewport"]["pageY"].as_f64()?;
+    let viewport = &after["cssVisualViewport"];
+    let to = viewport["pageY"].as_f64()?;
+    let height = viewport["clientHeight"].as_f64()?;
+    if height <= 0.0 || before["cssVisualViewport"]["clientHeight"].as_f64()? != height {
+        return None;
+    }
+    let mut measured = json!({
+        "movedY": (to - from).round() as i64,
+        "pageY": to.round() as i64,
+        "viewportHeight": height.round() as i64,
+    });
+    if let Some(total) = after["cssContentSize"]["height"].as_f64() {
+        measured["remainingY"] = json!((total - height - to).max(0.0).round() as i64);
+    }
+    Some(measured)
+}
+
+#[test]
+fn document_scroll_uses_observed_offsets_even_when_the_page_hits_an_edge() {
+    let page = |y: i64| json!({
+        "cssVisualViewport": {"pageY":y,"clientHeight":600},
+        "cssContentSize":{"height":1100},
+    });
+    assert_eq!(document_scroll(&page(410), &page(500)).unwrap(),
+        json!({"movedY":90, "pageY":500, "viewportHeight":600, "remainingY":0}));
+    assert_eq!(document_scroll(&page(500), &page(500)).unwrap()["movedY"], 0);
+    assert_eq!(document_scroll(&page(500), &page(40)).unwrap()["movedY"], -460);
+    assert!(document_scroll(&page(0), &json!({})).is_none());
+}
+
+// page_point tests pixel centers, unlike drawing a rectangle that covers
+// every partially overlapping pixel. Use the same forward mapping at edges.
+fn page_pixel_range(frame: &FrameMeta, bounds: [f64; 4]) -> Option<[i64; 4]> {
+    let mut range = [0; 4];
+    for axis in 0..2 {
+        let first = |edge: f64| -> Option<i64> {
+            let (mut lo, mut hi) = (0, frame.image_size[axis] as i64);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let (x, y) = if axis == 0 { (mid, 0) } else { (0, mid) };
+                let (sx, sy) = crate::screen::pixel_to_source(x, y, Some(frame)).ok()?;
+                if [sx, sy][axis] * frame.size[axis] < edge {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            Some(lo)
+        };
+        range[axis] = first(bounds[axis])?;
+        range[axis + 2] = first(bounds[axis] + bounds[axis + 2])? - 1;
+        if range[axis] > range[axis + 2] {
+            return None;
+        }
+    }
+    Some(range)
+}
+
+#[test]
+fn page_pixels_respect_crop_scale_and_exclusive_edge() {
+    let frame = FrameMeta {
+        image_id: "f".into(), size: [1200., 900.],
+        pixels: [100., 40., 1000., 800.], image_size: [500, 400],
+    };
+    assert_eq!(page_pixel_range(&frame, [0., 80., 901., 800.]), Some([0, 20, 399, 399]));
+    assert_eq!(page_pixel_range(&frame, [0., 0., 100., 40.]), None);
+}
+
+fn dispatch_version(c: &Connection, step: &Value, cancel: &AtomicBool) -> Result<u64, CoreError> {
+    let coord = |key: &str| step[key].as_f64().ok_or_else(|| CoreError::new("point_required"));
+    let mut points = vec![[coord("x")?, coord("y")?]];
+    if step["op"] == "drag" {
+        points.push([coord("toX")?, coord("toY")?]);
+    }
+    c.tail.lock().unwrap().points_current(&c.channel, &c.session, &points, cancel)
+}
+
 fn send_page_input(
     c: &Connection,
     q: &Value,
     view: &CapturedFrame,
     cancel: &AtomicBool,
+    scroll_before: &mut Option<Value>,
+    check_pixels: bool,
 ) -> Result<Value, CoreError> {
     let browser = c
         .browser
@@ -2317,13 +2522,52 @@ fn send_page_input(
         )?;
         let qx = q["x"].as_f64().unwrap_or(f64::NAN);
         let qy = q["y"].as_f64().unwrap_or(f64::NAN);
-        Some(page_point(qx, qy, view.size, bounds, metrics.get("cssVisualViewport"))?)
+        let point = page_point(qx, qy, view.size, bounds, metrics.get("cssVisualViewport"))
+            .map_err(|mut e| {
+                if e.code == "outside_webpage" {
+                    e.hint = Some(match bounds.and_then(|b| page_pixel_range(&view.meta(), b)) {
+                        Some([l, t, r, b]) => format!(
+                            "Only webpage pixels x={l}..{r}, y={t}..{b} (inclusive) in the input screenshot accept clicks. Browser chrome is outside the page."
+                        ),
+                        None => "No webpage pixels in this crop. Request a full screenshot.".into(),
+                    });
+                }
+                e
+            })?;
+        if q["op"] == "drag" {
+            let end = page_point(
+                q["toX"].as_f64().unwrap_or(f64::NAN),
+                q["toY"].as_f64().unwrap_or(f64::NAN),
+                view.size, bounds, metrics.get("cssVisualViewport"),
+            )?;
+            check_page(c, cancel, Some(view))?;
+            if check_pixels { dispatch_version(c, q, cancel)?; }
+            return crate::chromium::page_drag(
+                |method, args, flag| browser.call(method, args, Some(&page.session_id), flag),
+                point, end, q["durationMs"].as_u64().unwrap_or(420), cancel,
+            );
+        }
+        if q["op"] == "scroll" {
+            *scroll_before = Some(metrics);
+        }
+        Some(point)
     } else {
+        if q["op"] == "key" && matches!(
+            q["key"].as_str(), Some("pagedown" | "pageup" | "end" | "home" | "ctrl+end" | "ctrl+home")
+        ) {
+            *scroll_before = browser.call(
+                "Page.getLayoutMetrics", json!({}), Some(&page.session_id), Some(cancel),
+            ).ok();
+        }
         None
     };
     check_page(c, cancel, Some(view))?;
+    if check_pixels { dispatch_version(c, q, cancel)?; }
     page_input(
-        |method, args| browser.call(method, args, Some(&page.session_id), Some(cancel)),
+        |method, args| {
+            let release = matches!(args["type"].as_str(), Some("mouseReleased" | "keyUp"));
+            browser.call(method, args, Some(&page.session_id), (!release).then_some(cancel))
+        },
         q,
         point,
     )
@@ -2387,6 +2631,14 @@ fn drag_flow(c: &Connection, step: &Value, cancel: &AtomicBool) -> Result<Value,
     Ok(out)
 }
 
+// Posted window messages may take effect after a native receipt. Sample
+// around the whole operation without turning observation failures into errors.
+fn foreground(c: &Connection, cancel: &AtomicBool) -> Option<bool> {
+    if !WINDOWS || c.desktop { return None; }
+    c.read(json!({"op":"hand-status","client":c.client}), cancel)
+        .ok().and_then(|v| v["foreground"].as_bool())
+}
+
 fn observe_dispatch<F>(
     c: &Connection,
     cancel: &AtomicBool,
@@ -2415,8 +2667,9 @@ where
         }
     };
 
+    let mut dispatched = None;
     let res = (|| -> Result<(Value, &'static str, Option<[f64; 4]>), CoreError> {
-        let response = dispatch()?;
+        dispatched = Some(dispatch()?);
         let mut observation = "unavailable";
         let mut change_pixels: Option<[f64; 4]> = None;
 
@@ -2425,7 +2678,6 @@ where
             if opts.exact_wait_ms > 0 {
                 let deadline = start + Duration::from_millis(opts.exact_wait_ms);
                 let mut cursor: u64 = 0;
-                observation = "timeout";
                 while Instant::now() < deadline {
                     let left = deadline
                         .saturating_duration_since(Instant::now())
@@ -2440,8 +2692,8 @@ where
                     if cancelled(cancel, Some(&c.abort)) {
                         return Err(CoreError::new("aborted"));
                     }
-                    let Some(batch) = batch else {
-                        if observation == "timeout" {
+                    let Some(nc) = batch.as_ref().and_then(|b| b["cursor"].as_u64()) else {
+                        if cursor == 0 {
                             observation = "unavailable";
                         }
                         let rem = deadline
@@ -2452,11 +2704,15 @@ where
                         }
                         break;
                     };
-                    let nc = batch["cursor"].as_u64().unwrap_or(cursor);
+                    // A successful empty poll is evidence of a quiet interval.
+                    // It says nothing about whether the application handled the input.
+                    if nc == 0 {
+                        observation = "pixels_unchanged";
+                    }
                     if nc > cursor {
                         cursor = nc;
                         observation = "pixels_changed";
-                        if let Some(nr) = merge_change_rects(batch["events"].as_array()) {
+                        if let Some(nr) = merge_change_rects(batch.as_ref().and_then(|b| b["events"].as_array())) {
                             change_pixels = Some(match change_pixels {
                                 Some(cp) => union_rect(cp, nr),
                                 None => nr,
@@ -2479,17 +2735,16 @@ where
                 if cancelled(cancel, Some(&c.abort)) {
                     return Err(CoreError::new("aborted"));
                 }
-                let first_cursor = batch.as_ref().and_then(|b| b["cursor"].as_u64()).unwrap_or(0);
-                observation = match batch {
+                let first_cursor = batch.as_ref().and_then(|b| b["cursor"].as_u64());
+                observation = match first_cursor {
                     None => "unavailable",
-                    Some(_) if first_cursor > 0 => "pixels_changed",
-                    Some(_) => "timeout",
+                    Some(0) => "pixels_unchanged",
+                    Some(_) => "pixels_changed",
                 };
                 if let Some(ref b) = batch {
                     change_pixels = merge_change_rects(b["events"].as_array());
                 }
-                if opts.settle_max_ms > 0 && first_cursor > 0 {
-                    let mut cursor = first_cursor;
+                if let Some(mut cursor) = first_cursor.filter(|&n| n > 0 && opts.settle_max_ms > 0) {
                     let max_end = start + Duration::from_millis(opts.settle_max_ms + 120);
                     let base_end = (start + Duration::from_millis(opts.settle_max_ms))
                         .max(Instant::now() + Duration::from_millis(opts.quiet_ms));
@@ -2526,7 +2781,7 @@ where
         } else if opts.exact_wait_ms > 0 {
             sleep_until_cancel(opts.exact_wait_ms, cancel, Some(&c.abort))?;
         }
-        Ok((response, observation, change_pixels))
+        Ok((dispatched.take().unwrap(), observation, change_pixels))
     })();
 
     if let Some(sub) = subscription {
@@ -2535,7 +2790,10 @@ where
             &AtomicBool::new(false),
         );
     }
-    res
+    match dispatched {
+        Some(response) => Ok((response, "aborted", None)),
+        None => res,
+    }
 }
 
 fn short_url_host(url: &str) -> Option<String> {
@@ -2546,6 +2804,33 @@ fn short_url_host(url: &str) -> Option<String> {
     } else {
         Some(auth.chars().take(36).collect())
     }
+}
+
+// Keep browser identity factual when a screenshot alone is ambiguous. This is
+// observation metadata only and never chooses an action or a target.
+fn page_metadata(c: &Connection, cancel: &AtomicBool) -> Option<Value> {
+    let browser = c.browser.lock().unwrap().clone()?;
+    let page = c.page_session.lock().unwrap().clone()?;
+    let response = browser
+        .call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "({title: document.title, url: location.href})",
+                "returnByValue": true,
+            }),
+            Some(&page.session_id),
+            Some(cancel),
+        )
+        .ok()?;
+    let value = response["result"]["value"].as_object()?;
+    let mut out = Map::new();
+    if let Some(title) = value.get("title").and_then(Value::as_str) {
+        out.insert("pageTitle".into(), json!(title));
+    }
+    if let Some(url) = value.get("url").and_then(Value::as_str) {
+        out.insert("pageUrl".into(), json!(url));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
 }
 
 fn human_key_badge(key: &str) -> String {
@@ -2583,9 +2868,7 @@ fn emit_fx(c: &Connection, enabled: bool, mut fx: Value) {
     let _ = c.read(fx, &AtomicBool::new(false));
 }
 
-/// Phase 1 of continuous action FX: glide the persistent 240Hz virtual cursor smoothly from
-/// its real previous resting point onto the target BEFORE dispatching the real input, so the
-/// impact ripple and actual UI reaction happen at the exact millisecond the cursor lands.
+/// Approach the target before dispatch. Only the input receipt triggers an impact.
 fn glide_to_target(
     c: &Connection,
     animations: bool,
@@ -2659,8 +2942,11 @@ fn run_screen(
     c: &Connection,
     plan: &ScreenPlan,
     animations: bool,
+    check_pixels: bool,
     cancel: &AtomicBool,
 ) -> (CallOutput, Option<[f64; 4]>) {
+    let mut receipts = Vec::new();
+    let was_background = foreground(c, cancel) == Some(false);
     let res = (|| -> Result<ScreenRunOk, ScreenRunErr> {
         let current = c
             .read(json!({ "op": "visual-check", "token": c.token }), cancel)
@@ -2680,7 +2966,7 @@ fn run_screen(
             .ok_or_else(|| (CoreError::new("refresh_view_first"), 0, None))?;
         let epoch = current["captureEpoch"].as_u64().unwrap_or(0);
         if epoch != view.capture_epoch {
-            return Err((CoreError::new("refresh_view_first"), 0, None));
+            return Err((CoreError::new(if check_pixels { "stale_image" } else { "refresh_view_first" }), 0, None));
         }
 
         let steps = &plan.steps;
@@ -2698,8 +2984,10 @@ fn run_screen(
         let mut click_via: Option<String> = None;
         let mut observation: Option<&'static str> = None;
         let mut change_pixels: Option<[f64; 4]> = None;
+        let mut raw_result: Option<String> = None;
         let mut last_pt: Option<(f64, f64)> = None;
         let has_page = c.page_session.lock().unwrap().is_some();
+        let mut scroll_before = None;
 
         for (idx, step) in steps.iter().enumerate() {
             if cancelled(cancel, Some(&c.abort)) {
@@ -2720,6 +3008,10 @@ fn run_screen(
             if let (Some(sx), Some(sy)) = (step["x"].as_f64(), step["y"].as_f64()) {
                 last_pt = Some((sx, sy));
             }
+            // Cursor movement is preparation. The visible impact is emitted only
+            // after the corresponding input request has been accepted below.
+            let mut pending_fx: Option<Value> = None;
+            let mut drag_end: Option<[f64; 2]> = None;
             if animations {
                 match sop {
                     "click" => {
@@ -2729,9 +3021,9 @@ fn run_screen(
                             } else {
                                 "点击".into()
                             };
-                            glide_to_target(c, true, [sx, sy], None, Some(&label), cancel)
+                            glide_to_target(c, true, [sx, sy], None, None, cancel)
                                 .map_err(|e| (e, done, None))?;
-                            emit_fx(c, true, json!({ "kind": "click", "x": sx, "y": sy, "label": label }));
+                            pending_fx = Some(json!({ "kind": "click", "x": sx, "y": sy, "label": label }));
                         }
                     }
                     "scroll" => {
@@ -2741,7 +3033,7 @@ fn run_screen(
                         let label = if dy >= 0.0 { "向下翻页" } else { "向上翻页" };
                         glide_to_target(c, true, [sx, sy], None, None, cancel)
                             .map_err(|e| (e, done, None))?;
-                        emit_fx(c, true, json!({ "kind": "scroll", "x": sx, "y": sy, "delta": dy, "label": label }));
+                        pending_fx = Some(json!({ "kind": "scroll", "x": sx, "y": sy, "delta": dy, "label": label }));
                     }
                     "drag" => {
                         if let (Some(ax), Some(ay), Some(bx), Some(by)) = (
@@ -2753,21 +3045,20 @@ fn run_screen(
                             let dur = step["durationMs"].as_u64().unwrap_or(420);
                             glide_to_target(c, true, [ax, ay], None, Some("拖动"), cancel)
                                 .map_err(|e| (e, done, None))?;
-                            *c.last_fx_point.lock().unwrap() = Some([bx, by]);
-                            emit_fx(c, true, json!({ "kind": "drag", "x": ax, "y": ay, "toX": bx, "toY": by, "moveMs": dur, "label": "拖动" }));
+                            drag_end = Some([bx, by]);
+                            pending_fx = Some(json!({ "kind": "drag", "x": ax, "y": ay, "toX": bx, "toY": by, "moveMs": dur, "label": "拖动" }));
                         }
                     }
                     "type" => {
                         let txt = step["text"].as_str().unwrap_or("");
-                        let preview: String = txt.chars().take(28).collect();
-                        let mut fx = json!({ "kind": "type", "text": preview });
+                        let mut fx = json!({ "kind": "type", "charCount": txt.chars().count() });
                         if let Some((sx, sy)) = last_pt {
                             glide_to_target(c, true, [sx, sy], None, None, cancel)
                                 .map_err(|e| (e, done, None))?;
                             fx["x"] = json!(sx);
                             fx["y"] = json!(sy);
                         }
-                        emit_fx(c, true, fx);
+                        pending_fx = Some(fx);
                     }
                     "key" => {
                         let k = step["key"].as_str().unwrap_or("");
@@ -2781,7 +3072,7 @@ fn run_screen(
                                 fx["x"] = json!(sx);
                                 fx["y"] = json!(sy);
                             }
-                            emit_fx(c, true, fx);
+                            pending_fx = Some(fx);
                         }
                     }
                     _ => {}
@@ -2789,8 +3080,11 @@ fn run_screen(
             }
 
             let action_id = new_uuid();
+            let page_dispatch = has_page && step.get("via").and_then(Value::as_str).is_none()
+                && matches!(sop, "click" | "drag" | "move" | "type" | "scroll" | "key");
+            let native_id = || (!page_dispatch).then(|| action_id.clone());
             let dispatch = || -> Result<Value, CoreError> {
-                let mut q = if sop == "drag" {
+                let mut q = if sop == "drag" && !has_page {
                     drag_flow(c, step, cancel)?
                 } else {
                     let mut m = step.as_object().cloned().unwrap_or_default();
@@ -2807,21 +3101,27 @@ fn run_screen(
                 let qop = q["op"].as_str().unwrap_or("").to_string();
                 let step_via = step.get("via").and_then(Value::as_str);
                 if c.isolated.load(Ordering::Relaxed)
-                    && (qop == "flow" || (qop == "click" && q["via"].as_str() == Some("mouse")))
+                    && (matches!(qop.as_str(), "flow" | "drag") || (qop == "click" && q["via"].as_str() == Some("mouse")))
                 {
                     return Err(CoreError::new("background_input_only"));
                 }
-                let r = if has_page
-                    && step_via.is_none()
-                    && matches!(qop.as_str(), "click" | "move" | "type" | "scroll" | "key")
-                {
-                    send_page_input(c, &q, &view, cancel)?
+                let r = if page_dispatch {
+                    send_page_input(c, &q, &view, cancel, &mut scroll_before, check_pixels && idx == 0)?
                 } else {
+                    if cfg!(target_os = "macos") && qop == "click" && step_via.is_none() {
+                        q["via"] = json!("window");
+                    }
                     if WINDOWS && qop == "click" && step_via.is_none() {
                         q["via"] = json!("background");
                     }
                     if c.background_only {
                         q["backgroundOnly"] = json!(true);
+                    }
+                    if c.isolated.load(Ordering::Relaxed) {
+                        q["noMouseFallback"] = json!(true);
+                    }
+                    if check_pixels && idx == 0 {
+                        q["expectedVersion"] = json!(dispatch_version(c, step, cancel)?);
                     }
                     let res = c.read(q, cancel);
                     if qop == "flow" && res.is_err() && cancelled(cancel, Some(&c.abort)) {
@@ -2835,6 +3135,13 @@ fn run_screen(
                 let result_str = r["result"].as_str().unwrap_or("unknown");
                 if result_str != "dispatched" && result_str != "verified" {
                     return Err(CoreError::new(result_str));
+                }
+                // Do not wait for page settling or an explicit waitMs to finish.
+                if let Some(fx) = pending_fx {
+                    if let Some(end) = drag_end {
+                        *c.last_fx_point.lock().unwrap() = Some(end);
+                    }
+                    emit_fx(c, true, fx);
                 }
                 Ok(r)
             };
@@ -2863,27 +3170,43 @@ fn run_screen(
                         }
                     };
                     let (resp, obs, cp) = observe_dispatch(c, cancel, dispatch, opts)
-                        .map_err(|e| (e, done, Some(action_id.clone())))?;
+                        .map_err(|e| (e, done, native_id()))?;
                     observation = Some(obs);
                     change_pixels = cp;
                     resp
                 } else {
-                    dispatch().map_err(|e| (e, done, Some(action_id.clone())))?
+                    dispatch().map_err(|e| (e, done, native_id()))?
                 }
             } else {
-                dispatch().map_err(|e| (e, done, Some(action_id.clone())))?
+                dispatch().map_err(|e| (e, done, native_id()))?
             };
 
             if sop == "click" {
                 click_via = r["via"].as_str().map(str::to_string);
             }
+            raw_result = r["result"].as_str().map(str::to_string);
             done += 1;
+            let mut receipt = json!({ "op": sop, "result": r["result"], "sent": true });
+            if let Some(via) = r.get("via") { receipt["via"] = via.clone(); }
+            if let Some(id) = native_id() { receipt["actionID"] = json!(id); }
+            if r["foregroundChanged"] == true { receipt["foregroundChanged"] = json!(true); }
+            receipts.push(receipt);
+            if observation == Some("aborted") || cancelled(cancel, Some(&c.abort)) {
+                return Err((CoreError::new("aborted"), done, native_id()));
+            }
         }
 
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
         if last_action_idx.is_some() {
-            out.insert("result".into(), json!("dispatched"));
+            // A caret blink, hover or animation can change pixels without
+            // accepting the user's input. Report the backend's own receipt.
+            out.insert("result".into(), json!(raw_result.as_deref().unwrap_or("dispatched")));
+        }
+        if let Some(last) = receipts.last() {
+            out.insert("done".into(), json!(receipts.len()));
+            if let Some(id) = last.get("actionID") { out.insert("actionID".into(), id.clone()); }
+            if receipts.len() > 1 { out.insert("receipts".into(), json!(receipts)); }
         }
         if let Some(via) = click_via {
             out.insert("clickVia".into(), json!(via));
@@ -2894,17 +3217,56 @@ fn run_screen(
         if let Some(obs) = observation {
             out.insert("observation".into(), json!(obs));
         }
+        if let Some(before) = scroll_before {
+            let browser = c.browser.lock().unwrap().clone();
+            let page = c.page_session.lock().unwrap().clone();
+            if let (Some(browser), Some(page)) = (browser, page) {
+                // Reporting is best-effort. Missing layout data must never
+                // convert an already dispatched input into a retry.
+                if let Ok(after) = browser.call(
+                    "Page.getLayoutMetrics", json!({}), Some(&page.session_id), Some(cancel),
+                ) {
+                    if let Some(measurement) = document_scroll(&before, &after) {
+                        out.insert("documentScroll".into(), measurement);
+                    }
+                }
+            }
+        }
         Ok((CallOutput::from_value(Value::Object(out)), change_pixels))
     })();
 
+    let changed = receipts.iter().any(|r| r["foregroundChanged"] == true)
+        || (!receipts.is_empty() && was_background && foreground(c, cancel) == Some(true));
     match res {
-        Ok(pair) => pair,
+        Ok((mut output, pixels)) => {
+            if changed { output.data["foregroundChanged"] = json!(true); }
+            (output, pixels)
+        }
         Err((e, done, action_id)) => {
             let mut m = Map::new();
             m.insert("ok".into(), json!(false));
             m.insert("error".into(), json!(e.code));
+            if let Some(hint) = e.hint {
+                m.insert("hint".into(), json!(hint));
+            }
             m.insert("done".into(), json!(done));
-            if let Some(aid) = action_id {
+            if changed { m.insert("foregroundChanged".into(), json!(true)); }
+            if done == 0 && matches!(e.code.as_str(),
+                "background_input_only" | "double_click_unsupported"
+                | "stale_image" | "control_required" | "suspended" | "refresh_view_first"
+            ) {
+                m.insert("sent".into(), json!(false));
+            }
+            if let Some(partial) = receipts.last() {
+                if action_id.is_none() || partial["actionID"] == json!(action_id) {
+                    if let Some(id) = partial.get("actionID") { m.insert("actionID".into(), id.clone()); }
+                    m.insert("result".into(), partial["result"].clone());
+                    m.insert("sent".into(), json!(true));
+                }
+                m.insert("partial".into(), partial.clone());
+            }
+            if receipts.len() > 1 { m.insert("receipts".into(), Value::Array(receipts)); }
+            if let Some(aid) = action_id.filter(|_| e.code != "stale_image") {
                 m.insert("actionID".into(), json!(aid));
             }
             (CallOutput::from_value(Value::Object(m)), None)
@@ -3009,6 +3371,7 @@ fn control_action(
     op: &str,
     target: Option<&Value>,
     text: Option<&str>,
+    pending_fx: Option<Value>,
     cancel: &AtomicBool,
 ) -> Result<Value, CoreError> {
     let Some(t) = target else {
@@ -3042,6 +3405,7 @@ fn control_action(
         req.insert("backgroundOnly".into(), json!(true));
     }
 
+    let was_background = foreground(c, cancel) == Some(false);
     match observe_dispatch(
         c,
         cancel,
@@ -3051,16 +3415,39 @@ fn control_action(
             if rs != "verified" && rs != "dispatched" {
                 return Err(CoreError::new(rs));
             }
+            if let Some(fx) = pending_fx {
+                emit_fx(c, true, fx);
+            }
             Ok(r)
         },
-        ObserveOpts::default(),
+        ObserveOpts { settle_max_ms: 320, ..Default::default() },
     ) {
-        Ok((resp, obs, _)) => Ok(json!({
-            "ok": true,
-            "result": resp["result"],
-            "actionID": action_id,
-            "observation": obs,
-        })),
+        Ok((resp, obs, _)) => {
+            let mut receipt = json!({
+                "ok": true,
+                "result": resp["result"],
+                "actionID": action_id,
+                "observation": obs,
+            });
+            for key in ["via", "valueMatched", "foregroundChanged"] {
+                if let Some(value) = resp.get(key) {
+                    receipt[key] = value.clone();
+                }
+            }
+            if was_background && foreground(c, cancel) == Some(true) {
+                receipt["foregroundChanged"] = json!(true);
+            }
+            if op == "set" && receipt["valueMatched"] == false {
+                receipt["ok"] = json!(false);
+                receipt["error"] = json!("value_mismatch");
+                receipt["sent"] = json!(true);
+            } else if obs == "aborted" || cancelled(cancel, Some(&c.abort)) {
+                receipt["ok"] = json!(false);
+                receipt["error"] = json!("aborted");
+                receipt["sent"] = json!(true);
+            }
+            Ok(receipt)
+        }
         Err(e) => Ok(json!({
             "ok": false,
             "error": e.code,
@@ -3082,11 +3469,69 @@ impl ConnProgramIo<'_> {
         text: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<ActionOutcome, ProgramStepError> {
+        if item["enabled"] == false && matches!(op, "press" | "set") {
+            return Err(ProgramStepError::code("element_disabled"));
+        }
         let target = if op == "reveal" {
             Some(item)
         } else {
             let has_ref = item["ref"].as_str().is_some_and(|s| !s.is_empty());
             if !has_ref {
+                // Accessibility nodes such as browser text sometimes expose
+                // bounds without an actionable ref. The model already selected
+                // this exact node, so use its own bounds as a pixel target.
+                // Never search for a neighboring control or infer a replacement
+                // target.
+                if matches!(op, "press" | "set") {
+                    let frame = self
+                        .conn
+                        .tail
+                        .lock()
+                        .unwrap()
+                        .raw
+                        .as_ref()
+                        .map(CapturedFrame::meta);
+                    if let (Some(r), Some(frame)) = (item_bounds_norm(self.conn, item), frame) {
+                        // ScreenPlan steps use source coordinates. Keep the
+                        // screenshot pixel center only for the optional FX label.
+                        let sx = r[0] + r[2] * 0.5;
+                        let sy = r[1] + r[3] * 0.5;
+                        let click_pixel = parse_f64_4(&item["bounds"]).and_then(|bounds| {
+                            source_rect_to_image_pixels(bounds, &frame)
+                                .map(|[x, y, w, h]| [x + w / 2, y + h / 2])
+                        });
+                        let mut steps = vec![json!({ "op": "click", "x": sx, "y": sy })];
+                        if op == "set" {
+                            // Reuse the click's focus. Supplying coordinates
+                            // again would dispatch a second click in some backends.
+                            steps.push(json!({ "op": "key", "key": if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" } }));
+                            let value = text.unwrap_or("");
+                            steps.push(if value.is_empty() {
+                                json!({ "op": "key", "key": "backspace" })
+                            } else {
+                                json!({ "op": "type", "text": value })
+                            });
+                        }
+                        let plan = ScreenPlan {
+                            view_only: false,
+                            steps,
+                            last_click_pixel: click_pixel,
+                        };
+                        let (out, _) = run_screen(self.conn, &plan, self.animations, false, cancel);
+                        if out.data["ok"].as_bool() != Some(true) {
+                            let error = out.data["error"].as_str().unwrap_or("unknown");
+                            return Err(ProgramStepError {
+                                code: error.to_string(),
+                                matches: None,
+                                partial: Some(out.data),
+                            });
+                        }
+                        return Ok(ActionOutcome {
+                            action_id: out.data["actionID"].as_str().map(str::to_string),
+                            raw: out.data,
+                        });
+                    }
+                }
                 let code = if item["enabled"].as_bool() == Some(false) {
                     "element_disabled"
                 } else {
@@ -3096,8 +3541,32 @@ impl ConnProgramIo<'_> {
             }
             item.get("ref")
         };
+        let pending_fx = self.prepare_fx(op, item, text, cancel)?;
+        let r = control_action(self.conn, op, target, text, pending_fx, cancel)
+            .map_err(|e| ProgramStepError::code(e.code))?;
+        if r["ok"].as_bool() != Some(true) {
+            return Err(ProgramStepError {
+                code: r["error"].as_str().unwrap_or("unknown").to_string(),
+                matches: None,
+                partial: Some(r),
+            });
+        }
+        Ok(ActionOutcome {
+            action_id: r["actionID"].as_str().map(str::to_string),
+            raw: r,
+        })
+    }
+
+    fn prepare_fx(
+        &self, op: &str, item: &Value, text: Option<&str>, cancel: &AtomicBool,
+    ) -> Result<Option<Value>, ProgramStepError> {
+        let mut pending_fx: Option<Value> = None;
         if self.animations {
-            let name = item["name"].as_str().unwrap_or("").trim();
+            let name = if op == "set" || matches!(item["role"].as_str(), Some("AXTextField" | "AXTextArea" | "AXSecureTextField")) {
+                ""
+            } else {
+                item["name"].as_str().unwrap_or("").trim()
+            };
             let short_name: String = name.chars().take(24).collect();
             let norm_rect = item_bounds_norm(self.conn, item);
             match op {
@@ -3111,32 +3580,22 @@ impl ConnProgramIo<'_> {
                     };
                     if let Some(r) = norm_rect {
                         let center = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
-                        glide_to_target(self.conn, true, center, Some(r), Some(&label), cancel)
+                        glide_to_target(self.conn, true, center, Some(r), None, cancel)
                             .map_err(|e| ProgramStepError::code(e.code))?;
-                        emit_fx(
-                            self.conn,
-                            true,
-                            json!({ "kind": if is_chk { "check" } else { "click" }, "rect": r, "label": label }),
-                        );
+                        pending_fx = Some(json!({ "kind": if is_chk { "check" } else { "click" }, "rect": r, "label": label }));
                     } else {
-                        emit_fx(self.conn, true, json!({ "kind": "banner", "text": label }));
+                        pending_fx = Some(json!({ "kind": "banner", "text": label }));
                     }
                 }
                 "set" => {
-                    let preview: String = text.unwrap_or("").chars().take(26).collect();
-                    let label = if short_name.is_empty() {
-                        "输入内容".to_string()
-                    } else {
-                        format!("输入 · {short_name}")
-                    };
-                    let mut fx = json!({ "kind": "type", "text": preview, "label": label });
+                    let mut fx = json!({ "kind": "type", "charCount": text.unwrap_or("").chars().count() });
                     if let Some(r) = norm_rect {
                         let center = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
                         glide_to_target(self.conn, true, center, Some(r), None, cancel)
                             .map_err(|e| ProgramStepError::code(e.code))?;
                         fx["rect"] = json!(r);
                     }
-                    emit_fx(self.conn, true, fx);
+                    pending_fx = Some(fx);
                 }
                 "reveal" | "center" => {
                     let label = if short_name.is_empty() {
@@ -3144,24 +3603,12 @@ impl ConnProgramIo<'_> {
                     } else {
                         format!("定位 · {short_name}")
                     };
-                    emit_fx(self.conn, true, json!({ "kind": "banner", "text": label }));
+                    pending_fx = Some(json!({ "kind": "banner", "text": label }));
                 }
                 _ => {}
             }
         }
-        let r = control_action(self.conn, op, target, text, cancel)
-            .map_err(|e| ProgramStepError::code(e.code))?;
-        if r["ok"].as_bool() != Some(true) {
-            return Err(ProgramStepError {
-                code: r["error"].as_str().unwrap_or("unknown").to_string(),
-                matches: None,
-                partial: Some(r),
-            });
-        }
-        Ok(ActionOutcome {
-            action_id: r["actionID"].as_str().map(str::to_string),
-            raw: r,
-        })
+        Ok(pending_fx)
     }
 }
 
@@ -3218,22 +3665,23 @@ fn run_program(
     cancel: &AtomicBool,
 ) -> Result<Value, CoreError> {
     let op = args["op"].as_str().unwrap_or("");
+    let mut io = ConnProgramIo { conn: c, animations };
     if matches!(op, "press" | "set" | "center") {
         if args.get("ms").is_some() || args.get("stableMs").is_some() {
             return Err(CoreError::new("ref_no_wait"));
         }
-        return control_action(
-            c,
-            op,
-            args.get("ref"),
-            args.get("text").and_then(Value::as_str),
-            cancel,
-        );
+        let text = args["text"].as_str();
+        let pending_fx = if animations && WINDOWS {
+            let bounds = args["ref"].as_str().and_then(|id| {
+                c.fx_bounds.lock().unwrap().iter().find_map(|map| map.get(id).copied())
+            });
+            io.prepare_fx(op, &json!({ "bounds": bounds }), text, cancel)
+                .map_err(|e| CoreError::new(e.code))?
+        } else {
+            None
+        };
+        return control_action(c, op, args.get("ref"), text, pending_fx, cancel);
     }
-    let mut io = ConnProgramIo {
-        conn: c,
-        animations,
-    };
     Ok(execute_program(args, &mut io, cancel))
 }
 
@@ -3259,6 +3707,111 @@ fn elements_conn(c: &Connection, args: &Value, cancel: &AtomicBool) -> Result<Va
     }
 }
 
+// A read-only search never relaxes the selectors used to send input.
+fn find_labels(scan: &Value, query: &str, filter: Option<&Value>) -> Value {
+    let query = query.trim().to_lowercase();
+    let role = filter.and_then(|v| v["role"].as_str());
+    let contains = filter.and_then(|v| v["contains"].as_str());
+    let limit = filter.and_then(|v| v["limit"].as_u64()).unwrap_or(24) as usize;
+    let mut matched = 0usize;
+    let mut items = Vec::new();
+    for item in scan["items"].as_array().into_iter().flatten() {
+        let Some(name) = item["name"].as_str() else { continue };
+        if role.is_some_and(|r| item["role"] != r)
+            || contains.is_some_and(|s| !name.contains(s))
+            || !name.to_lowercase().contains(&query) { continue; }
+        matched += 1;
+        if items.len() < limit {
+            let mut row = Map::new();
+            for k in ["role", "name", "ref", "bounds", "enabled", "pressable", "checked", "selected"] {
+                if let Some(v) = item.get(k).filter(|v| !v.is_null()) { row.insert(k.into(), v.clone()); }
+            }
+            items.push(row);
+        }
+    }
+    json!({ "scope": "visible", "complete": scan["complete"], "matched": matched,
+        "omitted": matched - items.len(), "items": items })
+}
+
+fn add_image_bounds(out: &mut CallOutput, c: &Connection) {
+    let frame = out.png.as_ref().and_then(|_| c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta));
+    project_image_bounds(out, frame.as_ref());
+}
+
+fn project_image_bounds(out: &mut CallOutput, frame: Option<&FrameMeta>) {
+    let frame = frame.filter(|frame| out.png.is_some() && out.data["imageID"] == frame.image_id);
+    for field in ["matches", "candidates", "items"] {
+        let Some(rows) = out.data.get_mut(field).and_then(Value::as_array_mut) else { continue };
+        for row in rows {
+            if let Some(obj) = row.as_object_mut() { obj.remove("imageBounds"); }
+            let Some(frame) = frame else { continue };
+            if let Some(rect) = parse_f64_4(&row["bounds"]).and_then(|r| source_rect_to_image_pixels(r, frame)) {
+                row["imageBounds"] = json!(rect);
+            }
+        }
+    }
+}
+
+#[test]
+fn controls_only_project_onto_the_matching_png() {
+    let frame = FrameMeta {
+        image_id: "new".into(), size: [1000., 600.],
+        pixels: [100., 50., 400., 200.], image_size: [200, 100],
+    };
+    let mut out = CallOutput::from_value(json!({
+        "imageID":"new", "items":[{"bounds":[140,70,120,60]}, {"bounds":[10,10,5,5],"imageBounds":[1,2,3,4]}],
+    }));
+    out.png = Some(vec![1]);
+    project_image_bounds(&mut out, Some(&frame));
+    assert_eq!(out.data["items"][0]["imageBounds"], json!([20,10,60,30]));
+    assert!(out.data["items"][1].get("imageBounds").is_none());
+    out.data["imageID"] = json!("old");
+    project_image_bounds(&mut out, Some(&frame));
+    assert!(out.data["items"][0].get("imageBounds").is_none());
+    out.data["imageID"] = json!("new");
+    out.png = None;
+    project_image_bounds(&mut out, Some(&frame));
+    assert!(out.data["items"][0].get("imageBounds").is_none());
+}
+
+// A single UIA scan supplies both refs and supplemental labels. Doing a
+// second scan can invalidate refs or mix two pages during navigation.
+fn supplemental_controls(
+    c: &Connection, filter: Option<&Value>, document: Option<bool>,
+    cancel: &AtomicBool, first: Option<&Value>, with_image: bool,
+) -> Result<Value, CoreError> {
+    let default = c.document.load(Ordering::Relaxed);
+    let document = document.unwrap_or(default);
+    let owned;
+    let scan = match first.filter(|_| document == default) {
+        Some(scan) => scan,
+        None => {
+            owned = elements_conn(c, &json!({ "document": document }), cancel)?;
+            &owned
+        }
+    };
+    let mut ctrl = controls_conn(c, filter, cancel, Some(scan))?;
+    if with_image && filter.is_none() {
+        let mut labels = Vec::new();
+        let mut budget = 1500usize;
+        for item in scan["items"].as_array().into_iter().flatten() {
+            let Some(label) = item["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+            if item["role"] == "AXDocument" || ctrl["items"].as_array().into_iter().flatten()
+                .any(|control| control["name"].as_str() == Some(label)) {
+                continue;
+            }
+            let mut chars = label.chars();
+            let mut line: String = chars.by_ref().take(budget.min(240)).collect();
+            budget -= line.chars().count();
+            if chars.next().is_some() { line.push('…'); }
+            labels.push(line);
+            if budget == 0 || labels.len() == 40 { break; }
+        }
+        if !labels.is_empty() { ctrl["visibleText"] = json!(labels); }
+    }
+    Ok(ctrl)
+}
+
 fn controls_conn(
     c: &Connection,
     filter: Option<&Value>,
@@ -3269,7 +3822,7 @@ fn controls_conn(
     let scan = match scan {
         Some(s) => s,
         None => {
-            owned_scan = c.read(json!({ "op": "ax" }), cancel)?;
+            owned_scan = elements_conn(c, &json!({ "document": c.document.load(Ordering::Relaxed) }), cancel)?;
             &owned_scan
         }
     };
@@ -3302,7 +3855,7 @@ fn controls_conn(
         .take(limit)
         .map(|x| {
             let mut m = Map::new();
-            for k in ["role", "name", "ref", "checked", "selected"] {
+            for k in ["role", "name", "ref", "bounds", "pressable", "checked", "selected"] {
                 if let Some(v) = x.get(k) {
                     if !v.is_null() {
                         m.insert(k.into(), v.clone());
@@ -3444,7 +3997,20 @@ fn first_feedback(
     let data = if let Some(ref ctx) = opts.context {
         context_feedback(c, ctx, cancel, json!({}), scan)?
     } else {
-        controls_conn(c, opts.filter.as_ref(), cancel, scan)?
+        match supplemental_controls(c, opts.filter.as_ref(), opts.document, cancel, scan, opts.include_image) {
+            // Initial navigation and same-tab navigation can both race the
+            // accessibility tree. A captured frame still gives useful evidence.
+            Err(e) if opts.include_image && e.code != "aborted" => {
+                json!({ "controlsError": e.code })
+            }
+            other => other?,
+        }
     };
-    Ok(CallOutput::from_value(data))
+    if opts.include_image {
+        let mut shot = sample_conn(c, cancel, true)?;
+        shot.merge_json(data);
+        Ok(shot)
+    } else {
+        Ok(CallOutput::from_value(data))
+    }
 }

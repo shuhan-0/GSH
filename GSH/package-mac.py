@@ -7,18 +7,12 @@ root = Path(__file__).resolve().parents[1]
 release = Path(sys.argv[1]) if len(sys.argv) == 2 else root / 'build/release'
 app = 'GSH Studio.app/Contents/'
 main = app + 'MacOS/GSHInspector'
-shared = 'DSH/visual-context/'
 files = {'README.md': root / 'GSH/Docs/Install.md', 'Context.md': root / 'GSH/Docs/Context.md'}
-for name in ('client.mjs', 'context.mjs', 'mcp.mjs', 'screen.mjs'):
-    files['GSH/' + name] = root / 'GSH' / name
-for name in ('chromium', 'discovery', 'hand', 'program', 'views', 'tail', 'sketch', 'win32'):
-    path = shared + name + '.mjs'
-    files[path] = root / path
+files['Windows.md'] = root / 'GSH/Docs/Windows.md'
+files['gsh-mcp'] = release / 'gsh-mcp'
 for path in (main, app+'Info.plist', app+'Resources/Canvas.metal', app+'_CodeSignature/CodeResources'):
     files[path] = release / path
-executables = {main, shared+'gsh-views', shared+'gsh-sketch'}
-for path in executables - {main}:
-    files[path] = root / path
+executables = {main, 'gsh-mcp'}
 
 def arch(file):
     with file.open('rb') as f:

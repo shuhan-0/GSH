@@ -23,6 +23,7 @@ enum Message {
     Encoded,
     Input(input::Done),
 }
+static SHUTDOWN: std::sync::OnceLock<mpsc::Sender<Message>> = std::sync::OnceLock::new();
 use windows::Win32::{
     System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED},
     UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
@@ -45,13 +46,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
     ensure!(
-        args.len() == 3 && args[0] == "--dsh-share" && args[1] == "--isolated",
-        "expected --catalog or --dsh-share --isolated --source=window:HWND:PID"
+        (args.len() == 3 || (args.len() == 4 && args[3] == "--allow-audio"))
+            && args[0] == "--dsh-share" && args[1] == "--isolated",
+        "expected --catalog or --dsh-share --isolated --source=window:HWND:PID [--allow-audio]"
     );
     let mut token = String::new();
     io::stdin().lock().take(128).read_line(&mut token)?;
     let (tx, rx) = mpsc::channel();
-    let mut session = match session::Session::open(&args[2], token.trim(), tx.clone(), &rx) {
+    let _ = SHUTDOWN.set(tx.clone());
+    let allow_audio = args.len() == 4;
+    let mut session = match session::Session::open(&args[2], token.trim(), tx.clone(), &rx, allow_audio) {
         Ok(session) => session,
         Err(e) => {
             println!("ERROR {}", e.to_string().replace(['\r', '\n'], " "));
@@ -107,6 +111,10 @@ fn write_reply(id: u64, result: Result<Value>, bytes: &[u8]) {
         .and_then(|_| out.flush())
         .is_err()
     {
-        std::process::exit(0);
+        // Let the session unwind and release held inputs even if the client
+        // disappeared while a response was in flight.
+        if let Some(tx) = SHUTDOWN.get() {
+            let _ = tx.send(Message::Closed);
+        }
     }
 }

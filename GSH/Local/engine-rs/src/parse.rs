@@ -471,17 +471,19 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
         }
     } else if trimmed.starts_with('{') {
         let o: Value = serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
-        let name = o
-            .get("name")
-            .or_else(|| o.get("tool"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| "Missing tool name in JSON call.".to_string())?
-            .to_string();
-        let raw_args = o
-            .get("arguments")
-            .or_else(|| o.get("args"))
-            .cloned()
-            .unwrap_or_else(|| Value::Object(Map::new()));
+        // Flat JSON calls can use "tool" alongside a control's own "name".
+        let field = if o.get("tool").is_some() { "tool" } else { "name" };
+        let name = o[field].as_str().ok_or("Missing tool name in JSON call.")?.to_owned();
+        let mut fields = o.as_object().unwrap().clone();
+        fields.remove(field);
+        let raw_args = if let Some(v) = fields.remove("arguments").or_else(|| fields.remove("args")) {
+            if !fields.is_empty() {
+                return Err("Put all parameters inside arguments.".into());
+            }
+            v
+        } else {
+            Value::Object(fields)
+        };
         let args_val = if let Value::String(s) = raw_args {
             serde_json::from_str::<Value>(&s).map_err(|e| e.to_string())?
         } else {
@@ -589,6 +591,15 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
             }
         }
         let gsh_op = args.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+        if !["name", "contains", "ref"].iter().any(|k| args.contains_key(*k)) {
+            for alias in ["target", "element", "label"] {
+                if let Some(v) = args.get(alias).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    let field = if v.starts_with('@') { "ref" } else { "name" };
+                    args.insert(field.into(), v.into());
+                    break;
+                }
+            }
+        }
         if gsh_op != "set" {
             if let Some(txt) = args.remove("text") {
                 if !args.contains_key("name") && !args.contains_key("contains") && !args.contains_key("ref") {
@@ -613,6 +624,8 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
                 args.remove("name");
                 args.remove("contains");
                 args.remove("role");
+            } else if looks_like_ref && !args.contains_key("name") && !args.contains_key("contains") {
+                return Err(format!("Use name for {gsh_op}; ref supports press, set or center."));
             } else {
                 args.remove("ref");
                 if !args.contains_key("name") && !args.contains_key("contains") && !ref_str.is_empty() && !looks_like_ref {
@@ -658,6 +671,7 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
             args.remove(extra);
         }
     } else if target.tool == "screen" {
+        args.retain(|_, v| !v.is_null());
         for (target_key, aliases) in [
             ("x", &["fromX", "from_x", "startX", "start_x", "x1"][..]),
             ("y", &["fromY", "from_y", "startY", "start_y", "y1"][..]),
@@ -677,135 +691,134 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
                 args.remove(*alias);
             }
         }
-        if !args.contains_key("dy") {
-            let parse_scroll_val = |v: &Value| -> Option<i64> {
-                match v {
-                    Value::Bool(true) => Some(500),
-                    Value::Number(n) => n.as_f64().filter(|f| f.is_finite()).map(|f| js_math_round(f).abs() as i64),
-                    Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| js_math_round(f).abs() as i64),
-                    _ => None,
+        let mut action = String::new();
+        for field in ["action", "op", "type"] {
+            if let Some(v) = args.remove(field) {
+                let op = v.as_str().ok_or("Expected a screen action name.")?
+                    .trim().to_ascii_lowercase().replace(['_', '-', ' '], "");
+                if !action.is_empty() && action != op {
+                    return Err("Conflicting screen actions.".into());
                 }
+                action = op;
+            }
+        }
+        let point = args.contains_key("x") && args.contains_key("y");
+        let drag = args.contains_key("toX") && args.contains_key("toY");
+        if action == "wait" {
+            // vision and gsh use ms, while screen uses waitMs.
+            for alias in ["ms", "wait_ms", "durationMs"] {
+                if let Some(v) = args.remove(alias) {
+                    if args.get("waitMs").is_some_and(|old| coerce_int(old) != coerce_int(&v)) {
+                        return Err("Conflicting wait durations. Use waitMs in milliseconds.".into());
+                    }
+                    args.insert("waitMs".into(), v);
+                }
+            }
+            if !args.contains_key("waitMs") {
+                return Err("For screen wait specify waitMs in milliseconds. Use {} for an immediate screenshot.".into());
+            }
+        }
+        // A page key and a wheel delta have different units.
+        let page_key = |s: &str| match s.trim().to_ascii_lowercase().replace(['_', '-', ' '], "").as_str() {
+            "pagedown" | "pgdn" => Some("pagedown"),
+            "pageup" | "pgup" => Some("pageup"),
+            _ => None,
+        };
+        if let Some(key) = args.get("key").and_then(Value::as_str).and_then(page_key) {
+            args.insert("key".into(), key.into());
+        }
+        if let Some(key) = page_key(&action) {
+            if point || args.get("key").is_some_and(|k| k != key) {
+                return Err("Use key:pageup or key:pagedown without click coordinates.".into());
+            }
+            args.insert("key".into(), key.into());
+            action = "key".into();
+        }
+        if args.remove("button").is_some_and(|v| v != "left" || !point)
+            || args.remove("dx").is_some_and(|v| coerce_int(&v) != 0)
+        {
+            return Err("Use x,y for a left click or dy for vertical scrolling.".into());
+        }
+        let mut direction = match action.as_str() {
+            "scrollup" => Some("up"),
+            "scrolldown" => Some("down"),
+            _ => None,
+        };
+        let mut amount = args.remove("dy");
+        for field in ["direction", "scroll_direction", "scroll_up", "scrollUp", "scroll_down", "scrollDown",
+                      "scroll", "deltaY", "delta_y", "scrollY", "scroll_y", "delta", "distance", "pixels",
+                      "scroll_amount", "amount"] {
+            let Some(v) = args.remove(field) else { continue };
+            let mut magnitude = true;
+            let dir = match field {
+                "scroll_up" | "scrollUp" => Some("up"),
+                "scroll_down" | "scrollDown" => Some("down"),
+                "direction" | "scroll_direction" | "scroll" => {
+                    match v.as_str().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                        "up" => { magnitude = false; Some("up") }
+                        "down" => { magnitude = false; Some("down") }
+                        _ if field == "scroll" => None,
+                        _ => return Err("Use up or down for vertical scrolling.".into()),
+                    }
+                }
+                _ => None,
             };
-            if let Some(v) = args.get("scroll_down").or_else(|| args.get("scrollDown")) {
-                if let Some(amt) = parse_scroll_val(v) {
-                    args.insert("dy".into(), Value::Number(Number::from(if amt == 0 { 500 } else { amt })));
+            if let Some(dir) = dir {
+                if direction.replace(dir).is_some_and(|old| old != dir) {
+                    return Err("Conflicting scroll directions.".into());
                 }
-            } else if let Some(v) = args.get("scroll_up").or_else(|| args.get("scrollUp")) {
-                if let Some(amt) = parse_scroll_val(v) {
-                    args.insert("dy".into(), Value::Number(Number::from(-(if amt == 0 { 500 } else { amt }))));
+                if v == true { magnitude = false; }
+            }
+            if magnitude {
+                let value = coerce_int(&v);
+                if amount.as_ref().is_some_and(|old| coerce_int(old) != value) {
+                    return Err("Conflicting scroll distances.".into());
                 }
+                amount = Some(value);
             }
         }
-        if !args.contains_key("dy") {
-            let dir_hint = args
-                .get("direction")
-                .or_else(|| args.get("scroll_direction"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .or_else(|| {
-                    match args
-                        .get("action")
-                        .or_else(|| args.get("op"))
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .as_deref()
-                    {
-                        Some("scroll_down" | "scrolldown" | "page_down") => Some("down".into()),
-                        Some("scroll_up" | "scrollup" | "page_up") => Some("up".into()),
-                        _ => None,
-                    }
-                });
-            let raw_dy = args
-                .get("deltaY")
-                .or_else(|| args.get("delta_y"))
-                .or_else(|| args.get("scrollY"))
-                .or_else(|| args.get("scroll_y"))
-                .or_else(|| args.get("scroll"))
-                .or_else(|| args.get("delta"))
-                .or_else(|| args.get("distance"))
-                .or_else(|| args.get("pixels"))
-                .or_else(|| args.get("scroll_amount"))
-                .cloned();
-            let mut set_from_raw = false;
-            if let Some(raw) = raw_dy {
-                let parsed_num = match &raw {
-                    Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
-                    Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
-                    _ => None,
-                };
-                if let Some(val) = parsed_num {
-                    let signed = match dir_hint.as_deref() {
-                        Some("up") => -val.abs(),
-                        Some("down") => val.abs(),
-                        _ => val,
-                    };
-                    let rounded = js_math_round(signed) as i64;
-                    if rounded != 0 {
-                        args.insert("dy".into(), Value::Number(Number::from(rounded)));
-                        set_from_raw = true;
-                    }
-                }
-            }
-            if !set_from_raw {
-                if let Some(dir) = dir_hint {
-                    let amt = args
-                        .get("amount")
-                        .or_else(|| args.get("distance"))
-                        .or_else(|| args.get("pixels"))
-                        .or_else(|| args.get("delta"))
-                        .and_then(|v| match v {
-                            Value::Number(n) => n.as_f64(),
-                            Value::String(s) => s.trim().parse::<f64>().ok(),
-                            _ => None,
-                        })
-                        .filter(|f| f.is_finite())
-                        .map(|f| js_math_round(f).abs() as i64)
-                        .unwrap_or(500);
-                    let amt = if amt == 0 { 500 } else { amt };
-                    if dir == "down" {
-                        args.insert("dy".into(), Value::Number(Number::from(amt)));
-                    } else if dir == "up" {
-                        args.insert("dy".into(), Value::Number(Number::from(-amt)));
-                    }
-                }
-            }
+        if amount.is_some() || direction.is_some() {
+            let n = coerce_int(&amount.unwrap_or(500.into())).as_i64()
+                .filter(|n| *n != 0 && *n != i64::MIN)
+                .ok_or("Use a nonzero integer dy for scrolling.")?;
+            let dy = match direction {
+                Some("up") => -n.abs(),
+                Some("down") => n.abs(),
+                _ => n,
+            };
+            args.insert("dy".into(), dy.into());
         }
-        for extra in [
-            "action",
-            "op",
-            "direction",
-            "scroll_direction",
-            "amount",
-            "distance",
-            "pixels",
-            "delta",
-            "deltaY",
-            "delta_y",
-            "scrollY",
-            "scroll_y",
-            "scroll",
-            "scroll_amount",
-            "scroll_down",
-            "scrollDown",
-            "scroll_up",
-            "scrollUp",
-            "dx",
-            "unit",
-            "reason",
-            "drag",
-            "button",
-            "type",
-            "target",
-            "element",
-            "label",
-            "description",
-        ] {
-            args.remove(extra);
+        if args.remove("drag").is_some_and(|v| v != false) && !drag {
+            return Err("Drag requires x,y,toX,toY.".into());
         }
+        let explicit_click = matches!(action.as_str(), "click" | "leftclick" | "tap");
         if let Some(k) = args.get("key").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()) {
-            if matches!(k.as_str(), "" | "click" | "press" | "tap" | "left" | "mouse") {
+            // In a bare click, "left" names the mouse button. After typing it moves the caret.
+            if matches!(k.as_str(), "click" | "press" | "tap" | "mouse")
+                || ((explicit_click || point) && k == "left" && !args.contains_key("text"))
+            {
+                if !point { return Err("Click requires x,y.".into()); }
                 args.remove("key");
             }
+        }
+        let has_input = ["x", "y", "toX", "toY", "dy", "text", "key"].iter().any(|k| args.contains_key(*k));
+        let valid = match action.as_str() {
+            "" => true,
+            _ if explicit_click => point && !drag && !args.contains_key("dy"),
+            "drag" => point && drag,
+            "scroll" | "scrollup" | "scrolldown" | "wheel" => args.contains_key("dy"),
+            "type" | "input" | "write" | "text" => args.contains_key("text"),
+            "press" | "keypress" | "key" | "hotkey" => args.contains_key("key"),
+            "wait" if has_input => return Err("For a wait alone use waitMs only. For a delay after input omit action:wait.".into()),
+            "wait" => true,
+            "view" | "capture" | "screenshot" | "observe" => !has_input,
+            _ => false,
+        };
+        if !valid {
+            return Err(format!("Invalid screen action {action}. Use {{}} for a screenshot, x,y to click, x,y,toX,toY to drag, dy to scroll, text to type or key to press."));
+        }
+        for extra in ["reason", "description"] {
+            args.remove(extra);
         }
         if let Some(f) = args.get("filter") {
             let empty_filter = f.as_object().is_some_and(Map::is_empty) || f.is_null();
@@ -1006,6 +1019,27 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
                 }
             }
         }
+    }
+
+    // Catch incomplete targets where the model can still repair the call.
+    // Guessing here could type into a different window or control.
+    let named = |key: &str| args.get(key).and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    match target.tool.as_str() {
+        "vision" if args.get("action").is_some_and(|v| v == "connect")
+            && !named("app") && !named("display") && !args.contains_key("pid")
+            && !args.contains_key("window") => {
+            return Err("connect needs app, window or pid. Use view to inspect the current window.".into());
+        }
+        "gsh" if matches!(args.get("op").and_then(Value::as_str), Some("press" | "set"))
+            && !named("name") && !named("contains") && !named("ref") => {
+            return Err("Missing target. Supply a current control ref or unique name from vision elements. For focused text input use screen with text.".into());
+        }
+        "screen" if (args.contains_key("toX") || args.contains_key("toY"))
+            && (args.contains_key("text") || args.contains_key("key")) => {
+            return Err("toX and toY end a drag. To type at a point use x, y and text. An optional key runs after text.".into());
+        }
+        _ => {}
     }
 
     Ok(ParsedCall {

@@ -141,7 +141,7 @@ enum FxKind {
     Type {
         point: Option<[f64; 2]>,
         rect: Option<[f64; 4]>,
-        preview: String,
+        char_count: Option<u64>,
     },
     Key {
         key_text: String,
@@ -594,7 +594,7 @@ impl ActionFxState {
                     duration_ms: ev.duration_ms.unwrap_or(move_ms + 380),
                 });
             }
-            FxKind::Type { point, rect, preview } => {
+            FxKind::Type { point, rect, char_count } => {
                 let anchor = point.or_else(|| rect.map(|r| [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5]));
                 if let Some(pt) = anchor {
                     move_cursor(
@@ -613,7 +613,7 @@ impl ActionFxState {
                 }
                 self.effects.retain(|e| !matches!(e.kind, FxKind::Type { .. } | FxKind::Move { .. }));
                 self.effects.push(FxItem {
-                    kind: FxKind::Type { point, rect, preview },
+                    kind: FxKind::Type { point, rect, char_count },
                     rgb: ev.rgb,
                     label: ev.label,
                     started_at: now,
@@ -882,10 +882,14 @@ fn parse_marks(value: &Value) -> Result<Vec<Mark>> {
 
 fn parse_fx_event(q: &Value) -> Result<FxEvent> {
     let kind_str = q["kind"].as_str().unwrap_or("").to_ascii_lowercase();
-    let label = q["label"]
-        .as_str()
-        .map(|s| s.trim().chars().take(64).collect::<String>())
-        .filter(|s| !s.is_empty());
+    // Older clients put literal input in both text and cursor labels.
+    let label = match kind_str.as_str() {
+        "type" | "set" | "key" => None,
+        _ => q["label"]
+            .as_str()
+            .map(|s| s.trim().chars().take(64).collect::<String>())
+            .filter(|s| !s.is_empty()),
+    };
     let duration_ms = q["durationMs"].as_u64().map(|d| d.clamp(120, 6000));
     let (kind, default_rgb) = match kind_str.as_str() {
         "session" => {
@@ -927,23 +931,16 @@ fn parse_fx_event(q: &Value) -> Result<FxEvent> {
         "type" | "set" => {
             let rect = read_opt_rect(q);
             let point = read_opt_pair(q, ("x", "y"))?;
-            let preview = q["text"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .take(32)
-                .collect::<String>();
-            (FxKind::Type { point, rect, preview }, 0x10B981)
+            let char_count = q["charCount"].as_u64();
+            (FxKind::Type { point, rect, char_count }, 0x10B981)
         }
         "key" => {
-            let key_text = q["key"]
-                .as_str()
-                .unwrap_or("Key")
-                .trim()
-                .chars()
-                .take(28)
-                .collect::<String>();
+            let key = q["key"].as_str().unwrap_or("").trim();
+            let key_text = if key.chars().count() <= 1 && !matches!(key, "←" | "→" | "↑" | "↓") {
+                "•".to_owned()
+            } else {
+                key.chars().take(28).collect::<String>()
+            };
             let point = read_opt_pair(q, ("x", "y"))?;
             (FxKind::Key { key_text, point }, 0xF59E0B)
         }
@@ -2125,7 +2122,7 @@ impl GpuRenderer {
                         self.fill_polygon(&tri, item.rgb, 0.93 * fade);
                     }
                 }
-                FxKind::Type { point, rect, preview } => {
+                FxKind::Type { point, rect, char_count } => {
                     let fade = if progress < 0.09 {
                         progress / 0.09
                     } else if progress > 0.78 {
@@ -2153,10 +2150,8 @@ impl GpuRenderer {
                     }
                     let blink = (elapsed_ms % 520.0) < 340.0;
                     let caret = if blink { "│" } else { " " };
-                    let bubble = if !preview.is_empty() {
-                        format!("输入: {preview}{caret}")
-                    } else if let Some(ref lbl) = item.label {
-                        format!("{lbl}{caret}")
+                    let bubble = if let Some(count) = char_count {
+                        format!("输入 {count} 个字符{caret}")
                     } else {
                         format!("输入文字{caret}")
                     };
@@ -3473,8 +3468,18 @@ mod tests {
         assert!(matches!(scroll_up.kind, FxKind::Scroll { down: false, .. }));
         let drag = parse_fx_event(&json!({"kind": "drag", "x": 0.1, "y": 0.2, "toX": 0.6, "toY": 0.7, "moveMs": 320})).unwrap();
         assert!(matches!(drag.kind, FxKind::Drag { move_ms: 320, .. }));
-        let typed = parse_fx_event(&json!({"kind": "type", "text": "KEY-7781"})).unwrap();
-        assert!(matches!(typed.kind, FxKind::Type { .. }));
+        for kind in ["type", "set"] {
+            let typed = parse_fx_event(&json!({"kind": kind, "text": "KEY-7781", "label": "secret", "charCount": "8"})).unwrap();
+            assert!(typed.label.is_none());
+            assert!(matches!(typed.kind, FxKind::Type { char_count: None, .. }));
+        }
+        let counted = parse_fx_event(&json!({"kind":"type","charCount":8,"text":"secret"})).unwrap();
+        assert!(matches!(counted.kind, FxKind::Type { char_count: Some(8), .. }));
+        for (key, expected) in [("7", "•"), ("字", "•"), ("Ctrl + A", "Ctrl + A"), ("Left", "Left")] {
+            let event = parse_fx_event(&json!({"kind":"key","key":key,"label":"secret"})).unwrap();
+            assert!(event.label.is_none());
+            assert!(matches!(event.kind, FxKind::Key { key_text, .. } if key_text == expected));
+        }
         let key = parse_fx_event(&json!({"kind": "key", "key": "Enter"})).unwrap();
         assert!(matches!(key.kind, FxKind::Key { .. }));
         let banner = parse_fx_event(&json!({"kind": "banner", "text": "打开网页"})).unwrap();

@@ -7,6 +7,7 @@ fn main() {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     run_stdio(McpServerOptions {
         allow_display: has("--allow-display"),
+        allow_audio: has("--allow-audio"),
         live_stream: has("--live-stream"),
         native_input: has("--native-input"),
         isolated_browser: has("--isolated-browser"),

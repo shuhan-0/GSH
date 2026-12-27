@@ -44,7 +44,7 @@ const act=(after,mode='changed')=>runHand(c,'click 500 500 mouse',signal,async q
   requests.push(q)
   if(q.op==='hand-status')return {granted:true}
   if(q.op==='subscribe')return {subscription:'s'}
-  if(q.op==='next')return {cursor:mode==='changed'?1:0}
+  if(q.op==='next')return mode==='invalid'?{}:{cursor:mode==='changed'?1:0}
   if(q.op==='click')return {result:mode==='fail'?'refused':'dispatched',via:q.via}
 },after)
 rect=[.25,0,.25,.5]
@@ -58,8 +58,10 @@ assert.deepEqual(rect,requests[1].rect)
 assert.equal((await act('full','fail')).ok,false)
 assert.equal(requests.at(-1).op,'unsubscribe')
 assert.deepEqual(rect,[0,0,.5,.8])
-assert.equal((await act('same','timeout')).observation,'timeout')
+const quiet=await act('same','quiet')
+assert.deepEqual([quiet.result,quiet.observation],['dispatched','pixels_unchanged'])
+assert.equal((await act('same','invalid')).observation,'unavailable')
 await act('full')
 assert.equal(rect,null)
-assert.equal(refreshes,3)
-console.log('PASS post-action view, change, timeout and failed dispatch cleanup')
+assert.equal(refreshes,4)
+console.log('PASS post-action view, changed, unchanged, unavailable and failed dispatch cleanup')

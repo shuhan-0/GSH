@@ -1,21 +1,27 @@
 # GSH · AI 窗口工具
 
-GSH 通过本地 stdio MCP 提供三个统一的窗口工具：`vision` 看窗口与读控件，`screen` 按截图像素点击、输入、滚动和拖动，`gsh` 按控件引用或唯一名称操作与批处理。推理由你选择的模型完成。压缩包包含原生程序和共享库，使用时无需 DSH、Python、.NET、模型权重或额外 API 密钥。
+GSH 通过本地 stdio MCP 提供三个跨平台窗口工具。`vision` 看窗口与读控件，`screen` 按截图像素点击、输入、滚动和拖动，`gsh` 按控件引用或唯一名称操作与批处理。Windows 另有 `annotate`，共四个工具。推理由你选择的模型完成。压缩包包含原生程序和共享库，使用时无需 DSH、Python、.NET、模型权重或额外 API 密钥。
 
 ## 让 AI 安装
 
 可以把以下要求连同本文件交给拥有本机权限的 AI。
 
-> 安装 GSH 作为当前客户端的本地 stdio MCP 服务。核对系统和架构，从官方发布页或本机构建选择对应的工具 ZIP，保留目录结构并解压到长期使用的位置。Windows 版直接用绝对路径启动解压目录下的 `gsh-mcp.exe`（无需 Node.js）；将服务名设为 `gsh`。已有同名服务时先核对原有配置，不要改动其他服务。确认 `tools/list` 包含 `vision`、`screen`、`gsh`（Windows 还含 `annotate`）。安装检查到此为止，无需操作任何窗口。
+> 安装 GSH 作为当前客户端的本地 stdio MCP 服务。核对系统和架构，从官方发布页或本机构建选择对应的工具 ZIP，保留目录结构并解压到长期使用的位置。Windows 版直接用绝对路径启动解压目录下的 `gsh-mcp.exe`（无需 Node.js）。macOS 版直接运行解压目录中的 `gsh-mcp`，无需 Node.js。将服务名设为 `gsh`。已有同名服务时先核对原有配置，不要改动其他服务。确认 `tools/list` 包含 `vision`、`screen`、`gsh`（Windows 还含 `annotate`）。安装检查到此为止，无需操作任何窗口。
 
 ## 选包并启动
 
-| 平台 | 文件 | 解压后的原生程序 |
+| 平台 | 文件 | 解压后的入口与组件 |
 | --- | --- | --- |
 | Windows 10/11 x64 | `GSH-Windows.zip` | `gsh-mcp.exe`、`gsh-windows.exe` |
-| macOS 15.2+，Apple Silicon | `GSH-macOS-arm64.zip` | `GSH Studio.app`、`gsh-views`、`gsh-sketch` |
+| macOS 15.2+，Apple Silicon | `GSH-macOS-arm64.zip` | `gsh-mcp`、`GSH Studio.app` |
 
 解压后进入含本文件的目录。若设置过 `GSH_HOME`，确认它没有指向旧版本。
+
+**macOS**
+
+在解压根目录执行 `codex mcp add gsh -- "$PWD/gsh-mcp"`。若缺少入口文件，请核对所用发布包。
+
+macOS 需要为原生程序授权屏幕录制与辅助功能。窗口连接后，`screen {"via":"window","actions":[{"op":"state"}]}` 可查询支持的按钮和按键。相对移动使用窗口内的 Quartz 点。支持左右修饰键、数字小键盘和 F1–F20，未提供系统全局输入、Windows 扫描码或虚拟键码。操作结束可用 `screen {"actions":[{"op":"releaseAll"}]}` 释放按住的键和按钮。
 
 **Windows PowerShell**
 
@@ -24,7 +30,7 @@ codex mcp add gsh -- (Resolve-Path .\gsh-mcp.exe).Path
 codex mcp get gsh
 ```
 
-其他支持本地 stdio MCP 的客户端可参考下面的配置：
+Windows 上其他支持本地 stdio MCP 的客户端可参考下面的配置：
 
 ```json
 {"mcpServers":{"gsh":{"command":"C:/absolute/path/to/gsh-mcp.exe","args":[]}}}
@@ -32,7 +38,7 @@ codex mcp get gsh
 
 ## 给模型的调用说明
 
-运行 `tools/list` 检查实际版本（2.0.0-dev 提供统一的三工具接口 `vision`、`screen`、`gsh`）：
+用 `tools/list` 核对可用工具，用初始化结果中的 `serverInfo.version` 核对版本。Windows 默认禁止系统音频。只有用户明确需要采集所有应用的播放声音时才添加 `--allow-audio`，安装检查不需要此权限。详见 Windows 工具包内的 `Windows.md`。
 
 1. **连接与观察（`vision`）**：
    - `vision {"action":"windows","app":"notepad"}` 按应用名列出窗口与 PID。
@@ -45,6 +51,7 @@ codex mcp get gsh
 3. **控件名与批处理（`gsh`）**：
    - `gsh {"op":"press","name":"Search"}` 或传 `contains` 唯一子串 / `role` / `ref`。
    - `gsh {"op":"run","steps":[...],"feedback":"context","until":[...]}` 一次执行多个控件步骤并本机等待结果。
-4. **结束断开**：用完调用 `vision {"action":"disconnect"}` 释放原生进程并关闭临时浏览器。
+4. **Windows 标注（`annotate`）** 可用 `{"marks":[{"type":"circle","x":320,"y":216}]}` 圈出截图位置，用 `{"clear":true}` 清除。
+5. **结束断开**：用完调用 `vision {"action":"disconnect"}` 释放原生进程并关闭临时浏览器。
 
 如需移除 Codex 中的注册，执行 `codex mcp remove gsh`。

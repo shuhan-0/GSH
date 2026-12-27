@@ -1,7 +1,11 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")/DSH/visual-context"
-node --test ../../GSH/Tests/context.test.mjs ../../GSH/Tests/mcp.test.mjs ../../GSH/Tests/local.test.mjs
+cd "$(dirname "$0")"
+cargo test --locked --manifest-path GSH/core-rs/Cargo.toml --lib studio_binary_rpc
+swiftc -swift-version 5 -typecheck GSH/Sources/*.swift
+if [[ "${1:-}" == --mcp-only ]]; then exit 0; fi
+cd DSH/visual-context
+node --test ../../GSH/Tests/context.test.mjs ../../GSH/Tests/mcp.test.mjs ../../GSH/Tests/screen.test.mjs
 for test in cooperation listener program program-native report hand feedback discovery launch desktop; do
   node "$test-test.mjs"
 done

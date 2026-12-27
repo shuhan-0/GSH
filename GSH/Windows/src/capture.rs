@@ -1,4 +1,4 @@
-use anyhow::{ensure, Result};
+use anyhow::{anyhow, ensure, Result};
 use std::sync::mpsc::Sender;
 use windows::{
     core::{factory, IInspectable, Interface},
@@ -62,10 +62,9 @@ impl Capture {
     }
 
     pub fn start(source: Source, device: &IDirect3DDevice, tx: Sender<Message>) -> Result<Self> {
-        ensure!(
-            GraphicsCaptureSession::IsSupported()?,
-            "capture_unavailable"
-        );
+        let supported = GraphicsCaptureSession::IsSupported()
+            .map_err(|_| anyhow!("capture_unavailable"))?;
+        ensure!(supported, "capture_unavailable");
         let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
         let item: GraphicsCaptureItem = unsafe {
             match source {

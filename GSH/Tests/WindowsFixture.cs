@@ -29,7 +29,24 @@ class Receiver : Form {
     [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr hook);
     WinEvent callback;
     bool active, foreground;
-    int presses, moves, wheel, changes;
+    int doubles, tabs;
+    string lastKey = "";
+    bool traceInput;
+    RichTextBox rich;
+    readonly System.Collections.Generic.List<string> trace = new System.Collections.Generic.List<string>();
+    protected override void WndProc(ref Message msg){
+        if(traceInput && ((msg.Msg>=0x200 && msg.Msg<=0x20e) || msg.Msg==0x2a1 || msg.Msg==0x2a3 ||
+                          msg.Msg==0x100 || msg.Msg==0x101)){
+            long w=msg.WParam.ToInt64(), p=msg.LParam.ToInt64();
+            trace.Add(String.Format("[{0},{1},{2},{3},{4}]",msg.Msg,w&65535,(short)(w>>16),(short)p,(short)(p>>16)));
+            // Consume only the dedicated test surface's messages. Do not
+            // trigger activation, navigation, or a context menu in the test.
+            msg.Result=IntPtr.Zero;
+            return;
+        }
+        base.WndProc(ref msg);
+    }
+    int presses, moves, wheel, changes, canvasClicks;
 #if REALTIME
     int target=-1, correct;
     string history="";
@@ -83,6 +100,11 @@ class Receiver : Form {
         Controls.AddRange(new Control[]{field,button,indicator,result,option,list});
         option.CheckedChanged+=(s,e)=>changes++;
         button.Click+=(s,e)=>{result.Text="DONE "+field.Text;presses++;};
+        field.KeyDown+=(s,e)=>lastKey=e.KeyCode.ToString();
+        indicator.MouseDown+=(s,e)=>{
+            if(e.Button==MouseButtons.Left && e.Clicks==2)doubles++;
+            if(e.Button==MouseButtons.Left){canvasClicks++;indicator.BackColor=Color.Orange;}
+        };
         MouseWheel+=(s,e)=>wheel+=e.Delta;
         MouseMove+=(s,e)=>{if(e.Button==MouseButtons.Left)moves++;};
         // WM_ACTIVATE can be local to the receiver's input queue. Track
@@ -123,6 +145,10 @@ class Receiver : Form {
         };
 #endif
     }
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData){
+        if(keyData==Keys.Tab){tabs++;return true;} // Deliberately keep focus unchanged.
+        return base.ProcessCmdKey(ref msg,keyData);
+    }
     void ReadCommands(){
         for(;;){
             var command=Console.ReadLine();
@@ -130,6 +156,29 @@ class Receiver : Form {
             Invoke(new Action(()=>{
                 foreground |= GetForegroundWindow()==Handle;
                 switch(command){
+                    case "trace": traceInput=true;trace.Clear();Console.WriteLine("ready");break;
+                    case "editors":
+                        rich=new RichTextBox {Bounds=new Rectangle(120,205,400,38),Multiline=false,TabStop=true,TabIndex=1};
+                        foreach(Control control in Controls) control.TabStop=false;
+                        field.TabStop=true;field.TabIndex=0;
+                        Controls.Add(rich);
+                        Controls.SetChildIndex(rich,1);
+                        Controls.SetChildIndex(field,0);
+                        Console.WriteLine("ready");break;
+                    case "rich": Console.WriteLine(rich.Text);break;
+                    case "richSelection": Console.WriteLine(rich.SelectedText);break;
+                    case "longField":
+                        field.MaxLength=100000;
+                        field.Text=new string('a',70000);
+                        field.Select(70000,0);
+                        Console.WriteLine("ready");break;
+                    case "maskedField":
+                        field.PasswordChar='*';
+                        field.Text="1234";
+                        field.Select(4,0);
+                        Console.WriteLine("ready");break;
+                    case "caret": Console.WriteLine(field.SelectionStart);break;
+                    case "events": Console.WriteLine("["+String.Join(",",trace)+"]");break;
 #if REALTIME
                     case "score": Console.WriteLine(correct);break;
                     case "history": Console.WriteLine(history);break;
@@ -141,6 +190,13 @@ class Receiver : Form {
                     case "grow": Size=new Size(920,560);Console.WriteLine("resized");break;
                     case "truth": Console.WriteLine(result.Text);break;
                     case "changes": Console.WriteLine(changes);break;
+                    case "field": Console.WriteLine(field.Text);break;
+                    case "selection": Console.WriteLine(field.SelectedText);break;
+                    case "double": Console.WriteLine(doubles);break;
+                    case "tab": Console.WriteLine(tabs);break;
+                    case "keys": Console.WriteLine(lastKey);break;
+                    case "limit": field.MaxLength=3; Console.WriteLine("limited");break;
+                    case "canvas": Console.WriteLine(canvasClicks);break;
                     case "row": Console.WriteLine(list.SelectedIndex);break;
                     case "stats": Console.WriteLine("{\"active\":"+(active?"true":"false")+",\"foreground\":"+(foreground?"true":"false")+",\"moves\":"+moves+",\"wheel\":"+wheel+",\"presses\":"+presses+"}");break;
                 }

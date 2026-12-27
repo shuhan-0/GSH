@@ -4,11 +4,11 @@ use crate::{
     desktop::{class, hwnd, Window},
     uid,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use windows::Win32::{
-    Foundation::{POINT, RECT},
+    Foundation::{HWND, POINT, RECT},
     System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
     UI::{Accessibility::*, WindowsAndMessaging::*},
 };
@@ -165,6 +165,7 @@ impl Automation {
                 UIA_IsOffscreenPropertyId,
                 UIA_ToggleToggleStatePropertyId,
                 UIA_SelectionItemIsSelectedPropertyId,
+                UIA_IsSelectionItemPatternAvailablePropertyId,
                 UIA_ValueIsReadOnlyPropertyId,
             ] {
                 cache.AddProperty(prop)?;
@@ -281,6 +282,17 @@ impl Automation {
             if let Some(selected) = item.selected {
                 row["selected"] = json!(selected);
             }
+            // A list item may be just the container for a real link. Keep it
+            // searchable and available for centering without advertising a
+            // selection action the provider explicitly does not implement.
+            if item.role == "AXRow" && item.selected.is_none() && unsafe {
+                item.element
+                    .GetCachedPropertyValueEx(UIA_IsSelectionItemPatternAvailablePropertyId, true)
+                    .and_then(|v| bool::try_from(&v))
+                    .ok() == Some(false)
+            } {
+                row["pressable"] = json!(false);
+            }
             // Editable combo boxes (including autocomplete fields) can
             // expose Value directly instead of providing an Edit child.
             // A missing property must not turn a list into a text input.
@@ -361,7 +373,7 @@ impl Automation {
         id: &str,
         text: &str,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Option<bool>> {
         let current = self.resolve(win, id)?;
         ensure!(
             matches!(current.role, "AXTextField" | "AXComboBox"),
@@ -373,12 +385,53 @@ impl Automation {
                 .GetCurrentPatternAs(UIA_ValuePatternId)
                 .map_err(|_| anyhow::anyhow!("value_pattern_unavailable"))?;
             ensure!(!field.CurrentIsReadOnly()?.as_bool(), "read_only");
+            let expected = windows::core::BSTR::from(text);
             check()?;
             field
-                .SetValue(&windows::core::BSTR::from(text))
+                .SetValue(&expected)
                 .map_err(|_| anyhow::anyhow!("unknown"))?;
+            // An unavailable password flag or value leaves dispatch unverified.
+            if !current
+                .element
+                .CurrentIsPassword()
+                .is_ok_and(|p| !p.as_bool())
+            {
+                return Ok(None);
+            }
+            // Chromium and other providers can expose the previous value for
+            // a few frames. Retry only the read on the same element. A lost
+            // provider after SetValue leaves the dispatch status intact.
+            let mut value = field.CurrentValue();
+            for delay_ms in [16, 32, 64] {
+                match value {
+                    Ok(ref actual) if actual == &expected => return Ok(Some(true)),
+                    Err(_) => return Ok(None),
+                    _ => {}
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if check().is_err() {
+                    return Ok(None);
+                }
+                value = field.CurrentValue();
+            }
+            let Ok(actual) = value else { return Ok(None) };
+            if actual == expected {
+                return Ok(Some(true));
+            }
+            // ValuePattern may expose only a prefix of a long field. Confirm
+            // through the same element's full text without writing again.
+            // A real maxlength also yields a prefix, so require exact equality.
+            if expected.as_wide().starts_with(actual.as_wide()) {
+                let full = current.element
+                    .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                    .and_then(|pattern| pattern.DocumentRange())
+                    .and_then(|range| range.GetText(-1));
+                if full.is_ok_and(|text| text == expected) {
+                    return Ok(Some(true));
+                }
+            }
+            Ok(Some(false))
         }
-        Ok(())
     }
     pub fn press(&self, win: Window, id: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
         let current = self.resolve(win, id)?;
@@ -543,24 +596,49 @@ impl Automation {
         }
         Ok(())
     }
+    // Rich Edit's EM_CHARFROMPOS expects a pointer in the target process.
+    // Resolve a degenerate range through the target HWND even when covered.
+    pub fn place_caret(&self, h: HWND, p: POINT, word: bool, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        unsafe {
+            let element = self.api.ElementFromHandle(h)?;
+            let pattern: IUIAutomationTextPattern = element
+                .GetCurrentPatternAs(UIA_TextPatternId)
+                .context("no_actionable_control")?;
+            let range = pattern.RangeFromPoint(p)?;
+            if word {
+                range.ExpandToEnclosingUnit(TextUnit_Word).context("double_click_unsupported")?;
+            }
+            check()?;
+            range.Select().context("unknown")?;
+        }
+        Ok(())
+    }
     pub fn click(&self, win: Window, p: POINT, check: &dyn Fn() -> Result<()>) -> Result<bool> {
         let items = self.scan(win, false)?;
-        let mut found = items.iter().filter(|i| {
+        let hits = items.iter().filter(|i| {
             let b = i.bounds;
-            matches!(
-                i.role,
-                "AXButton" | "AXLink" | "AXCheckBox" | "AXRadioButton" | "AXTab" | "AXMenuItem"
-            ) && b.left <= p.x
+            b.left <= p.x
                 && p.x < b.right
                 && b.top <= p.y
                 && p.y < b.bottom
         });
-        let Some(i) = found.next() else {
-            return Ok(false);
+        // Prefer a control embedded in a row over selecting its parent row.
+        let mut controls = hits.clone().filter(|i| matches!(i.role,
+            "AXButton" | "AXLink" | "AXCheckBox" | "AXRadioButton" | "AXTab" | "AXMenuItem"
+        ));
+        let i = if let Some(control) = controls.next() {
+            ensure!(controls.next().is_none(), "ambiguous_element");
+            control
+        } else {
+            // Virtual editors require SetValue. Never select their containing row.
+            if hits.clone().any(|i| matches!(i.role, "AXTextField" | "AXComboBox")) {
+                return Ok(false);
+            }
+            let mut rows = hits.filter(|i| i.role == "AXRow");
+            let Some(row) = rows.next() else { return Ok(false) };
+            ensure!(rows.next().is_none(), "ambiguous_element");
+            row
         };
-        if found.next().is_some() {
-            bail!("ambiguous_element")
-        }
         ensure!(i.enabled, "element_disabled");
         let Some(action) = i.press() else {
             return Ok(false);

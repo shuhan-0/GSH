@@ -1,16 +1,16 @@
-//! Native `gsh-windows.exe` discovery, stdio binary RPC framing (JSON header + raw PNG payload),
-//! and per-connection frame/crop/change-event tail state (1:1 parity with discovery/win32/tail/views).
+//! Native discovery, Windows stdio or Studio Unix socket RPC, and frame sampling.
 use crate::screen::{CoreError, FrameMeta};
 use serde_json::{json, Map, Value};
+#[cfg(not(target_os="macos"))]
+use std::{collections::HashMap, sync::{atomic::AtomicU64, mpsc::Sender}};
 use std::{
-    collections::HashMap,
     env,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Sender},
+        atomic::{AtomicBool, Ordering},
+        mpsc,
         Arc, Mutex,
     },
     thread,
@@ -24,7 +24,9 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn helper_path(explicit_home: Option<&Path>) -> PathBuf {
-    let helper = "gsh-windows.exe";
+    let helper = if cfg!(target_os = "macos") {
+        "GSH Studio.app/Contents/MacOS/GSHInspector"
+    } else { "gsh-windows.exe" };
     if let Some(h) = explicit_home {
         let p = h.join(helper);
         if p.is_file() {
@@ -53,7 +55,7 @@ pub fn helper_path(explicit_home: Option<&Path>) -> PathBuf {
     if cwd_direct.is_file() {
         return cwd_direct;
     }
-    let build_win = PathBuf::from("build").join("windows").join(helper);
+    let build_win = PathBuf::from("build").join(if cfg!(target_os="macos") {"release"} else {"windows"}).join(helper);
     if build_win.is_file() {
         return build_win;
     }
@@ -271,14 +273,21 @@ pub struct NativeReply {
     pub png: Option<Vec<u8>>,
 }
 
+#[cfg(not(target_os="macos"))]
 struct PendingNative {
     tx: Sender<Result<NativeReply, CoreError>>,
     expect_image: bool,
 }
 
 pub struct NativeChannel {
+    #[cfg(target_os="macos")]
+    socket: PathBuf,
+    #[cfg(target_os="macos")]
+    frame: Mutex<(u64, String)>,
+    #[cfg(not(target_os="macos"))]
     serial: AtomicU64,
     closed: Arc<AtomicBool>,
+    #[cfg(not(target_os="macos"))]
     pending: Arc<Mutex<HashMap<u64, PendingNative>>>,
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<Option<Child>>,
@@ -293,6 +302,18 @@ impl NativeChannel {
         on_exit: Option<Arc<dyn Fn() + Send + Sync>>,
         job: Option<&crate::job::JobGroup>,
     ) -> Result<Arc<Self>, CoreError> {
+        Self::launch_with_audio(helper, token, spec, cancel, on_exit, job, false)
+    }
+
+    pub(crate) fn launch_with_audio(
+        helper: &Path,
+        token: &str,
+        spec: &str,
+        cancel: &AtomicBool,
+        on_exit: Option<Arc<dyn Fn() + Send + Sync>>,
+        job: Option<&crate::job::JobGroup>,
+        allow_audio: bool,
+    ) -> Result<Arc<Self>, CoreError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(CoreError::new("aborted"));
         }
@@ -305,8 +326,13 @@ impl NativeChannel {
             } else {
                 Stdio::null()
             });
+        if allow_audio && cfg!(windows) { cmd.arg("--allow-audio"); }
         // Minimal clean environment matching discovery.mjs
         cmd.env_clear();
+        #[cfg(target_os="macos")]
+        cmd.env("PATH", "/usr/bin:/bin");
+        #[cfg(target_os="macos")]
+        if let Some(home) = env::var_os("HOME") { cmd.env("HOME", home); }
         for key in ["SystemRoot", "TEMP", "TMP"] {
             if let Some(v) = env::var_os(key) {
                 cmd.env(key, v);
@@ -390,12 +416,36 @@ impl NativeChannel {
             }
         };
 
+        #[cfg(target_os="macos")]
+        let socket = {
+            let tmp = Command::new("/usr/bin/getconf").arg("DARWIN_USER_TEMP_DIR")
+                .output().ok().filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .filter(|s| Path::new(s.trim()).is_absolute());
+            let Some(tmp) = tmp else {
+                drop(stdin);
+                let _ = child.wait();
+                return Err(CoreError::new("helper_socket_unavailable"));
+            };
+            PathBuf::from(tmp.trim()).join("gsh-studio").join(format!("shell-{}.sock", child.id()))
+        };
         let closed = Arc::new(AtomicBool::new(false));
+        #[cfg(not(target_os="macos"))]
         let pending: Arc<Mutex<HashMap<u64, PendingNative>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let closed_bg = Arc::clone(&closed);
+        #[cfg(not(target_os="macos"))]
         let pending_bg = Arc::clone(&pending);
 
+        #[cfg(target_os="macos")]
+        thread::spawn(move || {
+            // Studio uses stdin EOF for shutdown. Stdout EOF signals its exit.
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+            closed_bg.store(true, Ordering::SeqCst);
+            if let Some(cb) = on_exit { cb(); }
+        });
+
+        #[cfg(not(target_os="macos"))]
         thread::spawn(move || {
             let mut header_line = String::new();
             let err_reason: String = loop {
@@ -461,8 +511,14 @@ impl NativeChannel {
         });
 
         Ok(Arc::new(Self {
+            #[cfg(target_os="macos")]
+            socket,
+            #[cfg(target_os="macos")]
+            frame: Mutex::new((0, String::new())),
+            #[cfg(not(target_os="macos"))]
             serial: AtomicU64::new(0),
             closed,
+            #[cfg(not(target_os="macos"))]
             pending,
             stdin: Mutex::new(Some(stdin)),
             child: Mutex::new(Some(child)),
@@ -473,6 +529,81 @@ impl NativeChannel {
         self.closed.load(Ordering::SeqCst)
     }
 
+    #[cfg(target_os="macos")]
+    pub fn call(&self, mut params: Value, cancel: &AtomicBool) -> Result<NativeReply, CoreError> {
+        use std::os::unix::net::UnixStream;
+        if cancel.load(Ordering::Relaxed) { return Err(CoreError::new("aborted")); }
+        if self.is_closed() { return Err(CoreError::new("source_unavailable")); }
+        let image = params["op"] == "image";
+        let status = params["op"] == "status";
+        if let Some(expected) = params.get("expectedVersion") {
+            let frame = self.frame.lock().unwrap();
+            if frame.0 == 0 || expected.as_u64() != Some(frame.0) {
+                return Err(CoreError::new("stale_image"));
+            }
+            params["expectedVersion"] = json!(frame.1);
+        }
+        // Swift uses an opaque UUID for the current content, including when
+        // the geometry changes without a new revision. Never coerce it to 0.
+        let requested = if image {
+            let frame = self.frame.lock().unwrap();
+            if frame.0 == 0 || params["version"].as_u64() != Some(frame.0) {
+                return Err(CoreError::new("frame_changed"));
+            }
+            params["version"] = json!(frame.1);
+            Some(frame.clone())
+        } else { None };
+        let mut line = serde_json::to_vec(&params).map_err(|_| CoreError::new("invalid_json"))?;
+        line.push(b'\n');
+        if line.len() > 65536 { return Err(CoreError::new("request_too_large")); }
+        let unavailable = |_| CoreError::new("source_unavailable");
+        let mut socket = UnixStream::connect(&self.socket).map_err(unavailable)?;
+        socket.set_write_timeout(Some(Duration::from_secs(4))).map_err(unavailable)?;
+        socket.set_read_timeout(Some(Duration::from_millis(50))).map_err(unavailable)?;
+        if cancel.load(Ordering::Relaxed) { return Err(CoreError::new("aborted")); }
+        socket.write_all(&line).map_err(unavailable)?;
+        let deadline = Instant::now() + Duration::from_secs(18);
+        let mut data = Vec::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            if cancel.load(Ordering::Relaxed) { return Err(CoreError::new("aborted")); }
+            if Instant::now() >= deadline { return Err(CoreError::new("timeout")); }
+            match socket.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
+                Err(e) => return Err(unavailable(e)),
+            }
+            if data.len() > 64 * 1024 * 1024 { return Err(CoreError::new("oversize")); }
+        }
+        let mut reply = parse_studio(&data, image)?;
+        if params["op"] == "events" {
+            // Only the current frame is eligible for the unchanged-crop
+            // shortcut. Historical UUIDs must never acquire its version.
+            let frame = self.frame.lock().unwrap();
+            if let Some(events) = reply.json["events"].as_array_mut() {
+                for event in events {
+                    if frame.0 != 0 && event["version"].as_str() == Some(frame.1.as_str()) {
+                        event["version"] = json!(frame.0);
+                    }
+                }
+            }
+        }
+        if status {
+            if let Some(id) = reply.json["vision"]["version"].as_str().filter(|s| !s.is_empty()) {
+                let mut frame = self.frame.lock().unwrap();
+                if frame.1 != id { frame.0 += 1; frame.1 = id.to_owned(); }
+                reply.json["vision"]["version"] = json!(frame.0);
+            }
+        }
+        if let Some((version, id)) = requested {
+            if reply.json["version"] != id { return Err(CoreError::new("frame_changed")); }
+            reply.json["version"] = json!(version);
+        }
+        Ok(reply)
+    }
+
+    #[cfg(not(target_os="macos"))]
     pub fn call(&self, params: Value, cancel: &AtomicBool) -> Result<NativeReply, CoreError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(CoreError::new("aborted"));
@@ -494,6 +625,11 @@ impl NativeChannel {
             .map_err(|_| CoreError::new("invalid_json"))?;
         let write_ok = {
             let mut guard = self.stdin.lock().unwrap();
+            if cancel.load(Ordering::Relaxed) {
+                drop(guard);
+                self.pending.lock().unwrap().remove(&id);
+                return Err(CoreError::new("aborted"));
+            }
             match guard.as_mut() {
                 Some(pipe) => pipe
                     .write_all(line.as_bytes())
@@ -508,6 +644,8 @@ impl NativeChannel {
         }
         loop {
             if cancel.load(Ordering::Relaxed) {
+                // A completed reply wins over cancellation while waiting for the pipe.
+                if let Ok(reply) = rx.try_recv() { return reply; }
                 self.pending.lock().unwrap().remove(&id);
                 return Err(CoreError::new("aborted"));
             }
@@ -551,6 +689,30 @@ impl NativeChannel {
     }
 }
 
+#[cfg(any(test,target_os="macos"))]
+fn parse_studio(data: &[u8], image: bool) -> Result<NativeReply, CoreError> {
+    let n = data.iter().position(|&b| b == b'\n').ok_or_else(|| CoreError::new("truncated"))?;
+    let mut header: Value = serde_json::from_slice(&data[..n]).map_err(|_| CoreError::new("invalid_header"))?;
+    if header["ok"] != true {
+        return Err(CoreError::new(header["error"].as_str().unwrap_or("native_error")));
+    }
+    let json = header["result"].take();
+    let bytes = &data[n+1..];
+    if image && (json["encoding"] != "png" || json["bytes"].as_u64() != Some(bytes.len() as u64)
+        || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")) {
+        return Err(CoreError::new("invalid_image"));
+    }
+    Ok(NativeReply { json, png: image.then(|| bytes.to_vec()) })
+}
+
+#[test]
+fn studio_binary_rpc() {
+    let data = b"{\"ok\":true,\"result\":{\"encoding\":\"png\",\"bytes\":8}}\n\x89PNG\r\n\x1a\n";
+    assert_eq!(parse_studio(data,true).unwrap().png.unwrap().len(),8);
+    assert!(parse_studio(&data[..data.len()-1],true).is_err());
+    assert!(parse_studio(b"{\"ok\":false,\"error\":\"refused\"}\n",false).is_err());
+}
+
 impl Drop for NativeChannel {
     fn drop(&mut self) {
         self.close();
@@ -591,6 +753,10 @@ pub struct SampleOutput {
 }
 
 pub fn outside_crop(batch: &Value, since: u64, state: &Value, raw: &CapturedFrame) -> bool {
+    changes_outside(batch, since, state, raw, raw.pixels)
+}
+
+fn changes_outside(batch: &Value, since: u64, state: &Value, raw: &CapturedFrame, region: [f64; 4]) -> bool {
     if raw.capture_epoch != state["captureEpoch"].as_u64().unwrap_or(u64::MAX) {
         return false;
     }
@@ -610,7 +776,7 @@ pub fn outside_crop(batch: &Value, since: u64, state: &Value, raw: &CapturedFram
     if batch["seq"].as_u64().unwrap_or(0) < state_seq {
         return false;
     }
-    let [l, t, w, h] = raw.pixels;
+    let [l, t, w, h] = region;
     let mut cursor = since;
     let mut version = None;
     let mut content = None;
@@ -691,6 +857,35 @@ impl Default for TailState {
 }
 
 impl TailState {
+    /// An explicit image ID refers to the last delivered image. WGC may have
+    /// captured more changes since then, even without live notifications.
+    pub(crate) fn points_current(
+        &self, channel: &NativeChannel, session: &str, points: &[[f64; 2]], cancel: &AtomicBool,
+    ) -> Result<u64, CoreError> {
+        let (Some(frame), Some(since)) = (self.raw.as_ref(), self.cursor) else {
+            return Err(CoreError::new("stale_image"));
+        };
+        let state = channel.call(json!({"op":"status","session":session}), cancel)?.json;
+        if state["captureEpoch"].as_u64() != Some(frame.capture_epoch)
+            || state["suspended"] == true {
+            return Err(CoreError::new("stale_image"));
+        }
+        const STALE: &str = "stale_image";
+        let version = state["vision"]["version"].as_u64().ok_or_else(|| CoreError::new(STALE))?;
+        if Some(version) == self.last_version {
+            return Ok(version);
+        }
+        let batch = channel.call(json!({"op":"events","session":session,"since":since}), cancel)?.json;
+        // Check a small neighbourhood in screenshot pixels, not just a
+        // background-coloured pixel inside a button. No image readback.
+        let rx = 12.0 * frame.pixels[2] / f64::from(frame.image_size[0].max(1));
+        let ry = 12.0 * frame.pixels[3] / f64::from(frame.image_size[1].max(1));
+        points.iter().all(|[x, y]| {
+            let region = [x * frame.size[0] - rx, y * frame.size[1] - ry, 2.0 * rx, 2.0 * ry];
+            changes_outside(&batch, since, &state, frame, region)
+        }).then_some(version).ok_or_else(|| CoreError::new(STALE))
+    }
+
     pub fn status_json(&self) -> Value {
         json!({
             "live": self.live,

@@ -114,6 +114,14 @@ fn parse_call_matches_js_gemma_aliases_json_and_coercion() {
         json!({ "name": "gsh", "args": { "op": "check", "name": "同意", "role": "AXCheckBox", "checked": false } })
     );
 
+    for (body, key) in [
+        (r#"call:screen{action:<|"|>page_down<|"|>}"#, "pagedown"),
+        (r#"call:screen{key:<|"|>Page Up<|"|>}"#, "pageup"),
+        (r#"call:screen{key:<|"|>left<|"|>}"#, "left"),
+    ] {
+        assert_eq!(as_json(parse_call(body, &tools).unwrap()),
+            json!({"name":"screen", "args":{"key":key}}));
+    }
     // screen direction / deltaY / extra-key cleanup / float rounding
     assert_eq!(
         as_json(parse_call(r#"call:screen{action:<|"|>scroll<|"|>,direction:<|"|>down<|"|>,amount:450}"#, &tools).unwrap()),
@@ -324,6 +332,20 @@ fn gemma4_native_declarations_and_observation_packet_match_canonical_template() 
     assert_eq!(pkt.frames[1].text, ",");
     assert_eq!(pkt.after, "}<tool_response|>");
 
+    // Recovery information must reach the model alongside the failed step's screenshot.
+    for (tool, data, expected) in [
+        ("gsh", json!({"ok":false,"error":"element_missing","candidates":[{"ref":"@17","name":"Quick search"}]}),
+            ["candidates:", "@17", "Quick search"]),
+        ("screen", json!({"ok":false,"error":"outside_webpage","hint":"x=0..999, y=80..699"}),
+            ["hint:", "x=0..999", "y=80..699"]),
+    ] {
+        let fb = ToolFeedback { texts: vec![data.to_string()], images: vec![vec![1]] };
+        let pkt = observation_packet(0, &fb, true, tool, &[], "");
+        for part in expected {
+            assert!(pkt.frames[0].text.contains(part), "{}", pkt.frames[0].text);
+        }
+    }
+
     // With thinking + live text + native audio steer
     let steers = vec![SteerItem {
         text: "改点取消".into(),
@@ -372,6 +394,8 @@ fn build_flow_interleaves_steps_and_steers_across_utf8_and_emoji() {
     let steps = vec![StepRecord {
         label: "打开网页".into(),
         tool: "vision".into(),
+        caller: Some(gsh_local_engine::live::Caller::Main),
+        unverified: false,
         start: 1,
         elapsed: None,
         offset: first.len(),
@@ -390,6 +414,7 @@ fn build_flow_interleaves_steps_and_steers_across_utf8_and_emoji() {
     assert_eq!(flow.len(), 4);
     assert_eq!(flow[0], json!({ "text": first }));
     assert_eq!(flow[1]["label"], "打开网页");
+    assert_eq!(flow[1]["caller"], "main");
     assert_eq!(flow[1]["ok"], true);
     assert_eq!(flow[2], json!({ "steer": "改看文档页" }));
     assert_eq!(flow[3], json!({ "text": second }));
@@ -409,7 +434,7 @@ fn pcm16_to_wav_matches_js_header_and_validation() {
 }
 
 #[test]
-fn live_frame_meta_matches_js_format() {
+fn live_frame_meta_identifies_the_observation_version() {
     let f = LiveFrame {
         source: "window".into(),
         version: 3,
@@ -419,7 +444,9 @@ fn live_frame_meta_matches_js_format() {
         timestamp_ms: 0,
         png: vec![],
     };
-    assert_eq!(f.format_meta(), "[实时画面 source=window imageSize=1280x720 imageID=img_7]\n");
+    assert_eq!(f.format_meta(), "[实时画面 source=window version=3 imageSize=1280x720 imageID=img_7]\n");
+    let next = LiveFrame {version: 4, ..f.clone()};
+    assert_ne!(next.format_meta(), f.format_meta());
 }
 
 #[test]
@@ -449,4 +476,57 @@ fn in_process_gsh_core_exposes_unified_tools_and_validates_without_node() {
     assert!(is_err);
     assert_eq!(out.data["error"], json!("connect_first"));
     let _ = client.close();
+}
+
+#[test]
+fn preserve_screen_intent() {
+    let tools = sample_tools();
+    for (body, expected) in [
+        // A left button with coordinates is a click.  The arrow-left key is
+        // still preserved when it is sent without coordinates or after text.
+        (r#"{"name":"screen","x":1,"y":2,"key":"left"}"#, json!({"x":1,"y":2})),
+        (r#"{"tool":"screen","action":"click","x":20,"y":30,"key":"left"}"#, json!({"x":20,"y":30})),
+        ("call:screen{x:1,y:2,button:left}", json!({"x":1,"y":2})),
+        ("call:screen{action:click,x:1,y:2,text:abc,key:left}", json!({"x":1,"y":2,"text":"abc","key":"left"})),
+        ("call:screen{action:wait,waitMs:500}", json!({"waitMs":500})),
+        ("call:screen{action:wait,ms:300}", json!({"waitMs":300})),
+        ("call:screen{action:wait,durationMs:250}", json!({"waitMs":250})),
+        ("call:screen{key:enter,waitMs:500}", json!({"key":"enter","waitMs":500})),
+        (r#"{"tool":"gsh","op":"press","name":"Save"}"#, json!({"op":"press","name":"Save"})),
+        ("call:screen{action:scroll,amount:120}", json!({"dy":120})),
+        ("call:screen{scroll:up,amount:240}", json!({"dy":-240})),
+        ("call:screen{action:scroll_up,dy:300}", json!({"dy":-300})),
+        ("call:screen{action:screenshot}", json!({})),
+        ("call:gsh{op:set,target:Search,value:Query}", json!({"op":"set","name":"Search","text":"Query"})),
+        ("call:gsh{op:press,element:@12}", json!({"op":"press","ref":"@12"})),
+    ] {
+        assert_eq!(as_json(parse_call(body, &tools).unwrap())["args"], expected, "{body}");
+    }
+    for body in [
+        "call:vision{action:connect}",
+        "call:gsh{op:set,text:Query}",
+        "call:screen{text:Query,toX:430,toY:287}",
+        "call:screen{action:drag,x:2,y:4}",
+        r#"{"tool":"screen","action":"wait","waitMs":500,"key":"enter"}"#,
+        "call:screen{action:wait,waitMs:500,text:abc}",
+        "call:screen{action:wait,waitMs:500,dy:100}",
+        "call:screen{action:wait,waitMs:500,scroll:up}",
+        "call:screen{action:wait,ms:100,text:abc}",
+        "call:screen{action:wait,ms:100,waitMs:200}",
+        "call:screen{action:wait}",
+        "call:screen{button:left}",
+        "call:screen{action:scroll,x:2,y:4}",
+        "call:screen{action:click}",
+        "call:screen{action:type,x:2,y:4,text:null}",
+        "call:screen{action:hover,x:2,y:4}",
+        "call:screen{x:2,y:4,button:right}",
+        "call:screen{x:2,y:4,scroll:0}",
+        "call:screen{action:screenshot,x:2,y:4}",
+        "call:screen{direction:left,amount:40}",
+        "call:screen{action:scroll_up,direction:down}",
+        "call:gsh{op:read,ref:@12}",
+        r#"{"name":"screen","arguments":{},"key":"enter"}"#,
+    ] {
+        assert!(parse_call(body, &tools).is_err(), "{body}");
+    }
 }

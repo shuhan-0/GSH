@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::{
     mem::size_of,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender},
         Arc,
     },
@@ -22,12 +22,34 @@ use windows::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+mod device;
+
+enum Command {
+    Run(Work),
+    Reset(Sender<()>),
+}
+
+pub struct Worker(Sender<Command>);
+
+impl Worker {
+    pub fn send(&self, job: Work) -> Result<()> {
+        self.0.send(Command::Run(job)).map_err(|_| anyhow::anyhow!("input_unavailable"))
+    }
+    pub fn reset(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.0.send(Command::Reset(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_millis(500));
+        }
+    }
+}
+
 pub struct Work {
     pub id: u64,
     pub op: String,
     pub action: String,
     pub q: Value,
     pub target: Window,
+    pub version: Option<(u64, Arc<AtomicU64>)>,
     pub stop: Arc<AtomicBool>,
     pub point: Option<POINT>,
 }
@@ -40,8 +62,8 @@ pub struct Done {
     pub target: Window,
 }
 
-pub fn worker(tx: Sender<Message>) -> Sender<Work> {
-    let (send, rx) = mpsc::channel::<Work>();
+pub fn worker(tx: Sender<Message>) -> Worker {
+    let (send, rx) = mpsc::channel::<Command>();
     thread::spawn(move || {
         if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
             return;
@@ -50,12 +72,41 @@ pub fn worker(tx: Sender<Message>) -> Sender<Work> {
             automation: Automation::new().ok(),
             keyboard: None,
         };
-        for job in rx {
+        let mut device = device::Device::default();
+        loop {
+            let command = if device.needs_tick() {
+                rx.recv_timeout(Duration::from_millis(20))
+            } else {
+                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            };
+            device.tick();
+            let job = match command {
+                Ok(Command::Run(job)) => job,
+                Ok(Command::Reset(ack)) => {
+                    device = device::Device::default();
+                    hand.keyboard = None;
+                    let _ = ack.send(());
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            };
             let start = Instant::now();
-            let result = hand.run(&job).map(|mut v| {
-                v["timing"] = json!({"dispatchMs":start.elapsed().as_secs_f64()*1000.});
-                v
-            });
+            let background = !job.target.foreground();
+            let result = if job.op == "input" {
+                device.run(&job)
+            } else if job.op != "ax" && device.held() {
+                Err(anyhow::anyhow!("input_route_held"))
+            } else {
+                hand.run(&job)
+            }
+                .map(|mut v| {
+                    if job.op != "ax" && background && job.target.foreground() {
+                        v["foregroundChanged"] = json!(true);
+                    }
+                    v["timing"] = json!({"dispatchMs":start.elapsed().as_secs_f64()*1000.});
+                    v
+                });
             if tx
                 .send(Message::Input(Done {
                     id: job.id,
@@ -70,7 +121,7 @@ pub fn worker(tx: Sender<Message>) -> Sender<Work> {
             }
         }
     });
-    send
+    Worker(send)
 }
 
 pub fn point(q: &Value, b: desktop::Bounds) -> Result<POINT> {
@@ -218,10 +269,65 @@ pub(crate) fn send_control(h: HWND, msg: u32, w: usize, l: isize) -> Result<usiz
     ensure!(sent.0 != 0, "unknown");
     Ok(answer)
 }
+fn rich_edit(h: HWND) -> bool {
+    let class = desktop::class(h).to_ascii_lowercase();
+    matches!(class.as_str(), "richedit20w" | "richedit50w" | "richeditd2dpt")
+        || class.starts_with("windowsforms10.richedit")
+}
 fn key(win: Window, h: HWND, key: &str) -> Result<()> {
-    if matches!(key, "ctrl+a" | "cmd+a") && edit(h) {
-        send_control(h, 0x00b1, 0, -1)?; // EM_SETSEL
-        return Ok(());
+    if edit(h) || rich_edit(h) {
+        let shortcut = key.strip_prefix("cmd+").map(|k| format!("ctrl+{k}"));
+        let k = shortcut.as_deref().unwrap_or(key);
+        match k {
+            "ctrl+a" => {
+                send_control(h, 0x00b1, 0, -1)?;
+                return Ok(());
+            }
+            "ctrl+z" => {
+                ensure!(send_control(h, 0x00c6, 0, 0)? != 0, "nothing_to_undo"); // EM_CANUNDO
+                ensure!(send_control(h, 0x00c7, 0, 0)? != 0, "unknown"); // EM_UNDO
+                return Ok(());
+            }
+            "home" | "end" | "ctrl+home" | "ctrl+end" | "shift+home" | "shift+end"
+            | "ctrl+shift+home" | "ctrl+shift+end" => {
+                // EM_GETSEL returns packed UTF-16 offsets, or -1 on overflow.
+                let selection = send_control(h, 0x00b0, 0, 0)? as u32;
+                ensure!(selection != u32::MAX, "selection_out_of_range");
+                let start = (selection & 0xffff) as usize;
+                let end = (selection >> 16) as usize;
+                let home = k.ends_with("home");
+                let caret = if home { start } else { end };
+                let destination = if k.starts_with("ctrl+") {
+                    if home {
+                        0
+                    } else {
+                        send_control(h, WM_GETTEXTLENGTH, 0, 0)?
+                    }
+                } else {
+                    let line = send_control(h, 0x00c9, caret, 0)?; // EM_LINEFROMCHAR
+                    let first = send_control(h, 0x00bb, line, 0)?; // EM_LINEINDEX
+                    ensure!(first <= i32::MAX as usize, "selection_out_of_range");
+                    if home {
+                        first
+                    } else {
+                        first + send_control(h, 0x00c1, caret, 0)?
+                    }
+                };
+                let anchor = if k.contains("shift+") {
+                    if home {
+                        end
+                    } else {
+                        start
+                    }
+                } else {
+                    destination
+                };
+                ensure!(inside(win, h), "target_changed");
+                send_control(h, 0x00b1, anchor, destination as isize)?;
+                return Ok(());
+            }
+            _ => {}
+        }
     }
     ensure!(!key.contains('+'), "unsupported_modifier");
     let vk = match key {
@@ -250,41 +356,91 @@ fn key(win: Window, h: HWND, key: &str) -> Result<()> {
     post(win, h, WM_KEYUP, vk as usize, (bits | 0xc0000000) as isize).context("unknown")
 }
 
+fn focus(win: Window) -> Result<HWND> {
+    let mut state = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd(win.id), None);
+        ensure!(thread != 0, "target_changed");
+        GetGUIThreadInfo(thread, &mut state)?;
+    }
+    Ok(state.hwndFocus)
+}
+
+struct Keyboard {
+    win: Window,
+    target: HWND,
+    baseline: HWND,
+    tab_pending: bool,
+}
+
+impl Keyboard {
+    fn resolve(&self, current: HWND) -> Result<HWND> {
+        if self.tab_pending {
+            // Tab is posted asynchronously. Never send text to the previous
+            // field while waiting for the application to move focus.
+            ensure!(
+                current != self.target && current != self.baseline,
+                "keyboard_target_required"
+            );
+            return Ok(current);
+        }
+        Ok(if current == self.baseline {
+            self.target
+        } else {
+            current
+        })
+    }
+}
+
+fn guard_down(q: &Value) -> Result<()> {
+    ensure!(q["noMouseFallback"] != true, "background_input_only");
+    Ok(())
+}
+
 struct Hand {
     automation: Option<Automation>,
-    keyboard: Option<(Window, HWND)>,
+    keyboard: Option<Keyboard>,
 }
 
 impl Hand {
-    fn key_target(&self, win: Window) -> Result<HWND> {
-        if let Some((w, h)) = self.keyboard.filter(|(w, _)| *w == win) {
-            ensure!(
-                inside(w, h)
-                    && unsafe { IsWindowVisible(h).as_bool() && IsWindowEnabled(h).as_bool() },
-                "keyboard_target_changed"
-            );
-            return Ok(h);
-        }
-        let mut state = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
+    fn key_target(&mut self, win: Window) -> Result<HWND> {
+        let current = focus(win)?;
+        let h = if let Some(cache) = self.keyboard.as_ref().filter(|c| c.win == win) {
+            let h = cache.resolve(current)?;
+            if current != cache.baseline {
+                self.keyboard = None;
+            }
+            h
+        } else {
+            current
         };
-        unsafe {
-            GetGUIThreadInfo(GetWindowThreadProcessId(hwnd(win.id), None), &mut state)?;
-        }
-        ensure!(inside(win, state.hwndFocus), "keyboard_target_required");
-        Ok(state.hwndFocus)
+        ensure!(inside(win, h), "keyboard_target_required");
+        ensure!(
+            unsafe { IsWindowVisible(h).as_bool() && IsWindowEnabled(h).as_bool() },
+            "keyboard_target_changed"
+        );
+        Ok(h)
     }
 
     fn run(&mut self, job: &Work) -> Result<Value> {
         let Work { op, q, stop, .. } = job;
         let win = job.target;
-        let check = || -> Result<()> {
+        let check_live = || -> Result<()> {
             ensure!(!stop.load(Ordering::Acquire), "cancelled");
             win.check()?;
             ensure!(!win.minimized(), "suspended");
             if op != "ax" && q["backgroundOnly"] == true {
                 ensure!(!win.foreground(), "target_foreground");
+            }
+            Ok(())
+        };
+        let check = || -> Result<()> {
+            check_live()?;
+            if let Some((expected, version)) = &job.version {
+                ensure!(version.load(Ordering::Acquire) == *expected, "stale_image");
             }
             Ok(())
         };
@@ -332,49 +488,88 @@ impl Hand {
             }
             "set" => {
                 self.keyboard = None;
-                self.automation.as_ref().context("uia_unavailable")?.set(
+                let matched = self.automation.as_ref().context("uia_unavailable")?.set(
                     win,
                     q["ref"].as_str().context("unknown_ref")?,
                     q["text"].as_str().context("text_required")?,
                     &check,
                 )?;
-                via = "ax";
+                let mut receipt = json!({"via":"ax","result":"dispatched"});
+                if let Some(matched) = matched {
+                    receipt["valueMatched"] = json!(matched);
+                }
+                return Ok(receipt);
             }
             "click" | "move" | "scroll" => {
                 let p = job.point.context("point_required")?;
                 if op == "click" {
                     self.keyboard = None;
                 }
-                if op == "click" && q["via"] != "mouse" {
-                    if let Some(api) = &self.automation {
-                        if api.click(win, p, &check)? {
-                            return Ok(json!({"result":"dispatched","via":"ax"}));
-                        }
-                    }
-                    ensure!(q["via"] != "ax", "no_actionable_control");
-                }
-                check()?;
                 let h = hit(win, p)?;
                 let at = packed(local(h, p)?)?;
                 match op.as_str() {
                     "click" => {
-                        if edit(h) && q["via"] != "mouse" {
-                            // A real button-down can activate an Edit's parent.
-                            // Set only its insertion point, without SetFocus.
-                            let index = send_control(h, 0x00d7, 0, at)? & 0xffff; // EM_CHARFROMPOS
-                            ensure!(index != 0xffff, "invalid_insertion_point");
-                            check()?;
-                            send_control(h, 0x00b1, index, index as isize)?;
-                            via = "edit";
+                        let count = q.get("clickCount").map_or(Some(1), Value::as_u64);
+                        ensure!(matches!(count, Some(1 | 2)), "invalid_click_count");
+                        let double = count == Some(2);
+                        let baseline = focus(win)?;
+                        let native_edit = edit(h) || rich_edit(h);
+                        if !double && !native_edit && q["via"] != "mouse" {
+                            if let Some(api) = &self.automation {
+                                if api.click(win, p, &check)? {
+                                    return Ok(json!({"result":"dispatched","via":"ax"}));
+                                }
+                            }
+                        }
+                        check()?;
+                        ensure!(hit(win, p)? == h, "target_changed");
+                        if native_edit && q["via"] != "mouse" {
+                            if double || rich_edit(h) || q["via"] == "ax" {
+                                self.automation
+                                    .as_ref()
+                                    .context("uia_unavailable")?
+                                    .place_caret(h, p, double, &check)?;
+                                via = "ax";
+                            } else {
+                                ensure!(
+                                    send_control(h, WM_GETTEXTLENGTH, 0, 0)? < 0xffff,
+                                    "selection_out_of_range"
+                                );
+                                let index = send_control(h, 0x00d7, 0, at)? & 0xffff;
+                                ensure!(index != 0xffff, "invalid_insertion_point");
+                                check()?;
+                                send_control(h, 0x00b1, index, index as isize)?;
+                                via = "edit";
+                            }
                         } else {
-                            ensure!(q["via"] != "background", "no_actionable_control");
+                            ensure!(q["via"] != "ax", "no_actionable_control");
+                            if double {
+                                ensure!(
+                                    unsafe { GetClassLongW(h, GCL_STYLE) } & CS_DBLCLKS.0 != 0,
+                                    "double_click_unsupported"
+                                );
+                            }
+                            guard_down(q)?;
                             check()?;
                             post(win, h, WM_LBUTTONDOWN, 1, at)?;
                             post(win, h, WM_LBUTTONUP, 0, at).context("unknown")?;
+                            if double {
+                                guard_down(q).context("unknown")?;
+                                post(win, h, WM_LBUTTONDBLCLK, 1, at).context("unknown")?;
+                                post(win, h, WM_LBUTTONUP, 0, at).context("unknown")?;
+                            }
                         }
-                        self.keyboard = Some((win, h));
+                        self.keyboard = Some(Keyboard {
+                            win,
+                            target: h,
+                            baseline,
+                            tab_pending: false,
+                        });
                     }
-                    "move" => post(win, h, WM_MOUSEMOVE, 0, at)?,
+                    "move" => {
+                        check()?;
+                        post(win, h, WM_MOUSEMOVE, 0, at)?;
+                    }
                     _ => {
                         let delta = q["delta"].as_i64().context("invalid_scroll")?;
                         ensure!(
@@ -382,6 +577,7 @@ impl Hand {
                             "invalid_scroll"
                         );
                         if inside(win, unsafe { WindowFromPoint(p) }) {
+                            check()?;
                             post(
                                 win,
                                 h,
@@ -402,14 +598,24 @@ impl Hand {
             "key" | "type" => {
                 let h = self.key_target(win)?;
                 if op == "key" {
-                    key(win, h, q["key"].as_str().context("key_required")?)?;
+                    let name = q["key"].as_str().context("key_required")?;
+                    if name == "tab" {
+                        self.keyboard = Some(Keyboard {
+                            win,
+                            target: h,
+                            baseline: focus(win)?,
+                            tab_pending: true,
+                        });
+                    }
+                    key(win, h, name)?;
                     via = "key"
                 } else {
                     let text = q["text"].as_str().context("text_required")?;
                     ensure!(!text.is_empty(), "invalid_text");
                     for (n, ch) in text.encode_utf16().enumerate() {
                         if n % 32 == 0 {
-                            check()?
+                            check()?;
+                            ensure!(self.key_target(win)? == h, "keyboard_target_changed");
                         }
                         let result =
                             post(win, h, WM_CHAR, if ch == 10 { 13 } else { ch as usize }, 1);
@@ -439,11 +645,13 @@ impl Hand {
                 ensure!(ms.is_finite() && ms > 0., "invalid_duration");
                 let h = hit(win, start)?;
                 let mut at = packed(local(h, start)?)?;
+                guard_down(q)?;
+                check()?;
                 post(win, h, WM_LBUTTONDOWN, 1, at)?;
                 let clock = Instant::now();
                 let moving = (|| -> Result<()> {
                     loop {
-                        check()?;
+                        check_live()?;
                         ensure!(b == win.bounds()?, "geometry_changed");
                         let t = (clock.elapsed().as_secs_f64() * 1000. / ms).min(1.);
                         let f = t * t * (3. - 2. * t);
@@ -469,5 +677,35 @@ impl Hand {
             _ => bail!("unsupported_operation"),
         }
         Ok(json!({"via":via,"result":"dispatched"}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_mouse_fallback_is_available_unless_isolated() {
+        assert!(guard_down(&json!({})).is_ok());
+        assert!(guard_down(&json!({"via":"mouse"})).is_ok());
+        assert!(guard_down(&json!({"noMouseFallback":true})).is_err());
+    }
+
+    #[test]
+    fn tab_never_reuses_previous_target_or_unrelated_baseline() {
+        let mut cache = Keyboard {
+            win: Window { id: 1, pid: 1 },
+            target: hwnd(2),
+            baseline: HWND::default(),
+            tab_pending: false,
+        };
+        assert_eq!(cache.resolve(HWND::default()).unwrap(), hwnd(2));
+        assert_eq!(cache.resolve(hwnd(3)).unwrap(), hwnd(3));
+        cache.tab_pending = true;
+        assert!(cache.resolve(HWND::default()).is_err());
+        assert!(cache.resolve(hwnd(2)).is_err());
+        cache.baseline = hwnd(4);
+        assert!(cache.resolve(hwnd(4)).is_err());
+        assert_eq!(cache.resolve(hwnd(3)).unwrap(), hwnd(3));
     }
 }

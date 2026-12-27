@@ -548,14 +548,10 @@ impl Window {
                 }
             }
             Copy(i) => {
-                let text = self.view.turns[i]["flow"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                self.notice(if clipboard(self.hwnd, &text) {
+                let text = self.view.turns[i]["finalReply"].as_str().unwrap_or("");
+                self.notice(if text.is_empty() {
+                    "本轮还没有最终回复"
+                } else if clipboard(self.hwnd, text) {
                     "已复制回复"
                 } else {
                     "无法写入剪贴板"
@@ -635,10 +631,12 @@ impl Window {
             };
             info(&format!("语音通道     {audio_mode}"));
             info(&stream_desc);
-            info(&format!(
-                "多步蜂后     {}",
-                if v.hive { "自动接管 (>2 步)" } else { "已关闭" }
-            ));
+            if v.hive {
+                let after = gsh_local_engine::live::escalation_after();
+                info(&format!("多步蜂后     超过 {after} 次操作时接管"));
+            } else {
+                info("多步蜂后     已关闭");
+            }
             info(&format!(
                 "操作动画     {}",
                 if v.animations { "已开启（光标/翻页/卡片）" } else { "已关闭" }
@@ -676,7 +674,7 @@ impl Window {
                         .flatten()
                         .filter(|p| p["label"].is_string())
                         .count();
-                    info(&format!("本轮推理 {n} 次    ·    GSH 操作 {steps} 次"));
+                    info(&format!("本轮解码 {n} 段    ·    GSH 操作 {steps} 次"));
                 }
             }
             line();
@@ -700,7 +698,7 @@ impl Window {
         }
         if !v.turns.is_empty() {
             line();
-            info("新对话可切换模型和快速模式");
+            info("默认使用思考模式，新对话可切换快速模式");
         }
         let Rect(x, y, _, h) = v.input();
         let (left, top) = if stats { (v.w - 23, 55) } else { (x + 12, y + h - 55) };

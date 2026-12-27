@@ -137,7 +137,8 @@ export async function runHand(c,commands,signal,call,after){
       if(subscription){
         try{
           const event=await call({op:'next',subscription,since:0,waitMs:180})
-          observation=event.cursor>0?'pixels_changed':'timeout'
+          observation=Number.isSafeInteger(event.cursor)&&event.cursor>=0
+            ?(event.cursor>0?'pixels_changed':'pixels_unchanged'):'unavailable'
         }catch{observation='unavailable'}
       }
       if(!signal.aborted&&page===c.browser?.page){

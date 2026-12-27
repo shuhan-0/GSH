@@ -295,6 +295,9 @@ pub fn validate_steps(steps: &[Value], caps: IoCaps) -> Result<(), ProgramStepEr
             validate_read(step)?;
             continue;
         }
+        if obj.contains_key("ref") {
+            return Err(ProgramStepError::code("choose_ref_or_name"));
+        }
         if obj.contains_key("mode") || obj.contains_key("within") || obj.contains_key("limit") {
             return Err(ProgramStepError::code("read_fields_only"));
         }
@@ -424,7 +427,7 @@ pub fn unique_match<'a>(
             } else if op == "set" {
                 writable(role, caps) && has_ref
             } else {
-                has_ref
+                has_ref && (op != "press" || x["pressable"] != false)
             }
         })
         .collect();
@@ -459,23 +462,7 @@ pub fn unique_match<'a>(
     }
 
     if found.len() > 1 {
-        let matches = if input {
-            Some(
-                found
-                    .iter()
-                    .map(|m| {
-                        json!({
-                            "role": m["role"],
-                            "name": m["name"],
-                            "ref": m["ref"],
-                            "bounds": m["bounds"]
-                        })
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
+        let matches = Some(found.iter().map(|m| control_summary(m)).collect());
         return Err(ProgramStepError {
             code: "ambiguous_element".into(),
             matches,
@@ -483,6 +470,67 @@ pub fn unique_match<'a>(
         });
     }
     Ok(found.into_iter().next())
+}
+
+fn control_summary(item: &Value) -> Value {
+    let mut summary = Map::new();
+    for key in ["role", "name", "ref", "bounds", "enabled", "pressable", "checked", "selected"] {
+        if let Some(value) = item.get(key).filter(|v| !v.is_null()) {
+            summary.insert(key.into(), value.clone());
+        }
+    }
+    Value::Object(summary)
+}
+
+// Only offer another role for the same visible label. Never dispatch a suggestion.
+fn same_label_refs(items: &[Value], matched: &[Value], step: &Value, caps: IoCaps) -> Vec<Value> {
+    if !matches!(step["op"].as_str(), Some("press" | "set")) {
+        return Vec::new();
+    }
+    let labels: std::collections::HashSet<_> = matched.iter()
+        .filter(|m| m["ref"].as_str().is_none_or(str::is_empty))
+        .filter_map(|m| m["name"].as_str().map(clean_label))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if labels.is_empty() {
+        return Vec::new();
+    }
+    items.iter()
+        .filter(|item| item["ref"].as_str().is_some_and(|s| !s.is_empty()) && item["role"] != step["role"])
+        .filter(|item| step["op"] != "press" || item["pressable"] != false)
+        .filter(|item| step["op"] != "set" || writable(item["role"].as_str().unwrap_or(""), caps))
+        .filter(|item| item["name"].as_str().is_some_and(|n| labels.contains(&clean_label(n))))
+        .map(control_summary)
+        .collect()
+}
+
+// Suggestions come from the final scan and never participate in dispatch.
+fn nearby_controls(items: &[Value], step: &Value, caps: IoCaps) -> Vec<Value> {
+    let set = step["op"] == "set";
+    if !set && step["op"] != "press" {
+        return Vec::new();
+    }
+    let wanted = step["name"].as_str().or_else(|| step["contains"].as_str()).unwrap_or("");
+    let wanted = clean_label(wanted).to_lowercase();
+    let mut choices = Vec::new();
+    for item in items {
+        let role = item["role"].as_str().unwrap_or("");
+        if item["ref"].as_str().is_none_or(str::is_empty)
+            || (!set && item["pressable"] == false)
+            || (set && !writable(role, caps))
+            || step["role"].as_str().is_some_and(|r| r != role)
+        {
+            continue;
+        }
+        let name = clean_label(item["name"].as_str().unwrap_or("")).to_lowercase();
+        let similar = !name.is_empty() && !wanted.is_empty()
+            && (name.contains(&wanted) || wanted.contains(&name));
+        if set || similar {
+            choices.push((!similar, item));
+        }
+    }
+    choices.sort_by_key(|(fallback, _)| *fallback);
+    choices.into_iter().take(5).map(|(_, item)| control_summary(item)).collect()
 }
 
 fn satisfies(item: &Value, step: &Value) -> bool {
@@ -582,7 +630,10 @@ pub fn execute_program(
     let mut skipped = 0usize;
     let mut observations: Vec<Value> = Vec::new();
     let mut last_action_id: Option<String> = None;
+    let mut single_receipt = None;
+    let mut foreground_changed = false;
     let mut pending_partial: Option<Value> = None;
+    let mut candidates = Vec::new();
 
     let run_res: Result<(), ProgramStepError> = (|| {
         for _ in 0..repeat {
@@ -590,6 +641,7 @@ pub fn execute_program(
                 if cancel.load(Ordering::Relaxed) {
                     return Err(ProgramStepError::code("aborted"));
                 }
+                candidates.clear();
                 let sop = step["op"].as_str().unwrap_or("");
                 if sop == "read" {
                     let ms = step["ms"].as_u64().unwrap_or(0);
@@ -643,13 +695,20 @@ pub fn execute_program(
                                 })
                                 .cloned()
                         } else {
-                            unique_match(&items, step, caps)?.cloned()
+                            unique_match(&items, step, caps).inspect_err(|err| {
+                                if let Some(matches) = &err.matches {
+                                    candidates = same_label_refs(&items, matches, step, caps);
+                                }
+                            })?.cloned()
                         };
                         if cancel.load(Ordering::Relaxed) {
                             return Err(ProgramStepError::code("aborted"));
                         }
                         let ready = settled.check(cur.as_ref());
                         matched = cur;
+                        if matched.is_none() && (!waiting || Instant::now() >= until) {
+                            candidates = nearby_controls(&items, step, caps);
+                        }
                         if sop == "reveal" && matched.is_none() && !dispatched {
                             let r = io.reveal(step, cancel)?;
                             pending_partial = Some(r.raw.clone());
@@ -674,6 +733,9 @@ pub fn execute_program(
                         } else if (ready && matched.as_ref().is_some_and(|m| satisfies(m, step)))
                             || (!waiting && !dispatched)
                         {
+                            if let Some(m) = matched.as_ref().filter(|m| m["ref"].as_str().is_none_or(str::is_empty)) {
+                                candidates = same_label_refs(&items, std::slice::from_ref(m), step, caps);
+                            }
                             break;
                         }
                         if Instant::now() >= until {
@@ -711,11 +773,25 @@ pub fn execute_program(
                         pending_out = Some(io.center(&m, cancel)?);
                     } else if sop == "set" {
                         let txt = step["text"].as_str().unwrap_or("");
-                        pending_out = Some(io.set(&m, txt, cancel)?);
+                        let mut outcome = io.set(&m, txt, cancel)?;
+                        if outcome.raw["valueMatched"] == false {
+                            outcome.raw["actionID"] = json!(outcome.action_id);
+                            outcome.raw["sent"] = json!(true);
+                            outcome.raw["ok"] = json!(false);
+                            outcome.raw["error"] = json!("value_mismatch");
+                            return Err(ProgramStepError {
+                                code: "value_mismatch".into(), matches: None, partial: Some(outcome.raw),
+                            });
+                        }
+                        pending_out = Some(outcome);
                     }
-                    if let Some(ref p) = pending_out {
-                        if let Some(ref aid) = p.action_id {
-                            last_action_id = Some(aid.clone());
+                    if let Some(p) = pending_out {
+                        foreground_changed |= p.raw["foregroundChanged"] == true;
+                        if p.action_id.is_some() {
+                            last_action_id = p.action_id;
+                        }
+                        if steps.len() == 1 && repeat == 1 {
+                            single_receipt = Some(p.raw);
                         }
                     }
                     pending_partial = None;
@@ -729,21 +805,50 @@ pub fn execute_program(
     match run_res {
         Ok(()) => {
             let mut out = json!({ "ok": true, "done": done, "skipped": skipped });
+            if foreground_changed { out["foregroundChanged"] = json!(true); }
+            // An action receipt describes one dispatch, never a batch or repeat.
+            if let Some(receipt) = single_receipt {
+                for key in ["result", "observation", "via", "documentScroll", "valueMatched"] {
+                    if let Some(value) = receipt.get(key) {
+                        out[key] = value.clone();
+                    }
+                }
+                if let Some(id) = last_action_id {
+                    out["actionID"] = json!(id);
+                }
+            }
             if !observations.is_empty() {
                 out["observations"] = Value::Array(observations);
             }
             out
         }
         Err(e) => {
+            let failed_index = (done + skipped) % steps.len();
             let mut out = json!({
                 "ok": false,
                 "done": done,
                 "skipped": skipped,
-                "step": (done + skipped) % steps.len() + 1,
+                "step": failed_index + 1,
                 "error": e.code,
             });
+            if e.code == "element_timeout" {
+                let failed = &steps[failed_index];
+                let wait_ms = failed["ms"].as_u64().unwrap_or(3000);
+                let stable_ms = failed["stableMs"].as_u64().unwrap_or_else(|| {
+                    if failed["op"].as_str() == Some("check") {
+                        (wait_ms / 4).min(240)
+                    } else {
+                        0
+                    }
+                });
+                out["waitMs"] = json!(wait_ms);
+                out["stableMs"] = json!(stable_ms);
+            }
             if let Some(matches) = e.matches {
                 out["matches"] = Value::Array(matches);
+            }
+            if !candidates.is_empty() && matches!(e.code.as_str(), "ambiguous_element" | "element_missing" | "element_timeout" | "element_not_actionable") {
+                out["candidates"] = Value::Array(candidates);
             }
             if !observations.is_empty() {
                 out["observations"] = Value::Array(observations);
@@ -752,8 +857,16 @@ pub fn execute_program(
                 out["lastActionID"] = json!(aid);
             }
             if let Some(part) = e.partial.or(pending_partial) {
+                if part["sent"] == true || part["result"] == "dispatched" || part["result"] == "verified" {
+                    for key in ["actionID", "result", "via", "observation", "valueMatched", "foregroundChanged"] {
+                        if let Some(value) = part.get(key) { out[key] = value.clone(); }
+                    }
+                    out["sent"] = json!(true);
+                    if let Some(id) = part.get("actionID") { out["lastActionID"] = id.clone(); }
+                }
                 out["partial"] = part;
             }
+            if foreground_changed { out["foregroundChanged"] = json!(true); }
             out
         }
     }

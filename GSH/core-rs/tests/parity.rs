@@ -239,7 +239,7 @@ fn screen_uses_png_pixels_positive_down_dy_drag_and_literal_text() {
                 .unwrap()
         })
         .collect();
-    assert_eq!(seq, vec!["click", "ctrl+a", "22 419", "enter", "wait"]);
+    assert_eq!(seq, vec!["click", if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" }, "22 419", "enter", "wait"]);
 
     assert!(screen_steps(&json!({}), Some(&frame)).unwrap().view_only);
 
@@ -447,6 +447,10 @@ fn browser_url_and_source_rect_to_image_pixels_edge_cases() {
 
 #[test]
 fn normalize_call_unifies_single_step_gsh_and_role_aliases() {
+    for action in ["find", "elements"] {
+        let args = json!({"action":action,"query":"Open","feedback":"context"});
+        assert_eq!(normalize_call("vision", &args).unwrap_err().code, "invalid_feedback");
+    }
     let action = json!({ "op": "set", "role": "AXTextField", "name": "Query", "text": "example" });
     let mut with_fb = action.clone();
     with_fb["feedback"] = json!("both");
@@ -482,6 +486,29 @@ fn normalize_call_unifies_single_step_gsh_and_role_aliases() {
     assert_eq!(normalize_call("vision", &page_full).unwrap(), page);
     let wait = json!({ "action": "browser", "timeoutMs": 2300, "until": [{ "role": "AXLink", "name": "Docs" }] });
     assert_eq!(normalize_call("vision", &wait).unwrap(), wait);
+}
+
+#[test]
+fn direct_client_audio_requires_opt_in_before_connection() {
+    let client = gsh_core::client::GshClient::new(Default::default());
+    let err = client.call("vision", json!({"action":"audio","enable":true}), &AtomicBool::new(false)).err().unwrap();
+    assert_eq!(err.code, "audio_disabled");
+}
+
+#[test]
+fn page_press_error_still_releases_without_replaying() {
+    for (input, down, up) in [
+        (json!({"op":"click","clickCount":2}), "mousePressed", "mouseReleased"),
+        (json!({"op":"key","key":"enter"}), "keyDown", "keyUp"),
+    ] {
+        let mut events = Vec::new();
+        let err = page_input(|_, event| {
+            events.push(event["type"].clone());
+            Err(gsh_core::screen::CoreError::new("aborted"))
+        }, &input, Some((3., 7.))).unwrap_err();
+        assert_eq!(err.code, "aborted");
+        assert_eq!(events, [down, up]);
+    }
 }
 
 #[test]
@@ -548,6 +575,7 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
     struct MockIo {
         checked: bool,
         presses: usize,
+        scans: usize,
         text: String,
     }
     impl ProgramIo for MockIo {
@@ -555,7 +583,13 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
             IoCaps::default()
         }
         fn elements(&mut self, _cancel: &AtomicBool) -> Result<Vec<Value>, ProgramStepError> {
+            self.scans += 1;
             Ok(vec![
+                json!({"role":"AXStaticText","name":"Open A","bounds":[10,130,40,20]}),
+                json!({"role":"AXStaticText","name":"Open B","bounds":[10,160,40,20]}),
+                json!({"role":"AXLink","name":"Open A","ref":"a","bounds":[10,130,40,20]}),
+                json!({"role":"AXLink","name":"Open A","ref":"a2","bounds":[80,130,40,20]}),
+                json!({"role":"AXLink","name":"Open All","ref":"other"}),
                 json!({ "role": "AXTextField", "name": "Input", "ref": "f1", "bounds": [10, 10, 100, 20] }),
                 json!({ "role": "AXCheckBox", "name": "Opt", "ref": "c1", "checked": self.checked, "bounds": [10, 40, 100, 20] }),
                 json!({ "role": "AXButton", "name": "Cell 530", "ref": "b0", "bounds": [10, 70, 40, 20] }),
@@ -564,6 +598,9 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
             ])
         }
         fn press(&mut self, item: &Value, _cancel: &AtomicBool) -> Result<ActionOutcome, ProgramStepError> {
+            if item.get("ref").is_none() {
+                return Err(ProgramStepError::code("element_not_actionable"));
+            }
             self.presses += 1;
             if item["ref"] == json!("c1") {
                 self.checked = !self.checked;
@@ -575,9 +612,18 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
         }
         fn set(&mut self, _item: &Value, text: &str, _cancel: &AtomicBool) -> Result<ActionOutcome, ProgramStepError> {
             self.text = text.to_string();
+            if text == "truncated" {
+                return Ok(ActionOutcome {
+                    action_id: Some("write".into()),
+                    raw: json!({"ok":true,"result":"dispatched","valueMatched":false}),
+                });
+            }
             Ok(ActionOutcome {
                 action_id: Some("a2".into()),
-                raw: json!({ "ok": true, "result": "verified" }),
+                raw: json!({
+                    "ok": true, "result": "sent", "observation": {"changed": false},
+                    "via": "background", "documentScroll": {"dy": 0}, "foregroundChanged": true
+                }),
             })
         }
         fn reveal(&mut self, _step: &Value, _cancel: &AtomicBool) -> Result<ActionOutcome, ProgramStepError> {
@@ -589,7 +635,7 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
     }
 
     let cancel = AtomicBool::new(false);
-    let mut io = MockIo { checked: false, presses: 0, text: String::new() };
+    let mut io = MockIo { checked: false, presses: 0, scans: 0, text: String::new() };
     let res = execute_program(
         &json!({
             "op": "run",
@@ -605,6 +651,9 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
     );
     assert_eq!(res["ok"], json!(true));
     assert_eq!(res["done"], json!(3));
+    assert_eq!(res["foregroundChanged"], true);
+    assert!(res.get("result").is_none());
+    assert!(res.get("observation").is_none());
     assert_eq!(res["skipped"], json!(1));
     assert_eq!(io.presses, 1);
     assert_eq!(res["observations"], json!([{ "as": "receipt", "role": "AXStaticText", "name": "DONE ok-123" }]));
@@ -617,6 +666,80 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
     assert_eq!(amb["error"], json!("ambiguous_element"));
     assert_eq!(amb["done"], json!(0));
     assert_eq!(amb["matches"].as_array().unwrap().len(), 2);
+    let missing = execute_program(
+        &json!({"op":"run","steps":[{"op":"set","name":"Search","text":"do not type"}]}),
+        &mut io, &cancel,
+    );
+    assert_eq!(missing["error"], "element_missing");
+    assert_eq!(missing["candidates"], json!([{"role":"AXTextField","name":"Input","ref":"f1","bounds":[10,10,100,20]}]));
+    assert_eq!(io.text, "ok-123");
+    let timed_out = execute_program(
+        &json!({"op":"run","steps":[{"op":"press","name":"Search","ms":1}]}),
+        &mut io, &cancel,
+    );
+    assert_eq!(timed_out["error"], "element_timeout");
+    assert_eq!(timed_out["waitMs"], 1);
+    assert_eq!(timed_out["stableMs"], 0);
+    let similar = execute_program(
+        &json!({"op":"run","steps":[{"op":"press","name":"cell 53"}]}),
+        &mut io, &cancel,
+    );
+    assert_eq!(similar["candidates"][0]["ref"], "b0");
+    for (query, error) in [
+        (json!({"contains":"Open"}), "ambiguous_element"),
+        (json!({"name":"Open A"}), "element_not_actionable"),
+    ] {
+        let mut step = query;
+        step["op"] = json!("press");
+        step["role"] = json!("AXStaticText");
+        let scans = io.scans;
+        let out = execute_program(&json!({"op":"run","steps":[step]}), &mut io, &cancel);
+        assert_eq!(out["error"], error);
+        assert_eq!(io.scans, scans + 1);
+        assert_eq!(out["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(out["candidates"][0]["ref"], "a");
+        assert_eq!(out["candidates"][1]["ref"], "a2");
+        assert_eq!(out["candidates"][1]["bounds"], json!([80,130,40,20]));
+    }
+    let conflicting = execute_program(
+        &json!({"op":"run","steps":[{"op":"press","name":"Cell 530","ref":"b1"}]}),
+        &mut io, &cancel,
+    );
+    assert_eq!(conflicting["error"], "choose_ref_or_name");
+    assert_eq!(io.presses, 1);
+    let mut request = json!({"op":"run","steps":[{"op":"set","name":"Input","text":"abc"}]});
+    let single = execute_program(&request, &mut io, &cancel);
+    assert_eq!(single["done"], 1);
+    assert_eq!(single["foregroundChanged"], true);
+    assert_eq!(single["actionID"], "a2");
+    assert_eq!(single["result"], "sent");
+    assert_eq!(single["observation"], json!({"changed":false}));
+    assert_eq!(single["via"], "background");
+    assert_eq!(single["documentScroll"], json!({"dy":0}));
+    request["repeat"] = json!(2);
+    let repeated = execute_program(&request, &mut io, &cancel);
+    assert_eq!(repeated["done"], 2);
+    assert!(repeated.get("result").is_none());
+    let partial = execute_program(
+        &json!({"op":"run","steps":[request["steps"][0], {"op":"press","name":"Missing"}]}),
+        &mut io, &cancel,
+    );
+    assert_eq!(partial["done"], 1);
+    assert_eq!(partial["foregroundChanged"], true);
+    assert_eq!(partial["error"], "element_missing");
+    let set = json!({"op":"set","name":"Input","text":"truncated"});
+    for steps in [json!([set]), json!([set, {"op":"press","name":"Cell 530"}])] {
+        let scans = io.scans;
+        let failure = execute_program(&json!({"op":"run","steps":steps}), &mut io, &cancel);
+        assert_eq!(failure["error"], "value_mismatch");
+        assert_eq!(failure["actionID"], "write");
+        assert_eq!(failure["partial"]["result"], "dispatched");
+        assert_eq!(failure["valueMatched"], false);
+        assert_eq!(failure["sent"], true);
+        assert_eq!(failure["done"], 0);
+        assert_eq!(io.presses, 1);
+        assert_eq!(io.scans, scans + 1);
+    }
 }
 
 #[test]

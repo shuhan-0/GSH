@@ -138,9 +138,10 @@ pub fn make_screen_tool(page_input: bool, windows: bool) -> Value {
     }
     let mut via = vec!["window"];
     if page_input { via.push("page"); }
-    if windows { via.extend(["system", "ax", "mouse"]); }
+    if windows || cfg!(target_os = "macos") { via.push("system"); }
+    if windows { via.extend(["ax", "mouse"]); }
     props.insert("via".into(), json!({"type":"string","enum":via,
-        "description":"actions default to window or temporary browser page. system explicitly uses physical foreground input for one authorized window. Legacy x,y accepts ax or mouse on Windows."}));
+        "description":"Omit via for actions. Temporary browser uses page. Supported native windows use the real system mouse and keyboard on the exact foreground window, otherwise window events. Held input keeps its route. Legacy x,y accepts ax or mouse on Windows."}));
     props.insert("actions".into(), json!({
         "type":"array","minItems":1,"maxItems":256,
         "description":"Ordered input events. Move to PNG x,y before clicking. moveBy uses signed raw deltas. scroll positive right/down. chord uses keys. wait/hover use ms. Held keys/buttons persist until up, releaseAll or disconnect. state reports capabilities. Do not mix with legacy input fields.",

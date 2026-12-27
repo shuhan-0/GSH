@@ -1,6 +1,6 @@
 # GSH · 图形 Shell
 
-GSH 让模型在后台观察指定窗口、发送操作并读取结果。本地 MCP 可独立于 DSH 运行。两个平台都提供 `vision`、`screen` 和 `gsh`，Windows 还提供第四个工具 `annotate`。macOS 使用 ScreenCaptureKit 和 Metal，Windows 使用纯 Rust 原生程序（Windows Graphics Capture、D3D11、UI Automation）。
+GSH 让模型观察指定窗口、发送键鼠操作并读取结果。本地 MCP 可独立于 DSH 运行。两个平台都提供 `vision`、`screen` 和 `gsh`，Windows 还提供第四个工具 `annotate`。macOS 使用 ScreenCaptureKit 和 Metal，Windows 使用纯 Rust 原生程序（Windows Graphics Capture、D3D11、UI Automation）。
 
 开发者可参阅 [GSH 架构原则与设计决策](GSH/Docs/Architecture.zh-CN.md)，了解当前实现、目标设计和待验证的问题。
 
@@ -19,7 +19,7 @@ GSH 让模型在后台观察指定窗口、发送操作并读取结果。本地 
 
 普通 MCP 客户端可以用 `feedback:"context"` 获取精简控件，用 `until` 在本机等到多个条件之一成立。完整观察暂存在当前连接（保留最近 64 个快照），需要时用 `vision recall` 取回。可通过 MCP 初始化返回的 `serverInfo.version` 核对实际版本。
 
-操作窗口会把窗口内容交给当前模型。Windows 默认关闭系统音频，只有用户以 `--allow-audio` 启动 MCP 后，模型才可请求采集整个系统的播放声音，包括其他应用。用完调用 `vision {"action":"disconnect"}`。Windows 普通模式优先后台操作，应用自行进入前台时仍继续向绑定窗口发送输入。回执中的 `foregroundChanged:true` 表示观察到了这一变化。隔离浏览器仍要求目标留在后台。
+操作窗口会把窗口内容交给当前模型。Windows 默认关闭系统音频，只有用户以 `--allow-audio` 启动 MCP 后，模型才可请求采集整个系统的播放声音，包括其他应用。用完调用 `vision {"action":"disconnect"}`。`screen.actions` 省略 `via` 时由 Core 选路。支持系统输入的普通单窗处于前台时会使用真实键鼠，后台采用定向窗口事件。需要固定后台路径可指定 `via:"window"`。临时浏览器有网页通道时默认使用 `page`，隔离模式仍要求目标留在后台。
 
 ## Windows 构建与 MCP
 

@@ -1,9 +1,11 @@
 //! Isolated X-ASR + SenseVoiceSmall voice path.
 //!
 //! This module is intentionally separate from the existing voice path. It is
-//! enabled only when `GSH_VOICE_LAB=1` and talks to locally configured HTTP
-//! endpoints. The main model never receives audio from this path. It receives
-//! a final transcript plus explicitly marked, low-confidence acoustic hints.
+//! enabled only when `GSH_VOICE_LAB=1`. X-ASR can use its existing HTTP or
+//! WebSocket endpoints, while SenseVoiceSmall can use either HTTP or the local
+//! FunASR GGUF runtime. The main model never receives audio from this path. It
+//! receives a final transcript plus explicitly marked, low-confidence acoustic
+//! hints.
 
 use crate::job::{assign_opt, JobGroup};
 use base64::Engine;
@@ -45,6 +47,19 @@ struct StreamEndpoint {
     key: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct SenseVoiceRuntime {
+    exe: PathBuf,
+    model: PathBuf,
+    vad: Option<PathBuf>,
+    backend: String,
+}
+
+enum VoiceBackend {
+    Http(Endpoint),
+    Local(SenseVoiceRuntime),
+}
+
 fn first_env(names: &[&str]) -> Option<String> {
     names.iter().find_map(|name| {
         env::var(name)
@@ -76,6 +91,46 @@ fn sensevoice_endpoint() -> Option<Endpoint> {
         &["GSH_VOICE_LAB_SENSEVOICE_MODEL", "GSH_SENSEVOICE_MODEL"],
         &["GSH_VOICE_LAB_SENSEVOICE_KEY", "GSH_SENSEVOICE_KEY"],
     )
+}
+
+fn sensevoice_runtime() -> Option<SenseVoiceRuntime> {
+    let home = first_env(&["GSH_VOICE_LAB_HOME", "GSH_VOICE_HOME"]).map(PathBuf::from);
+    let exe = first_env(&["GSH_VOICE_LAB_SENSEVOICE_EXE", "GSH_SENSEVOICE_EXE"])
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.as_ref().map(|root| {
+                root.join("runtime").join(if cfg!(windows) {
+                    "llama-funasr-sensevoice.exe"
+                } else {
+                    "llama-funasr-sensevoice"
+                })
+            })
+        })?;
+    let model = first_env(&[
+        "GSH_VOICE_LAB_SENSEVOICE_MODEL_PATH",
+        "GSH_SENSEVOICE_MODEL_PATH",
+    ])
+    .map(PathBuf::from)
+    .or_else(|| {
+        home.as_ref().map(|root| {
+            root.join("sensevoice-small-gguf")
+                .join("sensevoice-small-q8.gguf")
+        })
+    })?;
+    // The microphone already provides one bounded utterance. Segmentation is opt-in.
+    let vad = first_env(&[
+        "GSH_VOICE_LAB_SENSEVOICE_VAD_PATH",
+        "GSH_SENSEVOICE_VAD_PATH",
+    ])
+    .map(PathBuf::from);
+    let backend = first_env(&["GSH_VOICE_LAB_SENSEVOICE_BACKEND", "GSH_SENSEVOICE_BACKEND"])
+        .unwrap_or_else(|| "cpu".into());
+    Some(SenseVoiceRuntime {
+        exe,
+        model,
+        vad,
+        backend,
+    })
 }
 
 fn xasr_stream_endpoint() -> Option<StreamEndpoint> {
@@ -336,10 +391,15 @@ fn stream_event(payload: &[u8]) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|_| json!({ "text": text }))
 }
 
-fn stream_event_is_final(value: &Value) -> bool {
+pub(crate) fn stream_event_is_final(value: &Value) -> bool {
     value["type"].as_str() == Some("final")
         || value["final"].as_bool() == Some(true)
         || value["isFinal"].as_bool() == Some(true)
+        || value["is_final"].as_bool() == Some(true)
+}
+
+fn final_transcript(value: &Value) -> bool {
+    stream_event_is_final(value) && response_text(value).is_some_and(|s| !s.trim().is_empty())
 }
 
 fn run_xasr_stream(
@@ -359,7 +419,7 @@ fn run_xasr_stream(
     send_ws_frame(&mut socket, 0x1, start.to_string().as_bytes())
         .map_err(|err| format!("无法发送 X-ASR 流式开始消息：{err}"))?;
 
-    let mut latest: Option<Value> = None;
+    let mut latest_final: Option<Value> = None;
     let mut ended = false;
     let mut final_seen = false;
     let mut end_deadline = None;
@@ -386,8 +446,8 @@ fn run_xasr_stream(
         match read_ws_frame(&mut socket) {
             Ok(Some((0x1, payload))) => {
                 let event = stream_event(&payload);
-                if event["text"].is_string() || event["transcript"].is_string() {
-                    latest = Some(event.clone());
+                if final_transcript(&event) {
+                    latest_final = Some(event.clone());
                 }
                 final_seen |= stream_event_is_final(&event);
                 on_event(event);
@@ -406,7 +466,7 @@ fn run_xasr_stream(
         }
     }
     let _ = send_ws_frame(&mut socket, 0x8, &[]);
-    latest.ok_or_else(|| "X-ASR 流式服务没有返回转写".to_string())
+    latest_final.ok_or_else(|| "X-ASR 流式服务没有返回完整转写".to_string())
 }
 
 pub fn start_xasr_stream(
@@ -451,60 +511,107 @@ fn run_curl(
     if let Some(key) = endpoint.key.as_deref() {
         cmd.arg("-H").arg(format!("Authorization: Bearer {key}"));
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    let body = run_voice_command(cmd, "语音 HTTP 请求", 25, cancel, job)?;
+    Ok(serde_json::from_str(&body).unwrap_or_else(|_| json!({ "text": body })))
+}
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("无法启动语音旁路 HTTP 客户端，请确认 curl 可用：{err}"))?;
-    assign_opt(job, &child);
-
-    let deadline = Instant::now() + Duration::from_secs(25);
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("aborted".into());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
-                if let Some(mut pipe) = child.stdout.take() {
-                    let _ = pipe.read_to_end(&mut stdout);
-                }
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_end(&mut stderr);
-                }
-                let body = String::from_utf8_lossy(&stdout).trim().to_string();
-                if !status.success() {
-                    let err = String::from_utf8_lossy(&stderr).trim().to_string();
-                    let detail = if err.is_empty() { body } else { err };
-                    return Err(if detail.is_empty() {
-                        format!("voice endpoint failed with status {status}")
-                    } else {
-                        detail.chars().take(400).collect()
-                    });
-                }
-                if body.is_empty() {
-                    return Err("voice endpoint returned an empty response".into());
-                }
-                return serde_json::from_str(&body)
-                    .or_else(|_| Ok(json!({ "text": body })))
-                    .map_err(|err: serde_json::Error| err.to_string());
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("voice endpoint timeout".into());
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => return Err(err.to_string()),
+fn run_local_sensevoice(
+    runtime: &SenseVoiceRuntime,
+    wav: &Path,
+    cancel: &AtomicBool,
+    job: Option<&JobGroup>,
+) -> Result<Value, String> {
+    for file in [&runtime.exe, &runtime.model]
+        .into_iter()
+        .chain(runtime.vad.iter())
+    {
+        if !file.is_file() {
+            return Err(format!(
+                "缺少 SenseVoice 文件 {}，请检查路径或运行 install-sensevoice.ps1",
+                file.display()
+            ));
         }
     }
+    let mut cmd = Command::new(&runtime.exe);
+    cmd.arg("-m")
+        .arg(&runtime.model)
+        .arg("-a")
+        .arg(wav)
+        .arg("--keep-tags")
+        .arg("--backend")
+        .arg(&runtime.backend);
+    if let Some(vad) = &runtime.vad {
+        cmd.arg("--vad").arg(vad);
+    }
+    let text = run_voice_command(cmd, "本地 SenseVoiceSmall", 60, cancel, job)?;
+    Ok(json!({ "text": text }))
+}
+
+fn read_pipe(mut reader: impl Read) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+}
+
+fn run_voice_command(
+    mut cmd: Command,
+    name: &str,
+    timeout_secs: u64,
+    cancel: &AtomicBool,
+    job: Option<&JobGroup>,
+) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("aborted".into());
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("无法启动{name}：{err}"))?;
+    assign_opt(job, &child);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let out = child.stdout.take().unwrap();
+    let err = child.stderr.take().unwrap();
+    thread::scope(|scope| {
+        // Vulkan logs and HTTP responses can fill their pipes before the process exits.
+        let stdout = scope.spawn(move || read_pipe(out));
+        let stderr = scope.spawn(move || read_pipe(err));
+        let status = loop {
+            let failure = if cancel.load(Ordering::Relaxed) {
+                "aborted".into()
+            } else if Instant::now() >= deadline {
+                format!("{name}超时")
+            } else {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => {
+                        thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    Err(err) => format!("{name}执行失败：{err}"),
+                }
+            };
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(failure);
+        };
+        let body = stdout.join().map_err(|_| format!("{name}读取输出失败"))??;
+        let log = stderr.join().map_err(|_| format!("{name}读取日志失败"))??;
+        if !status.success() {
+            let detail = if log.is_empty() { body } else { log };
+            let tail = detail.char_indices().rev().nth(599).map_or(0, |(i, _)| i);
+            return Err(format!("{name}失败 ({status}) {}", &detail[tail..]));
+        }
+        if body.is_empty() {
+            return Err(format!("{name}未返回内容"));
+        }
+        Ok(body)
+    })
 }
 
 fn path_value<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
@@ -622,37 +729,45 @@ fn normalized_text(value: Option<&Value>) -> String {
         .to_lowercase()
 }
 
-fn endpoint_result(
+fn run_backend(
     name: &str,
-    endpoint: Option<&Endpoint>,
-    result: Result<(Value, u64), String>,
+    backend: Option<&VoiceBackend>,
+    path: &Path,
+    cancel: &AtomicBool,
+    job: Option<&JobGroup>,
 ) -> Value {
-    match (endpoint, result) {
-        (None, _) => json!({ "name": name, "status": "disabled" }),
-        (Some(_), Ok((raw, elapsed_ms))) => ok_endpoint_result(name, raw, elapsed_ms),
-        (Some(_), Err(error)) => json!({
+    let start = Instant::now();
+    let (transport, result) = match backend {
+        None => return json!({ "name": name, "status": "disabled" }),
+        Some(VoiceBackend::Http(endpoint)) => ("http", run_curl(endpoint, path, cancel, job)),
+        Some(VoiceBackend::Local(runtime)) => {
+            ("local", run_local_sensevoice(runtime, path, cancel, job))
+        }
+    };
+    match result {
+        Ok(raw) => ok_endpoint_result(name, transport, raw, start.elapsed().as_millis() as u64),
+        Err(error) => json!({
             "name": name,
+            "transport": transport,
             "status": if error == "aborted" { "aborted" } else { "error" },
             "error": error,
         }),
     }
 }
 
-fn ok_endpoint_result(name: &str, raw: Value, elapsed_ms: u64) -> Value {
-    let summary = response_summary(&raw);
+fn ok_endpoint_result(name: &str, transport: &str, raw: Value, elapsed_ms: u64) -> Value {
     json!({
         "name": name,
+        "transport": transport,
         "status": "ok",
         "elapsedMs": elapsed_ms,
-        "streamed": elapsed_ms == 0,
-        "summary": summary,
+        "streamed": transport == "websocket",
+        "summary": response_summary(&raw),
     })
 }
 
 /// Run the isolated voice path and return a compact structured observation.
-/// At least one endpoint must be configured. A failed secondary endpoint is
-/// retained as an error in the result while a successful primary transcript can
-/// still continue to the main model.
+/// Keep errors from one recognizer visible when the other provides a transcript.
 pub fn analyze(wav: &[u8], cancel: &AtomicBool, job: Option<&JobGroup>) -> Result<Value, String> {
     analyze_with_stream(wav, cancel, job, None)
 }
@@ -666,69 +781,49 @@ pub fn analyze_with_stream(
     if wav.len() <= 44 {
         return Err("empty_audio".into());
     }
-    let xasr = xasr_endpoint();
-    let sensevoice = sensevoice_endpoint();
+    // A stream's last event may be a partial. Only an explicit final marker is
+    // allowed to become the primary transcript. The local SenseVoice result
+    // remains the fallback when the stream ended without a final event.
+    let streamed_xasr = streamed_xasr.filter(final_transcript);
+    let xasr = xasr_endpoint().map(VoiceBackend::Http);
+    let sensevoice = sensevoice_endpoint()
+        .map(VoiceBackend::Http)
+        .or_else(|| sensevoice_runtime().map(VoiceBackend::Local));
     if streamed_xasr.is_none() && xasr.is_none() && sensevoice.is_none() {
         return Err(
-            "voice_lab_endpoints_missing: set GSH_VOICE_LAB_XASR_URL and GSH_VOICE_LAB_SENSEVOICE_URL"
-                .into(),
+            "请运行 install-sensevoice.ps1 并使用 GSH-VoiceLab.cmd 启动，或配置语音端点".into(),
         );
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("aborted".into());
     }
 
     let path = temp_wav();
-    fs::write(&path, wav).map_err(|err| err.to_string())?;
-    let results = thread::scope(|scope| {
-        let asr_thread = scope.spawn(|| {
-            if streamed_xasr.is_some() {
-                None
-            } else {
-                xasr.as_ref().map(|endpoint| {
-                    let start = Instant::now();
-                    run_curl(endpoint, &path, cancel, job).map(|value| {
-                        (
-                            value,
-                            start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                        )
-                    })
-                })
-            }
+    if let Err(err) = fs::write(&path, wav) {
+        remove_temp(&path);
+        return Err(err.to_string());
+    }
+    let (asr_result, sense_result) = thread::scope(|scope| {
+        let asr_thread = scope.spawn(|| match streamed_xasr {
+            Some(raw) => ok_endpoint_result("x-asr", "websocket", raw, 0),
+            None => run_backend("x-asr", xasr.as_ref(), &path, cancel, job),
         });
-        let sense_thread = scope.spawn(|| {
-            sensevoice.as_ref().map(|endpoint| {
-                let start = Instant::now();
-                run_curl(endpoint, &path, cancel, job).map(|value| {
-                    (
-                        value,
-                        start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                    )
-                })
-            })
-        });
+        let sense_thread = scope
+            .spawn(|| run_backend("sensevoice-small", sensevoice.as_ref(), &path, cancel, job));
         (
-            asr_thread
-                .join()
-                .unwrap_or_else(|_| Some(Err("X-ASR worker panicked".into()))),
-            sense_thread
-                .join()
-                .unwrap_or_else(|_| Some(Err("SenseVoiceSmall worker panicked".into()))),
+            asr_thread.join().unwrap_or_else(|_| json!({
+                "name": "x-asr", "status": "error", "error": "X-ASR worker panicked"
+            })),
+            sense_thread.join().unwrap_or_else(|_| json!({
+                "name": "sensevoice-small", "status": "error", "error": "SenseVoiceSmall worker panicked"
+            })),
         )
     });
     remove_temp(&path);
+    if cancel.load(Ordering::Relaxed) {
+        return Err("aborted".into());
+    }
 
-    let asr_result = if let Some(streamed) = streamed_xasr {
-        ok_endpoint_result("x-asr", streamed, 0)
-    } else {
-        endpoint_result(
-            "x-asr",
-            xasr.as_ref(),
-            results.0.unwrap_or_else(|| Err("disabled".into())),
-        )
-    };
-    let sense_result = endpoint_result(
-        "sensevoice-small",
-        sensevoice.as_ref(),
-        results.1.unwrap_or_else(|| Err("disabled".into())),
-    );
     let asr_text = asr_result["summary"]["text"].as_str().unwrap_or("").trim();
     let sense_text = sense_result["summary"]["text"]
         .as_str()
@@ -754,8 +849,16 @@ pub fn analyze_with_stream(
         && !sense_text.is_empty()
         && normalized_text(asr_result.get("summary"))
             != normalized_text(sense_result.get("summary"));
+    let backend = match (
+        asr_result["status"].as_str(),
+        sense_result["status"].as_str(),
+    ) {
+        (Some("disabled"), _) => "sensevoice-small",
+        (_, Some("disabled")) => "x-asr",
+        _ => "x-asr+sensevoice-small",
+    };
     Ok(json!({
-        "backend": "x-asr+sensevoice-small",
+        "backend": backend,
         "transcript": transcript,
         "conflict": conflict,
         "asr": asr_result,
@@ -766,6 +869,14 @@ pub fn analyze_with_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_or_empty_final_cannot_supply_an_instruction() {
+        assert!(!final_transcript(&json!({"type":"partial","text":"选择"})));
+        assert!(!final_transcript(&json!({"text":"选择"})));
+        assert!(!final_transcript(&json!({"type":"final","text":""})));
+        assert!(final_transcript(&json!({"is_final":true,"text":"选择第二个"})));
+    }
 
     #[test]
     fn normalizes_common_sensevoice_tags() {
@@ -801,11 +912,30 @@ mod tests {
     #[test]
     fn extracts_sensevoice_tags_embedded_in_text() {
         let summary = response_summary(&json!({
-            "text": "<|zh|><|HAPPY|><|Speech|>请打开设置"
+            "text": "<|zh|><|HAPPY|><|Speech|><|withitn|>请打开设置"
         }));
         assert_eq!(summary["text"], "请打开设置");
         assert_eq!(summary["language"], "zh");
         assert_eq!(summary["emotion"], "HAPPY");
+        assert_eq!(summary["event"], "Speech");
+    }
+
+    #[test]
+    #[ignore = "requires installed SenseVoiceSmall and GSH_VOICE_LAB_TEST_WAV"]
+    fn local_sensevoice_from_wav() {
+        // This check must never upload the sample to a configured endpoint.
+        assert!(xasr_endpoint().is_none() && sensevoice_endpoint().is_none());
+        let wav = fs::read(env::var_os("GSH_VOICE_LAB_TEST_WAV").unwrap()).unwrap();
+        let job = JobGroup::new().unwrap();
+        let result = analyze(&wav, &AtomicBool::new(false), Some(&job)).unwrap();
+        println!("{result}");
+        assert_eq!(result["backend"], "sensevoice-small");
+        assert_eq!(result["senseVoice"]["transport"], "local");
+        let summary = &result["senseVoice"]["summary"];
+        assert_eq!(summary["text"], result["transcript"]);
+        assert!(!result["transcript"].as_str().unwrap().contains("<|"));
+        assert!(summary["language"].is_string());
+        assert!(summary["emotion"].is_string());
         assert_eq!(summary["event"], "Speech");
     }
 

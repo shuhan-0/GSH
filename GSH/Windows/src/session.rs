@@ -261,6 +261,7 @@ impl Session {
             return Ok(Some(
                 json!({"granted":true,"desktop":desktop,"client":self.client,"captureEpoch":self.eye.epoch,
                 "window":self.pin.map(|w|w.id),"suspended":suspended,"axTrusted":true,"windowControl":true,
+                "exactForeground":self.pin.map(Window::exact_foreground),
                 "controlScope":if self.granted{Some("background")}else{None}}),
             ));
         }

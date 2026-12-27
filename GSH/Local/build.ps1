@@ -87,7 +87,7 @@ try {
 $license = Get-GshDependency 'LICENSE-llama.cpp.txt' 'https://raw.githubusercontent.com/ggml-org/llama.cpp/b13368/LICENSE'
 # An existing portable installation can have user-supplied weights in
 # models/. Only refresh managed files. ZIP contents use the manifest below.
-$null = New-Item -ItemType Directory -Force -Path $out,$runtime,$llamaOut
+$null = New-Item -ItemType Directory -Force -Path $out,$runtime,$llamaOut,"$out\voice-lab"
 Copy-Item -LiteralPath $license -Destination $runtime
 $libraries = @('gsh-live.exe','llama.dll','mtmd.dll','ggml.dll','ggml-base.dll','ggml-vulkan.dll','libomp.dll','LICENSE-LLVM-OpenMP')
 $libraries += @(Get-ChildItem -LiteralPath $llama -Filter 'ggml-cpu-*.dll' -File -Name)
@@ -99,14 +99,15 @@ foreach ($file in $libraries) {
 # directly inside `GSH-Local.exe` (zero Node.js, zero `.mjs`, zero Codex).
 Copy-Item -LiteralPath "$build\windows\gsh-windows.exe" -Destination $runtime
 Copy-Item -LiteralPath "$PSScriptRoot\README.md" -Destination $out
+Copy-Item -LiteralPath "$project\GSH-VoiceLab.cmd" -Destination $out
+Copy-Item -LiteralPath "$PSScriptRoot\voice-lab\install-sensevoice.ps1","$PSScriptRoot\voice-lab\README.md" -Destination "$out\voice-lab"
 $exe = Join-Path $out 'GSH-Local.exe'
 Copy-Item -LiteralPath "$cache\release\gsh-local.exe" -Destination $exe
 Write-Output $exe
 
 if (!$NoZip) {
     $zip = Join-Path $build 'GSH-Local-win-x64.zip'
-    if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-    $bundle = @('GSH-Local.exe','README.md','runtime/LICENSE-llama.cpp.txt','runtime/gsh-windows.exe')
+    $bundle = @('GSH-Local.exe','GSH-VoiceLab.cmd','README.md','voice-lab/install-sensevoice.ps1','voice-lab/README.md','runtime/LICENSE-llama.cpp.txt','runtime/gsh-windows.exe')
     $bundle += @($libraries | ForEach-Object { "runtime/build/llama-b13368/$_" })
     & tar.exe -a -cf $zip -C $out @bundle
     if ($LASTEXITCODE) { throw 'GSH Local ZIP failed' }

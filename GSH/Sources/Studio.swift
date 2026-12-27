@@ -31,7 +31,7 @@ struct Studio: View {
             if !session.pairing.isEmpty && !session.armed {
               Button("允许本机 CLI 控制 · " + session.pairing) { session.arm() }
             } else if session.armed {
-              Text(session.scope == .background ? "后台控制" : "前台控制").foregroundStyle(.secondary)
+              Text(session.scope == .automatic ? "自动选择前后台输入" : session.scope == .background ? "后台控制" : "前台控制").foregroundStyle(.secondary)
             }
           }.font(.callout)
         }

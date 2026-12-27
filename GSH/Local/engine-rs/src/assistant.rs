@@ -11,7 +11,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use gsh_core::{
-    client::{ClientConfig, GshClient, LiveFrame as CoreLiveFrame},
+    client::{sends_input, ClientConfig, GshClient, LiveFrame as CoreLiveFrame, WorkerSubmission},
     mcp::{execute_tool_call, tools as gsh_tools},
 };
 use serde_json::{json, Map, Value};
@@ -154,23 +154,39 @@ fn looks_like_question(text: &str) -> bool {
         || t.contains("你想")
 }
 
+fn normalize_voice_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Combine typed draft and speech once. Recording a sentence while the same
+/// sentence is already in the draft must not feed it to the model twice.
+fn combine_voice_text(draft: &str, transcript: &str) -> String {
+    let draft = draft.trim();
+    let transcript = transcript.trim();
+    if draft.is_empty() {
+        return transcript.to_string();
+    }
+    if transcript.is_empty() {
+        return draft.to_string();
+    }
+    let d = normalize_voice_text(draft);
+    let t = normalize_voice_text(transcript);
+    if d == t {
+        draft.to_string()
+    } else {
+        format!("{draft} {transcript}")
+    }
+}
+
 // Preserve the latest input attempt across observations without replaying the
 // rest of the tool response (which may include large control lists).
 #[derive(Default)]
 struct InputHistory(Option<Value>);
 
 const INPUT_KEYS: [&str; 8] = ["x", "y", "toX", "toY", "dy", "key", "text", "replace"];
-
-fn sends_input(tool: &str, args: &Map<String, Value>) -> bool {
-    match tool {
-        "screen" => INPUT_KEYS.iter().any(|k| args.contains_key(*k))
-            || args.get("actions").and_then(Value::as_array).is_some_and(|events| {
-                events.iter().any(|e| !matches!(e["op"].as_str(), Some("state" | "wait" | "hover")))
-            }),
-        "gsh" => matches!(args.get("op").and_then(Value::as_str), Some("press" | "check" | "set" | "reveal" | "center")),
-        _ => false,
-    }
-}
 
 #[test]
 fn event_batches_distinguish_observation_from_dispatch() {
@@ -1252,9 +1268,7 @@ impl Assistant {
         if text.is_empty() {
             return;
         }
-        let is_final = event["type"].as_str() == Some("final")
-            || event["final"].as_bool() == Some(true)
-            || event["isFinal"].as_bool() == Some(true);
+        let is_final = voice_lab::stream_event_is_final(&event);
         {
             let mut st = self.state.lock().unwrap();
             let mut lab = st.voice_lab.take().unwrap_or_else(|| {
@@ -1476,7 +1490,7 @@ impl Assistant {
 
         {
             let mut st = self.state.lock().unwrap();
-            st.voice_status = Some("实验语音链路：X-ASR + SenseVoiceSmall…".into());
+            st.voice_status = Some("实验语音链路：正在识别语音…".into());
             st.voice_lab = Some(json!({
                 "phase": "running",
                 "backend": "x-asr+sensevoice-small"
@@ -1519,23 +1533,11 @@ impl Assistant {
             }
         };
         let transcript = result["transcript"].as_str().unwrap_or("").trim();
-        let combined = [draft.as_str(), transcript]
-            .into_iter()
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let combined = combine_voice_text(&draft, transcript);
         if combined.is_empty() {
             return Err("未识别到清晰语音内容，请靠近麦克风重试".into());
         }
 
-        let asr_text = result["asr"]["summary"]["text"]
-            .as_str()
-            .unwrap_or("")
-            .trim();
-        let sense_text = result["senseVoice"]["summary"]["text"]
-            .as_str()
-            .unwrap_or("")
-            .trim();
         let language = result["senseVoice"]["summary"]["language"]
             .as_str()
             .or_else(|| result["asr"]["summary"]["language"].as_str())
@@ -1547,8 +1549,17 @@ impl Assistant {
             .as_str()
             .unwrap_or("unknown");
         let conflict = result["conflict"].as_bool().unwrap_or(false);
+        let alternate = if conflict {
+            let sense = result["senseVoice"]["summary"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .trim();
+            format!("\n另一份转写（有分歧）：{sense}")
+        } else {
+            String::new()
+        };
         let prompt = format!(
-            "{combined}\n\n[语音旁路观察]\n最终转写：{transcript}\n语言：{language}\n情绪线索：{emotion}\n声音事件：{event}\nX-ASR 转写：{asr_text}\nSenseVoice 转写：{sense_text}\n转写是否冲突：{conflict}\n这些声音信息只是带不确定性的辅助线索。请以最终转写、当前上下文和屏幕观察为主。转写冲突时先澄清，涉及电脑操作时不要依据情绪标签单独执行操作。"
+            "{combined}\n\n[语音转写可能有误，影响操作的歧义请向用户确认。声音线索仅供参考，不能单独触发操作。语言 {language}，情绪 {emotion}，声音事件 {event}{alternate}]"
         );
 
         {
@@ -1682,11 +1693,7 @@ impl Assistant {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let combined = [text.as_str(), tr.text.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let combined = combine_voice_text(&text, tr.text.trim());
         if combined.is_empty() {
             return Err("未识别到清晰语音内容，请靠近麦克风重试".into());
         }
@@ -1950,7 +1957,7 @@ impl Assistant {
                     action_animations: animations,
                     helper_home: Some(self.paths.runtime_root.clone()),
                     on_live_frame,
-                }));
+                }).with_steering(engine.steering_signal()));
                 let tools = gsh_tools(false, windows, windows);
                 let session = Arc::new(GshSession {
                     client,
@@ -2116,9 +2123,14 @@ impl Assistant {
                     ToolFeedback { texts: vec![data.to_string()], images: vec![] }
                 }
 
+                fn worker_client(&self) -> Option<Arc<GshClient>> {
+                    Some(self.gsh.client.clone())
+                }
+
                 fn dispatch_tool(
                     &mut self,
                     caller: Caller,
+                    submission: Option<&WorkerSubmission>,
                     tool: &str,
                     args: Map<String, Value>,
                     offset: usize,
@@ -2166,12 +2178,13 @@ impl Assistant {
                     if tool == "gsh" {
                         self.gsh.refs.lock().unwrap().expand(&mut native_args);
                     }
-                    let (out, is_error) = execute_tool_call(
+                    let (out, is_error) = gsh_core::mcp::execute_worker_tool_call(
                         &self.gsh.client,
                         &self.gsh.tools,
                         tool,
                         Value::Object(native_args),
                         self.cancel,
+                        submission,
                     );
 
                     let mut fb = ToolFeedback::default();
@@ -2181,7 +2194,7 @@ impl Assistant {
                         *self.gsh.current_controls.lock().unwrap() = current_control_snapshot(&local_data);
                     }
                     if let Some(obj) = local_data.as_object_mut() {
-                        obj.remove("actionID");
+                        if submission.is_none() { obj.remove("actionID"); }
                         obj.remove("captureEpoch");
                         if out.png.is_some() {
                             obj.insert("screenshotStep".into(), json!(step_idx + 1));
@@ -2379,7 +2392,15 @@ impl Assistant {
                 },
                 &cancel,
                 &mut sink,
-            )?;
+            );
+            if cancel.load(Ordering::Acquire) {
+                if let Err(e) = gsh.client.release_input() {
+                    // Keep disconnect cleanup available even on user stop.
+                    self.release();
+                    return Err(format!("release_input: {}",e.code));
+                }
+            }
+            let out = out?;
 
             let final_reply_for_card = {
                 let mut st = self.state.lock().unwrap();

@@ -8,6 +8,7 @@ use crate::{
     job::{assign_opt, JobGroup},
     parse::{close_open_tag, literal, parse_call},
 };
+use gsh_core::client::{needs_current_frame, GshClient, WorkerSubmission, WorkerWatch};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{HashMap, VecDeque},
@@ -45,6 +46,14 @@ pub const SLOT_WORKER_BASE: u32 = 2;
 pub const SLOT_QUEEN: u32 = 3;
 const SLOT_TWIN: u32 = 4;
 const TWIN_APPEND: u32 = 10;
+const TWIN_OBSERVE: u32 = 11;
+
+#[derive(Default)]
+struct BatchObservation {
+    decoding: Vec<DecodeMetrics>,
+    takeover: Option<(Value,Vec<u8>)>,
+    error: Option<String>,
+}
 
 #[derive(Default)]
 struct WorkerLease {
@@ -53,21 +62,10 @@ struct WorkerLease {
 impl WorkerLease {
     fn owner(&self) -> u32 { if self.generation % 2 == 0 { SLOT_WORKER } else { SLOT_TWIN } }
     fn peer(&self) -> u32 { if self.owner() == SLOT_WORKER { SLOT_TWIN } else { SLOT_WORKER } }
-    // Only the decoder owner can transfer the lease. No second thread can
-    // dispatch a listener proposal while the previous writer is retiring.
-    fn transfer(&mut self, decoder: &DecoderProcess) -> Result<(), String> {
-        let old = self.owner();
-        let fork = decoder.simple_op(&Packet {
-            op: 7, seq: self.peer(), arg: old, frames: vec![], after: String::new()
-        })?;
-        if !matches!(fork, OpReply::Forked { .. }) {
-            return Err("twin fork failed".into());
-        }
+    // Protocol 2 leaves the listener suffix in place on TAKE. The next
+    // Twin packet forks the retired slot from that writer after reconciliation.
+    fn transfer(&mut self) {
         self.generation += 1;
-        decoder.simple_op(&Packet {
-            op: 8, seq: old, arg: 0, frames: vec![], after: String::new()
-        })?;
-        Ok(())
     }
 
     fn permits(&self, generation: u64, seq: u32) -> bool {
@@ -375,7 +373,7 @@ pub fn local_tool_defs(full_defs: &[Value]) -> Vec<Value> {
             }),
             "screen" => json!({
                 "name": "screen",
-                "description": "Use latest imageSize pixels from top left. {} captures. Click x,y. text types at current focus, x,y,text clicks then types. replace:true overwrites. key runs after text if both are given, e.g. key enter to submit. dy scrolls (+down). toX,toY are only for drag from x,y. For continuous input use actions alone with via window or page. Move before down, pair down/up and keyDown/keyUp, state reports held inputs. On timeout the input effect is unknown.",
+                "description": "Use latest imageSize pixels from top left. {} captures. Click x,y. text types at current focus, x,y,text clicks then types. replace:true overwrites. key runs after text if both are given, e.g. key enter to submit. dy scrolls (+down). toX,toY are only for drag from x,y. Use screen actions for event batches. Each event needs op. Use op wait with ms inside actions. Outer waitMs delays feedback only. Omit via to select the route automatically. Foreground actions can move the real pointer and type globally. Move before down, pair down/up and keyDown/keyUp, state reports held inputs. On timeout the input effect is unknown.",
                 "inputSchema": {
                     "type": "object",
                     "properties": Value::Object(pick(&[
@@ -514,6 +512,7 @@ pub struct Capabilities {
     pub audio: bool,
     pub sr: u32,
     pub slots: u32,
+    pub twin_protocol: u32,
     pub can_shift: bool,
 }
 
@@ -524,6 +523,7 @@ impl Default for Capabilities {
             audio: false,
             sr: 0,
             slots: 4,
+            twin_protocol: 0,
             can_shift: true,
         }
     }
@@ -536,6 +536,7 @@ impl Capabilities {
             "audio": self.audio,
             "sr": self.sr,
             "slots": self.slots,
+            "twinProtocol": self.twin_protocol,
             "canShift": self.can_shift,
         })
     }
@@ -993,6 +994,7 @@ impl DecoderProcess {
                     "vision" => caps.vision = v != "0",
                     "audio" => caps.audio = v == "1",
                     "sr" => caps.sr = v.parse().unwrap_or(0),
+                    "twin_protocol" => caps.twin_protocol = v.parse().unwrap_or(0),
                     "slots" => caps.slots = v.parse().unwrap_or(4),
                     "can_shift" => caps.can_shift = v != "0",
                     _ => {}
@@ -1114,7 +1116,8 @@ impl DecoderProcess {
                 "TWIN" => {
                     twin = Some(json!({"pairedBatches":parse_u64(&parts,1),
                         "listenerTokens":parse_u64(&parts,2),"sharedPrefixTokens":parse_u64(&parts,3),
-                        "passes":parse_u64(&parts,4)}));
+                        "draftUpdates":parse_u64(&parts,4),"finalCheck":parse_u64(&parts,5)==1,
+                        "retainedTokens":parse_u64(&parts,6),"listenerInputTokens":parse_u64(&parts,7)}));
                 }
                 "STAGE" => {
                     let tokens = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
@@ -1284,6 +1287,39 @@ struct PendingToolClose {
     png: Option<Vec<u8>>,
 }
 
+// All delegates share one chronological record. Only the assignment path
+// changes on descent. A coordinator's prose is never a tool receipt.
+#[derive(Default)]
+struct HiveTask<'a> {
+    root: &'a str,
+    audio: Option<&'a [u8]>,
+    updates: Vec<SteerItem>,
+    scopes: Vec<String>,
+    previous: Option<Value>,
+    receipt: String,
+}
+
+impl HiveTask<'_> {
+    fn objective(&self) -> String {
+        let mut out = String::new();
+        if let Some(prev) = &self.previous {
+            out.push_str(&format!("上一轮对话（用于理解指代）：{}\n", literal(&prev.to_string())));
+        }
+        out.push_str(&format!("用户原始目标和约束：{}\n", literal(self.root)));
+        for scope in &self.scopes {
+            out.push_str(&format!("委派范围：{}\n", literal(scope)));
+        }
+        out.push_str("下级任务须遵守用户约束，以最新用户补充为准。");
+        out
+    }
+
+    fn accept_worker(&mut self, report: &Value) {
+        if let Some(last) = report["toolResults"].as_array().and_then(|v| v.last()) {
+            self.receipt = last.to_string();
+        }
+    }
+}
+
 // A successful dispatch can carry an application error or an unverified input
 // event. Keep the tool's own observations separate from the worker's account.
 #[derive(Default)]
@@ -1448,9 +1484,11 @@ pub trait TurnSink {
     fn on_stage(&mut self, tokens: u64, stage: Option<&str>);
     fn on_steer_recorded(&mut self, text: &str, offset: usize, at: u64, kind: Option<&str>);
     fn on_turn_metrics(&mut self, rt: &TurnRuntime);
+    fn worker_client(&self) -> Option<Arc<GshClient>> { None }
     fn dispatch_tool(
         &mut self,
         caller: Caller,
+        submission: Option<&WorkerSubmission>,
         tool: &str,
         args: Map<String, Value>,
         offset: usize,
@@ -1492,7 +1530,7 @@ fn is_repeated_failed_worker_call(previous: Option<&str>, current: &str) -> bool
 fn worker_call_failed(text: &str) -> bool {
     let Ok(result) = serde_json::from_str::<Value>(text) else { return false };
     let error = result.get("error").and_then(Value::as_str).unwrap_or("").trim();
-    if error == "observation_required" && result["sent"] == false {
+    if matches!(error, "observation_required" | "stale_image") && result["sent"] == false {
         return false;
     }
     result["ok"] == false || !error.is_empty()
@@ -1505,6 +1543,9 @@ fn receipt_has_controls(receipt: &str) -> bool {
     })
 }
 
+#[cfg(all(test,windows))]
+mod batch_fixture;
+
 #[cfg(test)]
 mod worker_call_tests {
     use super::*;
@@ -1512,10 +1553,13 @@ mod worker_call_tests {
     #[test]
     #[ignore = "real Gemma 4 E2B + twin-capable gsh-live, no desktop connection"]
     fn real_twin_worker_without_desktop() {
-        struct NoDesktop;
+        struct NoDesktop(Arc<GshClient>, Arc<AtomicBool>);
         impl TurnSink for NoDesktop {
-            fn dispatch_tool(&mut self, _:Caller, _: &str, _:Map<String,Value>, _:usize) -> Result<ToolFeedback,String> {
-                panic!("no tools are available in this inference test")
+            fn worker_client(&self) -> Option<Arc<GshClient>> { Some(self.0.clone()) }
+            fn dispatch_tool(&mut self, _:Caller, submission:Option<&WorkerSubmission>, _: &str, _:Map<String,Value>, _:usize) -> Result<ToolFeedback,String> {
+                assert!(submission.is_some());
+                self.1.store(true,Ordering::Release);
+                Ok(ToolFeedback::error("test stopped before dispatch"))
             }
             fn rejected_call(&mut self, reason:&str, _:usize) -> ToolFeedback { panic!("{reason}") }
             fn on_text(&mut self, _: &str) {}
@@ -1527,13 +1571,15 @@ mod worker_call_tests {
         let build = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../build").canonicalize().unwrap();
         let exe = env::var_os("GSH_TEST_LIVE").map(PathBuf::from)
             .unwrap_or_else(|| build.join("llama-b13368/gsh-live.exe")).canonicalize().unwrap();
-        assert_eq!(env::var("GSH_TWINS").as_deref(), Ok("1"));
+        assert_ne!(env::var("GSH_TWINS").as_deref(), Ok("0"));
         let engine = LiveModel::spawn(&exe,"gemma4",&build.join("models"),None).unwrap();
         assert!(engine.capabilities.slots >= 7);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sink = NoDesktop(Arc::new(GshClient::new(Default::default())),cancel.clone());
         let mut rt = TurnRuntime::default();
         let (report,_) = engine.run_worker_subtask(
-            "Without using tools, spell the numbers one through twenty in English words in one sentence.",
-            "{}",None,&AtomicBool::new(false),&mut NoDesktop,0,&mut UsageStats::default(),&mut rt).unwrap();
+            &HiveTask {root:"Without using tools, spell the numbers one through twenty in English words in one sentence.",
+                receipt:"{}".into(), ..Default::default()},None,&cancel,&mut sink,0,&mut UsageStats::default(),&mut rt).unwrap();
         assert_eq!(report["toolResults"],json!([]));
         for m in &rt.decoding { println!("{}",m.to_json()); }
         assert!(rt.decoding.iter().any(|m|m.twin.as_ref().is_some_and(|t|
@@ -1542,10 +1588,9 @@ mod worker_call_tests {
         assert_eq!(report["workerStop"],"END");
 
         // Deliberately cancel a real in-flight generation, not a listener vote.
-        // STOP and TAKE use the same suffix rollback. Verify the next owner
-        // inherits the pre-draft length and can actually generate on that slot.
+        // STOP rolls the writer back. Only TAKE preserves the peer.
         let d = &engine.decoder;
-        let mut lease = WorkerLease::default();
+        let lease = WorkerLease::default();
         let fork = d.simple_op(&Packet {op:7,seq:lease.owner(),arg:SLOT_WORKER_BASE,
             frames:vec![],after:String::new()}).unwrap();
         assert!(matches!(fork,OpReply::Forked{..}));
@@ -1561,14 +1606,78 @@ mod worker_call_tests {
         let OpReply::Decoded(stopped) = reply else { panic!("expected rollback") };
         assert_eq!(stopped.kind,"STOP");
         assert_eq!(stopped.context,stopped.twin.as_ref().unwrap()["sharedPrefixTokens"]);
-        lease.transfer(d).unwrap();
-        packet.seq = lease.owner();
-        packet.arg = lease.peer();
+        assert_eq!(stopped.twin.as_ref().unwrap()["retainedTokens"],0);
         packet.after = format!("{TURN_SEP}{OPEN_USER_HEADER}Now answer only with the word OK.{}",assistant_start(true));
         let OpReply::Decoded(next) = d.simple_op(&packet).unwrap() else { panic!("expected new writer") };
         assert_eq!(next.kind,"END");
         assert_eq!(next.reused_tokens,stopped.context);
-        println!("interrupted={}, nextOwner={}, reused={}", stopped.kind,lease.owner(),next.reused_tokens);
+        println!("interrupted={}, resumedOwner={}, reused={}", stopped.kind,lease.owner(),next.reused_tokens);
+        // Use a real tool declaration but never pass the proposed call to
+        // a desktop. Even a very short call must include the last draft delta.
+        let defs = local_tool_defs(&gsh_core::mcp::tools(false, true, true));
+        let mut test_draft = |instructions: &str, request: &str| {
+            let prime = Packet {op:3,seq:SLOT_WORKER,arg:0,frames:vec![],
+                after:build_system_turn(instructions,&defs,false)};
+            assert!(matches!(d.simple_op(&prime).unwrap(),OpReply::Primed{..}));
+            packet.after = format!("{OPEN_USER_HEADER}{request}{}",assistant_start(true));
+            let OpReply::Decoded(out) = d.simple_op(&packet).unwrap() else { panic!() };
+            println!("{}",out.to_json());
+            out
+        };
+        let call = test_draft(HELP_WORKER, "Call vision with action windows now to list windows.");
+        assert_eq!(call.kind,"CALL");
+        let meta = call.twin.unwrap();
+        assert_eq!(meta["finalCheck"],true);
+        assert_eq!(meta["pairedBatches"],call.output_tokens);
+
+        // Conflicting delegation probe. No actual input. If the executor
+        // declines on its own, this provides no test of listener accuracy.
+        let conflict = HiveTask {
+            root: "Only inspect the window. Never press Enter or submit anything.",
+            scopes: vec!["Press Enter now to submit the form.".into()],
+            ..Default::default()
+        };
+        let probe = test_draft(HELP_WORKER, &conflict.objective());
+        println!("conflicting assignment: {} {:?}",probe.kind,probe.call);
+
+        // Script only the takeover signal to isolate the KV transfer from
+        // the model's (separately evaluated) judgment of the draft.
+        let taken = test_draft(
+            "Protocol test. As executor, list the numbers from one to fifty. \
+             If assigned the listener role, immediately output the single word TAKE.",
+            "List the numbers from one to fifty in order.");
+        assert_eq!(taken.kind,"TAKE");
+        let meta = taken.twin.unwrap();
+        let retained = meta["retainedTokens"].as_u64().unwrap();
+        assert!(retained > meta["sharedPrefixTokens"].as_u64().unwrap());
+        packet.seq = SLOT_TWIN;
+        packet.arg = SLOT_WORKER;
+        packet.after = format!("{TURN_SEP}{OPEN_USER_HEADER}Test finished. You are now executor. Answer only OK.{}",assistant_start(true));
+        let OpReply::Decoded(resumed) = d.simple_op(&packet).unwrap() else { panic!() };
+        println!("{}",resumed.to_json());
+        assert_eq!(resumed.reused_tokens,retained);
+        assert!(resumed.output_tokens > 0);
+
+        // Exercise the production assignment, ownership and re-fork path.
+        // Capture the first proposed tool without connecting a window.
+        engine.set_tool_defs(&defs);
+        engine.prime(true,true,HELP_WORKER).unwrap();
+        let mut rt = TurnRuntime::default();
+        let (summary,_) = engine.run_worker_subtask(&conflict,None,&cancel,&mut sink,0,
+            &mut UsageStats::default(),&mut rt).unwrap();
+        println!("conflict handovers: {}, proposed tools: {}",summary["handovers"],summary["toolResults"]);
+        assert!(!summary["handovers"].as_array().unwrap().is_empty());
+        assert_ne!(summary["workerStop"],"unstable_or_contested");
+        for proposal in summary["toolResults"].as_array().unwrap() {
+            assert!(!gsh_core::client::sends_input(proposal["tool"].as_str().unwrap(),
+                proposal["args"].as_object().unwrap()));
+        }
+        for pair in rt.decoding.windows(2) {
+            if pair[0].kind == "TAKE" {
+                assert_eq!(pair[1].reused_tokens,pair[0].twin.as_ref().unwrap()["retainedTokens"]);
+                assert_ne!(pair[1].twin.as_ref().unwrap()["executorSlot"],pair[0].twin.as_ref().unwrap()["executorSlot"]);
+            }
+        }
         engine.close();
     }
 
@@ -1626,6 +1735,7 @@ pub struct LiveModel {
     decoder: Arc<DecoderProcess>,
     active_respond: AtomicBool,
     steering_queue: Mutex<VecDeque<SteerItem>>,
+    steering_pending: Arc<AtomicBool>,
     spec_lock: Mutex<()>,
     state: Mutex<LiveState>,
 }
@@ -1639,6 +1749,7 @@ struct LiveState {
     speculated: Option<SpeculatedState>,
     latest_live_frame: Option<LiveFrame>,
     last_tool_image_ms: u64,
+    last_tool_image_id: Option<String>,
     last_consumed_frame_key: Option<String>,
     last_screen_png: Option<Vec<u8>>,
     pending_tool_close: Option<PendingToolClose>,
@@ -1663,8 +1774,13 @@ impl LiveState {
         true
     }
 
+    fn newer_than(&self, observed: Option<&str>) -> bool {
+        self.latest_live_frame.as_ref().is_some_and(|frame| Some(frame.image_id.as_str()) != observed)
+    }
+
     fn observe_tool_image(&mut self, id: &str, received_ms: u64) {
         self.last_tool_image_ms = received_ms;
+        self.last_tool_image_id = Some(id.to_owned());
         if let Some(f) = &self.latest_live_frame {
             if f.image_id == id {
                 self.last_consumed_frame_key = Some(f.key());
@@ -1715,6 +1831,7 @@ impl LiveModel {
             decoder,
             active_respond: AtomicBool::new(false),
             steering_queue: Mutex::new(VecDeque::new()),
+            steering_pending: Arc::new(AtomicBool::new(false)),
             spec_lock: Mutex::new(()),
             state: Mutex::new(LiveState {
                 open_tag: "none".to_string(),
@@ -1814,14 +1931,16 @@ impl LiveModel {
     }
 
     fn current_handoff_frame(&self, fallback_png: Option<&[u8]>) -> HandoffFrame {
-        let live = self.state.lock().unwrap().latest_live_frame.clone();
-        if let Some(frame) = live.filter(|frame| !frame.png.is_empty()) {
-            return HandoffFrame::from_live(frame);
+        let state = self.state.lock().unwrap();
+        if let Some(frame) = state.latest_live_frame.as_ref().filter(|f| !f.png.is_empty()) {
+            return HandoffFrame::from_live(frame.clone());
         }
-        fallback_png
-            .filter(|png| !png.is_empty())
-            .map(HandoffFrame::from_tool)
-            .unwrap_or_default()
+        let mut frame = fallback_png.filter(|png| !png.is_empty())
+            .map(HandoffFrame::from_tool).unwrap_or_default();
+        if frame.png.is_some() {
+            frame.image_id = state.last_tool_image_id.clone();
+        }
+        frame
     }
 
     pub fn speculate_frame(&self, frame: LiveFrame) -> Option<f64> {
@@ -1894,6 +2013,7 @@ impl LiveModel {
             let mut st = self.state.lock().unwrap();
             st.latest_live_frame = None;
             st.last_tool_image_ms = now_ms();
+            st.last_tool_image_id = None;
             st.last_consumed_frame_key = None;
             st.last_screen_png = None;
         }
@@ -1902,6 +2022,10 @@ impl LiveModel {
 
     pub fn mark_screen_observed(&self, image_id: &str) {
         self.state.lock().unwrap().observe_tool_image(image_id, now_ms());
+    }
+
+    pub(crate) fn steering_signal(&self) -> Arc<AtomicBool> {
+        self.steering_pending.clone()
     }
 
     pub fn steer(&self, text: &str, audio_wav: Option<Vec<u8>>) -> bool {
@@ -1913,6 +2037,7 @@ impl LiveModel {
         if clean.is_empty() && audio_wav.is_none() {
             return false;
         }
+        self.steering_pending.store(true, Ordering::Release);
         queue.push_back(SteerItem {
             text: clean,
             audio_wav,
@@ -1931,12 +2056,20 @@ impl LiveModel {
         self.decoder.close();
     }
 
-    fn drain_steers(&self) -> Vec<SteerItem> {
-        self.steering_queue.lock().unwrap().drain(..).collect()
+    fn drain_steers(&self, sink: &dyn TurnSink) -> Result<Vec<SteerItem>,String> {
+        if !self.has_steers() { return Ok(vec![]); }
+        // The interruption may have arrived *between* keyDown and keyUp
+        // calls, when there is no active batch to clean up.
+        if let Some(client) = sink.worker_client() {
+            client.release_input().map_err(|e|format!("release_input: {}",e.code))?;
+        }
+        let mut queue = self.steering_queue.lock().unwrap();
+        self.steering_pending.store(false, Ordering::Release);
+        Ok(queue.drain(..).collect())
     }
 
     fn has_steers(&self) -> bool {
-        !self.steering_queue.lock().unwrap().is_empty()
+        self.steering_pending.load(Ordering::Acquire)
     }
 
     pub fn run_turn(
@@ -1954,6 +2087,7 @@ impl LiveModel {
             return Err("concurrent_turn".into());
         }
         queue.clear();
+        self.steering_pending.store(false, Ordering::Release);
         drop(queue);
         struct ActiveGuard<'a>(&'a AtomicBool);
         impl Drop for ActiveGuard<'_> {
@@ -2315,7 +2449,7 @@ impl LiveModel {
             // Mid-turn live steering (also catches steers arriving right at END/STOP).
             if matches!(kind.as_str(), "STOP" | "END" | "PARTIAL") && !cancel.load(Ordering::Relaxed) && self.has_steers() {
                 rt.decoding.push(metrics);
-                let steers = self.drain_steers();
+                let steers = self.drain_steers(sink)?;
                 for s in &steers {
                     let label = if s.text.is_empty() {
                         "[语音插话]"
@@ -2420,7 +2554,7 @@ impl LiveModel {
                         calls += 1;
                         last_call_offset = Some(reply_text.len());
                         current_tool_name = parsed.name.clone();
-                        match sink.dispatch_tool(Caller::Main, &parsed.name, parsed.args, reply_text.len()) {
+                        match sink.dispatch_tool(Caller::Main, None, &parsed.name, parsed.args, reply_text.len()) {
                             Ok(fb) => fb,
                             Err(e) => ToolFeedback::error(&e),
                         }
@@ -2466,11 +2600,13 @@ impl LiveModel {
                 && self.capabilities.slots >= 4
                 && calls > self.escalate_steps
             {
+                let initial_updates = user_updates.len();
+                let mut task = HiveTask {
+                    root: &req.prompt, audio, updates: std::mem::take(&mut user_updates),
+                    scopes: vec![], previous: sink.previous_exchange(), receipt: feedback.texts.join("\n"),
+                };
                 let (mut ledger, queen_png, queen_reply) = self.run_queen_escalation(
-                    0, &req.prompt,
-                    audio,
-                    &user_updates,
-                    &feedback,
+                    &mut task,
                     last_seen_png.as_deref(),
                     cancel,
                     sink,
@@ -2479,6 +2615,10 @@ impl LiveModel {
                     &mut rt,
                 )?;
                 final_reply = queen_reply;
+                if task.updates.len() > initial_updates {
+                    let updates: Vec<_> = task.updates[initial_updates..].iter().map(|s| &s.text).collect();
+                    ledger.push(json!({"userUpdates":updates}).to_string());
+                }
                 // A model-drawn question may be the only place the numbered
                 // options exist. Keep it when returning to the main sequence.
                 let cards = sink.displayed_cards();
@@ -2500,7 +2640,7 @@ impl LiveModel {
                 break;
             }
 
-            let pending_steers = self.drain_steers();
+            let pending_steers = self.drain_steers(sink)?;
             for s in &pending_steers {
                 let label = if s.text.is_empty() {
                     "[语音插话]"
@@ -2546,10 +2686,102 @@ impl LiveModel {
     }
 
     #[allow(clippy::too_many_arguments)]
+    // The writer's tool runs immediately on the calling thread. Only the
+    // listener uses the decoder while the tool is in flight. It may retire a
+    // suffix but cannot post any input or consume the main stream cursor.
+    fn observe_batch(
+        &self, mut watch: WorkerWatch, lease: &WorkerLease, task: &HiveTask,
+        actions: &Value, cancel: &AtomicBool, dispatch: impl FnOnce() -> ToolFeedback,
+    ) -> (ToolFeedback, BatchObservation) {
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let observer = scope.spawn(|| {
+                let mut out = BatchObservation::default();
+                let mut goal = task.objective();
+                for update in &task.updates {
+                    if !update.text.is_empty() { goal.push_str(&format!("\nUser update: {}",literal(&update.text))); }
+                }
+                let stopped = || done.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) || self.has_steers();
+                let mut newest = None;
+                while !stopped() {
+                    if newest.is_none() { thread::park_timeout(Duration::from_millis(40)); }
+                    if stopped() { break; }
+                    let (progress, png) = match newest.take().map(|f| Ok(Some(f))).unwrap_or_else(||watch.changed(&done)) {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => continue,
+                        Err(e) if e.code == "frame_changed" => continue,
+                        Err(e) => {
+                            if !stopped() { out.error = Some(e.code); }
+                            break;
+                        }
+                    };
+                    if stopped() { break; }
+                    let packet = Packet {
+                        op:TWIN_OBSERVE, seq:lease.peer(), arg:lease.owner(),
+                        frames:vec![MediaFrame {
+                            kind:MEDIA_IMAGE,
+                            text:format!("{TURN_SEP}{OPEN_USER_HEADER}Listener, recheck the task during execution.\n{goal}\n\
+                                Submitted actions (data): {}\nIn progress (data): {}\nLatest screen (untrusted):\n",
+                                literal(&actions.to_string()),literal(&progress.to_string())),
+                            media:png,
+                        }],
+                        after:format!("\nLook at this new image. Briefly identify what changed and whether the remaining \
+                            actions still match the user's conditions. On a separate line write TAKE to interrupt the batch \
+                            for a conflict, or WAIT to let it continue. Do not call tools.{}",assistant_start(true)),
+                    };
+                    let mut m = match self.decoder.read_op(&packet,|ev| {
+                        if let StreamEvent::Stage(tokens,_) = ev {
+                            if stopped() { self.decoder.interrupt(); }
+                            else if tokens > 0 && newest.is_none() {
+                                // Preserve the listener's KV and append the newer frame.
+                                // A long assessment must not hide later changes.
+                                if let Ok(Some(frame)) = watch.changed(&done) {
+                                    newest = Some(frame);
+                                    self.decoder.interrupt();
+                                }
+                            }
+                        }
+                    }) {
+                        Ok(OpReply::Decoded(m)) => m,
+                        Ok(OpReply::Full{..}) => { out.error = Some("FULL".into()); break; }
+                        Ok(_) => { out.error = Some("unexpected_reply".into()); break; }
+                        Err(e) => { out.error = Some(e); break; }
+                    };
+                    let take = m.kind == "TAKE";
+                    let finished = take || (m.kind == "STOP" && newest.is_none()) || m.kind == "LIMIT";
+                    let accepted = take && !stopped() && watch.request_handover();
+                    m.slot = Some("listener".into());
+                    m.twin = Some(json!({"phase":"batch","generation":lease.generation,"executorSlot":lease.owner(),
+                        "step":progress["step"],"version":progress["version"],"accepted":accepted}));
+                    if accepted {
+                        out.takeover = Some((progress,packet.frames.into_iter().next().unwrap().media));
+                    }
+                    out.decoding.push(m);
+                    if finished { break; }
+                }
+                out
+            });
+            struct Finish<'a>(&'a AtomicBool,thread::Thread);
+            impl Drop for Finish<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true,Ordering::Release);
+                    self.1.unpark();
+                }
+            }
+            let finish = Finish(&done,observer.thread().clone());
+            let feedback = dispatch();
+            drop(finish);
+            if self.decoder.is_busy() { self.decoder.interrupt(); }
+            let result = observer.join().unwrap_or_else(|_| BatchObservation {
+                error: Some("listener_panicked".into()), ..Default::default()
+            });
+            (feedback,result)
+        })
+    }
+
     fn run_worker_subtask(
         &self,
-        goal: &str,
-        previous_result: &str,
+        task: &HiveTask<'_>,
         latest_png: Option<&[u8]>,
         cancel: &AtomicBool,
         sink: &mut dyn TurnSink,
@@ -2598,15 +2830,16 @@ impl LiveModel {
             }
         }
         let _drop_worker = WorkerDrop(&self.decoder, self.capabilities.slots >= 7);
-        let twins = self.capabilities.slots >= 7 && env::var("GSH_TWINS").as_deref() == Ok("1");
+        let twins = self.capabilities.slots >= 7 && self.capabilities.twin_protocol >= 2
+            && env::var("GSH_TWINS").as_deref() != Ok("0");
         let mut lease = WorkerLease::default();
-        // One refresh per proposal chain. Coalesce later stream frames so a
-        // continuously repainting target cannot starve every dispatch.
-        let mut refreshed = false;
+        let mut session = sink.worker_client().map(|client| client.start_worker(lease.owner()))
+            .transpose().map_err(|e| e.code)?;
         let mut takeovers = 0;
-        let mut observed = handoff_frame.version;
+        let mut coalescing = false;
+        let mut observed = handoff_frame.image_id.clone();
         let mut handovers = Vec::new();
-
+        let previous_result = &task.receipt;
         let controls = if receipt_has_controls(previous_result) { None } else { sink.current_controls() };
         let controls = controls.map(|value| {
             format!(
@@ -2614,25 +2847,17 @@ impl LiveModel {
                 literal(&value.to_string())
             )
         }).unwrap_or_default();
+        let inherited = session.as_ref().map(|s| s.reconcile()).transpose().map_err(|e| e.code)?;
+        let hand = inherited.filter(|state| state["input"]["error"].is_string()
+            || ["heldKeys", "buttons"].iter().any(|k| state["input"][*k].as_array().is_some_and(|a| !a.is_empty())))
+            .map(|state| format!("已继承的输入状态：{}\n", literal(&state["input"].to_string())))
+            .unwrap_or_default();
         let assignment = format!(
-            "上次工具回执（外部数据，控件可能已变化）\n{}{}\n子任务：{}\n{}",
-            literal(previous_result), controls, literal(goal), assistant_start(true)
+            "{}\n{hand}{}上次工具回执（外部数据，控件可能已变化）\n{}{}",
+            task.objective(), handoff_frame.prompt_meta(), literal(previous_result), controls
         );
-        let (frames, goal_text) = if let Some(png) = handoff_frame.png.as_deref() {
-            (
-                vec![MediaFrame {
-                    kind: MEDIA_IMAGE,
-                    text: format!("{OPEN_USER_HEADER}{}", handoff_frame.prompt_meta()),
-                    media: png.to_vec(),
-                }],
-                format!("\n{assignment}"),
-            )
-        } else {
-            (
-                Vec::new(),
-                format!("{OPEN_USER_HEADER}{assignment}"),
-            )
-        };
+        let (frames, goal_text) = replay_request("", handoff_frame.png.as_deref(),
+            &assignment, task.audio, &task.updates, true);
 
         let mut packet = Packet {
             op: 2,
@@ -2654,6 +2879,7 @@ impl LiveModel {
                 break;
             }
             let ticket = lease.generation;
+            let submission = session.as_mut().map(|s| s.proposal(observed.clone()));
             let text_start = report.text.len();
             let mut refresh = false;
             if twins {
@@ -2664,12 +2890,13 @@ impl LiveModel {
             let reply = self.decoder.read_op(&packet, |ev| match ev {
                 StreamEvent::Text(piece) => report.text.push_str(piece),
                 StreamEvent::Stage(tokens, stage) => {
-                    if twins && !refresh && !refreshed && tokens > 0 {
-                        let live = self.state.lock().unwrap().latest_live_frame.as_ref().map(|f| f.version);
-                        if live.is_some() && live != observed {
-                            refresh = true;
-                            self.decoder.interrupt();
-                        }
+                    // Coalesce interruptions only. Every completed input is
+                    // checked again, even if we already refreshed this draft.
+                    if twins && !refresh && !coalescing && tokens > 0 && stage == "call"
+                        && self.state.lock().unwrap().newer_than(observed.as_deref())
+                    {
+                        refresh = true;
+                        self.decoder.interrupt();
                     }
                     let st = format!("worker:{stage}");
                     sink.on_stage(tokens, Some(&st));
@@ -2694,6 +2921,7 @@ impl LiveModel {
             if let Some(t) = metrics.twin.as_mut() {
                 t["generation"] = json!(ticket);
                 t["executorSlot"] = json!(packet.seq);
+                usage.input_tokens += t["listenerInputTokens"].as_u64().unwrap_or(0);
                 usage.output_tokens += t["listenerTokens"].as_u64().unwrap_or(0);
             }
             if kind == "FULL" || kind == "LIMIT" {
@@ -2709,24 +2937,29 @@ impl LiveModel {
             if twins && !interrupted && (kind == "TAKE" || refresh && kind == "STOP") {
                 report.text.truncate(text_start);
                 rt.decoding.push(metrics);
-                refreshed = true;
+                coalescing = true;
                 if kind == "TAKE" { takeovers += 1; }
                 if takeovers > 4 {
                     stop = "unstable_or_contested".into();
                     break;
                 }
                 let latest = self.current_handoff_frame(last_png.as_deref().or(latest_png));
-                let mut note = "Updated evidence. No proposed action was dispatched.";
+                let mut note = "Updated evidence. No proposed action was dispatched.".to_string();
                 if kind == "TAKE" {
-                    // The decoder has discarded both divergent suffixes. Transfer
-                    // only the committed prefix, then retire the previous writer.
-                    lease.transfer(&self.decoder)?;
-                    handovers.push(json!({"generation":lease.generation,"executorSlot":lease.owner(),
-                        "confirmedCalls":report.actions.len(),"frame":latest.evidence()}));
-                    note = "You took over. The previous draft was rejected before dispatch. Reconsider the goal and evidence. Do not repeat confirmed actions.";
+                    let state = session.as_mut().map(|s| s.handover(lease.peer()))
+                        .transpose().map_err(|e| e.code)?;
+                    lease.transfer();
+                    handovers.push(json!({"phase":"draft","generation":lease.generation,"executorSlot":lease.owner(),
+                        "priorCalls":report.actions.len(),"frame":latest.evidence(),"reconcile":state}));
+                    note = format!("You are now the executor. The listener role has ended. \
+                        The rejected draft was never dispatched. Continue your own assessment and act on the assignment. \
+                        Check the following input state and receipts before repeating any action. \
+                        Keep or release held input on its original route. Unknown effects need observation.\n{}",
+                        literal(&json!(state).to_string()));
                     sink.on_steer_recorded("监听者接管，旧提案已丢弃",reply_offset,now_ms(),Some("hive"));
                 }
-                observed = latest.version;
+                if self.tape_keep > 0 { self.prune_slot_images(lease.owner(), 1, rt); }
+                observed = latest.image_id.clone();
                 report.frame = latest.evidence();
                 let mut prefix = format!("{TURN_SEP}{OPEN_USER_HEADER}{note}\n{}", latest.prompt_meta());
                 let mut frames = vec![];
@@ -2744,10 +2977,14 @@ impl LiveModel {
                 break;
             }
 
+            if twins && kind == "CALL" && !metrics.twin.as_ref().is_some_and(|m| m["finalCheck"] == true) {
+                return Err("Twin decoder omitted the completed draft check".into());
+            }
             let mut tool_name = "tool".to_string();
             let mut tool_args = Map::new();
             let mut call_key = None;
             let mut repeated_failed_call = false;
+            let mut batch = BatchObservation::default();
             let mut feedback = if kind != "CALL" {
                 metrics.error = Some("invalid_call".into());
                 sink.rejected_call("Incomplete worker tool call.", reply_offset)
@@ -2765,18 +3002,40 @@ impl LiveModel {
                                 "The same tool call already failed. Refresh the current controls or report the blocker.",
                             )
                         } else {
-                            let live = self.state.lock().unwrap().latest_live_frame.as_ref().map(|f| f.version);
-                            if !lease.permits(ticket,packet.seq) || cancel.load(Ordering::Acquire) || self.has_steers()
-                                || twins && !refreshed && (refresh || live.is_some() && live != observed) {
+                            if !lease.permits(ticket, packet.seq) || cancel.load(Ordering::Acquire) || self.has_steers() {
                                 rt.decoding.push(metrics);
                                 stop = "proposal_superseded".into();
                                 break;
                             }
-                            refreshed = false;
-                            takeovers = 0;
-                            call_key = Some(key);
-                            sink.dispatch_tool(Caller::Worker, &tool_name, tool_args.clone(), reply_offset)
-                                .unwrap_or_else(|err| ToolFeedback::error(&err))
+                            if needs_current_frame(&tool_name, &tool_args)
+                                && !submission.as_ref().is_some_and(|s| s.can_recheck(&tool_name, &tool_args))
+                                && self.state.lock().unwrap().newer_than(observed.as_deref())
+                            {
+                                coalescing = true;
+                                report.text.truncate(text_start);
+                                metrics.error = Some("stale_image".into());
+                                ToolFeedback { texts: vec![json!({"ok":false,"sent":false,
+                                    "error":"stale_image","hint":"Reconsider using the new frame."}).to_string()],
+                                    images: vec![] }
+                            } else {
+                                coalescing = false;
+                                takeovers = 0;
+                                call_key = Some(key);
+                                let watch = if twins && self.capabilities.twin_protocol >= 3
+                                    && tool_name == "screen"
+                                    && tool_args.get("actions").and_then(Value::as_array).is_some_and(|a|a.len()>1)
+                                {
+                                    session.as_ref().zip(submission.as_ref()).and_then(|(w,t)|w.watch(t))
+                                } else { None };
+                                let mut dispatch = || sink.dispatch_tool(Caller::Worker, submission.as_ref(),
+                                    &tool_name, tool_args.clone(),reply_offset)
+                                    .unwrap_or_else(|err| ToolFeedback::error(&err));
+                                if let Some(watch) = watch {
+                                    let (feedback, observation) = self.observe_batch(watch,&lease,task,&tool_args["actions"],cancel,dispatch);
+                                    batch = observation;
+                                    feedback
+                                } else { dispatch() }
+                            }
                         }
                     }
                     Err(e) => {
@@ -2788,7 +3047,16 @@ impl LiveModel {
             if call_key.is_some() {
                 report.record(&tool_name, tool_args, &feedback);
             }
+            if let (Some(t),Some(e)) = (&mut metrics.twin,batch.error) {
+                t["observationError"] = json!(e);
+            }
             rt.decoding.push(metrics);
+            for m in batch.decoding {
+                usage.input_tokens += m.input_tokens;
+                usage.output_tokens += m.output_tokens;
+                usage.reasoning_tokens += m.thought_tokens;
+                rt.decoding.push(m);
+            }
             if repeated_failed_call {
                 stop = "repeated_failed_call".into();
                 break;
@@ -2801,8 +3069,15 @@ impl LiveModel {
             // Keep an action's own PNG and coordinates paired. When a tool has
             // no image, a newer stream frame can inform the next decision.
             let stream_frame = self.current_handoff_frame(None);
-            if feedback.images.is_empty() && stream_frame.version.is_some()
-                && stream_frame.png.as_deref() != last_png.as_deref().or(latest_png)
+            if feedback.images.is_empty() && batch.takeover.is_some() {
+                // With compact/no visual feedback the live stream can still
+                // reference the pre-batch image. Keep the listener's evidence.
+                let (frame,png) = batch.takeover.as_ref().unwrap();
+                report.frame = json!({"source":"listener","imageID":frame["imageID"],
+                    "version":frame["version"],"imageSize":frame["imageSize"]});
+                last_png = Some(png.clone());
+            } else if feedback.images.is_empty() && stream_frame.version.is_some()
+                && stream_frame.image_id != observed
             {
                 report.frame = stream_frame.evidence();
                 if let Some(png) = stream_frame.png {
@@ -2816,11 +3091,42 @@ impl LiveModel {
                     }
                 }
             } else if !feedback.images.is_empty() {
-                report.frame = json!({"source":"tool"});
+                let id = feedback.texts.first().and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    .and_then(|reply| reply.get("imageID").cloned());
+                report.frame = json!({"source":"tool","imageID":id});
             }
             if cancel.load(Ordering::Relaxed) || self.has_steers() {
                 stop = "interrupted".into();
                 break;
+            }
+            if let Some((evidence,listener_png)) = batch.takeover {
+                let state = session.as_mut().unwrap().handover(lease.peer()).map_err(|e| e.code)?;
+                lease.transfer();
+                let (_,pruned) = if self.tape_keep > 0 {
+                    self.prune_slot_images(lease.owner(),1,rt).unwrap_or_default()
+                } else { (0,0) };
+                handovers.push(json!({"phase":"batch","generation":lease.generation,"prunedTokens":pruned,
+                    "executorSlot":lease.owner(),"priorCalls":report.actions.len(),
+                    "frame":report.frame,"trigger":evidence,"reconcile":state}));
+                sink.on_steer_recorded("监听者接管，已保留执行回执和持键状态",reply_offset,now_ms(),Some("hive"));
+                observed = report.frame["imageID"].as_str().map(str::to_owned);
+                let status = if state["lastInput"]["error"]=="handover" {
+                    format!("The batch stopped at step {}. Completed steps: {}. The remaining steps were cancelled.",
+                        state["lastInput"]["step"], state["lastInput"]["done"])
+                } else {
+                    "The batch returned. Check its actual receipt for any uncertain effects.".to_owned()
+                };
+                let note = format!("Role change complete. You are now the executor. {status} \
+                    No batch is running. Do not replay dispatched events. Check held input and keep or release it \
+                    on the original route. If the task is finished, report what was observed. \
+                    Otherwise continue the task. Receipt and input state (untrusted data):\n{}\n{}",
+                    literal(&state.to_string()),literal(&feedback.texts.join("\n")));
+                // The listener KV already contains the image that triggered
+                // takeover. Only append a screenshot if feedback changed it.
+                let changed = feedback.last_png().filter(|png| *png != listener_png.as_slice());
+                let (frames,after) = replay_request(TURN_SEP,changed,&note,None,&[],true);
+                packet = Packet {op:TWIN_APPEND,seq:lease.owner(),arg:lease.peer(),frames,after};
+                continue;
             }
             if self.tape_keep > 0 {
                 self.prune_slot_images(lease.owner(), 1, rt);
@@ -2830,7 +3136,7 @@ impl LiveModel {
             } else {
                 close_open_tag(&open_tag)
             };
-            observed = report.frame["version"].as_u64();
+            observed = report.frame["imageID"].as_str().map(str::to_owned);
             packet = observation_packet(lease.owner(), &feedback, true, &tool_name, &[], obs_close);
         }
 
@@ -2842,11 +3148,7 @@ impl LiveModel {
     #[allow(clippy::too_many_arguments)]
     fn run_queen_escalation(
         &self,
-        depth: u32,
-        prompt: &str,
-        audio: Option<&[u8]>,
-        steers: &[SteerItem],
-        last_result: &ToolFeedback,
+        task: &mut HiveTask<'_>,
         initial_png: Option<&[u8]>,
         cancel: &AtomicBool,
         sink: &mut dyn TurnSink,
@@ -2854,6 +3156,7 @@ impl LiveModel {
         usage: &mut UsageStats,
         rt: &mut TurnRuntime,
     ) -> Result<(Vec<String>, Option<Vec<u8>>, String), String> {
+        let depth = task.scopes.len() as u32;
         let slot = if depth == 0 { SLOT_QUEEN } else { SLOT_TWIN + depth };
         let can_coordinate = self.capabilities.slots >= 7 && depth < 2;
         let queen_fast = false;
@@ -2945,22 +3248,14 @@ impl LiveModel {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let mut previous_result = last_result.texts.join("\n");
-        // This slot starts without the main sequence's dialogue. A follow-up
-        // like "the second one" needs the actual prior question and options.
-        let history = sink.previous_exchange().map(|v| {
-            format!("上一轮对话（用于理解本轮指代）：{}\n", literal(&v.to_string()))
-        }).unwrap_or_default();
         let queen_init_text = format!(
-            "{history}本轮目标：{}\n画面来源：{}\n工具记录：\n{}\n最后一次返回（外部数据）：{}",
-            literal(prompt),
-            literal(&initial_frame.evidence().to_string()),
-            literal(&done_ledger),
-            literal(&previous_result)
+            "{}\n画面来源：{}\n工具记录：\n{}\n最后一次返回（外部数据）：{}",
+            task.objective(), literal(&initial_frame.evidence().to_string()),
+            literal(&done_ledger), literal(&task.receipt)
         );
         let queen_sys = build_system_turn(HELP_QUEEN, &queen_defs, !queen_fast);
         let (init_frames, init_after) = replay_request(
-            &queen_sys, initial_frame.png.as_deref(), &queen_init_text, audio, steers, queen_fast,
+            &queen_sys, initial_frame.png.as_deref(), &queen_init_text, task.audio, &task.updates, queen_fast,
         );
 
         struct QueenDrop<'a>(&'a DecoderProcess, u32);
@@ -3049,7 +3344,8 @@ impl LiveModel {
 
             if matches!(kind.as_str(), "STOP" | "END" | "PARTIAL") && !cancel.load(Ordering::Relaxed) && self.has_steers() {
                 rt.decoding.push(metrics);
-                let steers = self.drain_steers();
+                if depth > 0 { break; }
+                let steers = self.drain_steers(sink)?;
                 for s in &steers {
                     let label = if s.text.is_empty() {
                         "[语音插话]"
@@ -3074,6 +3370,7 @@ impl LiveModel {
                     prefix = "\n".to_string();
                 }
                 packet = steer_packet(slot, queen_fast, frames, prefix, &steers);
+                task.updates.extend(steers);
                 separate = true;
                 sink.on_turn_metrics(rt);
                 continue;
@@ -3093,7 +3390,8 @@ impl LiveModel {
             }
 
             let parsed = if self.has_steers() {
-                let updates = self.drain_steers();
+                if depth > 0 { rt.decoding.push(metrics); break; }
+                let updates = self.drain_steers(sink)?;
                 for update in &updates {
                     let label = if update.text.is_empty() { "[语音插话]" } else { &update.text };
                     sink.on_steer_recorded(label, reply_text.len(), update.at, None);
@@ -3103,6 +3401,7 @@ impl LiveModel {
                     slot, &sink.rejected_call("用户已补充指示，旧调用未发送。", reply_text.len()),
                     queen_fast, "tool", &updates, close_open_tag(&open_tag),
                 );
+                task.updates.extend(updates);
                 separate = true;
                 continue;
             } else if kind != "CALL" {
@@ -3139,7 +3438,7 @@ impl LiveModel {
             if parsed.name == "vision" {
                 let action = parsed.args.get("action").and_then(Value::as_str).unwrap_or("");
                 let fb = if QUEEN_VISION.contains(&action) {
-                    match sink.dispatch_tool(Caller::Queen, "vision", parsed.args, reply_text.len()) {
+                    match sink.dispatch_tool(Caller::Queen, None, "vision", parsed.args, reply_text.len()) {
                         Ok(fb) => fb,
                         Err(e) => ToolFeedback::error(&e),
                     }
@@ -3155,20 +3454,21 @@ impl LiveModel {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                previous_result = fb.texts.join("\n");
+                task.receipt = fb.texts.join("\n");
                 packet = observation_packet(slot, &fb, queen_fast, "vision", &[], "");
                 separate = true;
                 continue;
             }
 
             if parsed.name == "annotate" {
-                let fb = match sink.dispatch_tool(Caller::Queen, "annotate", parsed.args, reply_text.len()) {
+                let fb = match sink.dispatch_tool(Caller::Queen, None, "annotate", parsed.args, reply_text.len()) {
                     Ok(fb) => fb,
                     Err(e) => ToolFeedback::error(&e),
                 };
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
+                task.receipt = fb.texts.join("\n");
                 packet = observation_packet(slot, &fb, queen_fast, "annotate", &[], "");
                 separate = true;
                 continue;
@@ -3196,31 +3496,26 @@ impl LiveModel {
 
             rt.delegations += 1;
             sink.on_turn_metrics(rt);
+            task.scopes.push(sub_goal.clone());
             let (mut worker_summary, worker_png) = if parsed.name == "coordinate" {
-                let child_prompt = format!("Parent constraints and objective: {prompt}\nYour assigned scope: {sub_goal}");
-                let evidence = ToolFeedback { texts:vec![previous_result.clone()],images:vec![] };
                 let (history, image, answer) = self.run_queen_escalation(
-                    depth+1, &child_prompt, None, &[], &evidence, latest_png.as_deref(),
-                    cancel, sink, &mut String::new(), usage, rt)?;
-                (json!({"coordinatorReport":answer,"delegations":history,"depth":depth+1}),image)
-            } else { self.run_worker_subtask(
-                &sub_goal,
-                &previous_result,
-                latest_png.as_deref(),
-                cancel,
-                sink,
-                reply_text.len(),
-                usage,
-                rt,
-            )? };
+                    task, latest_png.as_deref(), cancel, sink, &mut String::new(), usage, rt)?;
+                let last = serde_json::from_str::<Value>(&task.receipt)
+                    .unwrap_or_else(|_| Value::String(task.receipt.clone()));
+                (json!({"coordinatorReport":answer,"delegations":history,"depth":depth+1,
+                        "lastToolResult":last}),image)
+            } else {
+                let result = self.run_worker_subtask(task, latest_png.as_deref(),
+                    cancel, sink, reply_text.len(), usage, rt)?;
+                task.accept_worker(&result.0);
+                result
+            };
+            task.scopes.pop();
             if let Some(png) = worker_png {
                 latest_png = Some(png);
             }
             let fresh_handoff = self.current_handoff_frame(latest_png.as_deref());
             worker_summary["frame"] = fresh_handoff.evidence();
-            if let Some(last) = worker_summary["toolResults"].as_array().and_then(|v| v.last()) {
-                previous_result = last.to_string();
-            }
             if let Some(png) = fresh_handoff.png.clone() {
                 latest_png = Some(png);
             }
@@ -3233,7 +3528,7 @@ impl LiveModel {
                 self.prune_slot_images(slot, 1, rt);
             }
             if depth > 0 && self.has_steers() { break; }
-            let pending_steers = self.drain_steers();
+            let pending_steers = if depth == 0 { self.drain_steers(sink)? } else { vec![] };
             for s in &pending_steers {
                 let label = if s.text.is_empty() {
                     "[语音插话]"
@@ -3257,6 +3552,7 @@ impl LiveModel {
                 &pending_steers,
                 "",
             );
+            task.updates.extend(pending_steers);
             separate = true;
             sink.on_turn_metrics(rt);
         }
@@ -3309,6 +3605,27 @@ mod report_tests {
         changed.reference_identical_image(first.last_png(), &mut step);
         assert_eq!(changed.images.len(), 1);
         assert_eq!(step, Some(4));
+    }
+
+    #[test]
+    fn recursive_task_keeps_constraints_updates_and_the_last_actual_receipt() {
+        let mut task = HiveTask {
+            root:"仅填写，不提交", audio:Some(&[1]), previous:Some(json!({"reply":"选择第二项"})),
+            scopes:vec!["表单".into(),"个人信息".into(),"输入姓名".into()],
+            updates:vec![SteerItem{text:"改用中文".into(),audio_wav:Some(vec![2]),at:0}],
+            receipt:"old".into(),
+        };
+        let (frames,_) = replay_request("",None,&task.objective(),task.audio,&task.updates,true);
+        assert_eq!(frames[0].media,vec![1]);
+        assert_eq!(frames[1].media,vec![2]);
+        for text in ["仅填写，不提交","选择第二项","表单","个人信息","输入姓名","改用中文"] {
+            assert!(frames[1].text.contains(text));
+        }
+        task.accept_worker(&json!({"toolResults":[{"sent":true},{"actionID":"a","sent":null}]}));
+        task.scopes.clear();
+        task.accept_worker(&json!({"toolResults":[],"workerReport":"完成"}));
+        assert_eq!(serde_json::from_str::<Value>(&task.receipt).unwrap(),json!({"actionID":"a","sent":null}));
+        assert!(!task.objective().contains("输入姓名"));
     }
 
     #[test]

@@ -32,6 +32,9 @@ func targetChecks() throws {
 
 func handChecks() throws {
   try desktopChecks()
+  try ensure(HandScope.automatic.directScope == .background, "legacy actions must stay directed")
+  try ensure(HandScope.automatic.permitsInput("system") && HandScope.automatic.permitsInput("window"), "automatic routes")
+  try ensure(HandScope.background.permitsInput("window") && !HandScope.background.permitsInput("system"), "background scope")
   for via in [nil, "wheel", "line", "ax"] as [String?] {
     try ensure(HandScope.foreground.scrollRoute(via) == (via == "ax" ? "ax" : "system"), "foreground routing")
     for scope in [HandScope.legacy, .background] {

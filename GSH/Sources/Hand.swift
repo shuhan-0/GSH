@@ -2,7 +2,13 @@ import AppKit
 
 // Scope is pinned while pairing and cannot be changed by an action.
 enum HandScope: String {
-  case background, foreground, legacy
+  case background, foreground, legacy, automatic
+
+  // Only event batches opt into foreground routing. Legacy commands stay directed.
+  var directScope: HandScope { self == .automatic ? .background : self }
+  func permitsInput(_ via: String) -> Bool {
+    (via == "window" && directScope == .background) || (via == "system" && self == .automatic)
+  }
   // A cooperative action is always addressed in the target window's own coordinates.
   func checkBackgroundTarget(_ request: Object, _ destination: Destination?) throws {
     guard request["backgroundPID"] != nil else { return }

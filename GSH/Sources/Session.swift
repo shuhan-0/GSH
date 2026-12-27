@@ -152,7 +152,7 @@ final class Session: ObservableObject {
       arm()
       if !armed {
         let reason = suspended ? "target_suspended" :
-          wanted == .background ? "control_unavailable" : "target_activation_failed"
+          wanted.directScope == .background ? "control_unavailable" : "target_activation_failed"
         disarm()
         throw Problem(reason)
       }
@@ -189,7 +189,7 @@ final class Session: ObservableObject {
     captureEpoch += 1
     eye.reset()
     cancel()
-    if !paired(writer) || scope != .background { disarm() }
+    if !paired(writer) || scope.directScope != .background { disarm() }
     references.removeAll()
     order.removeAll()
     motion.removeAll()
@@ -287,7 +287,7 @@ final class Session: ObservableObject {
       info = "需要 macOS 15.2+ 的窗口或显示器共享"
       return
     }
-    guard !suspended || (scope == .background && paired(requested)) else { return }
+    guard !suspended || (scope.directScope == .background && paired(requested)) else { return }
     guard !requested.isEmpty else {
       info = "请先由客户端发起授权请求"
       return
@@ -505,7 +505,7 @@ final class Session: ObservableObject {
     let r = m.stats
     return [
       "api": "0.7", "release": "1.1.2", "build": Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "",
-      "backgroundPointer": PointerRoute.backgroundDefault.rawValue, "features": ["vision.v1", "event-wait.v1", "stream.v1", "hand.v1","pair.v1","desktop.v1","motion.v1","pointer-route.v1","background-window.v1"],
+      "backgroundPointer": PointerRoute.backgroundDefault.rawValue, "features": ["vision.v1", "event-wait.v1", "stream.v1", "hand.v1","pair.v1","desktop.v1","motion.v1","pointer-route.v1","background-window.v1","system-input.v1"],
       "actionSeq":actionSeq, "desktop": desktopEnabled, "windowControl": canControl, "exercise": m.exercise, "vision": eye.status, "coveredInputs": m.coveredInputs,
       "suspended": suspended,
       "captureEpoch": captureEpoch, "content": content,
@@ -611,7 +611,8 @@ final class Session: ObservableObject {
     } else if q["window"] != nil { throw Problem("invalid_window") }
     var routedFrame: CGRect?
     let lab = m.lab
-    let bound = scope
+    let originalScope = scope
+    let bound = originalScope.directScope
     let backgroundPointer = bound == .background && lab == nil
       && ["click","move","scroll","flow"].contains(op) && q["via"] as? String != "ax"
     let pointerRoute: PointerRoute
@@ -677,7 +678,7 @@ final class Session: ObservableObject {
       }
       if lab == nil {
         try bound.check(op, front: source.map { NSWorkspace.shared.frontmostApplication?.processIdentifier == $0.pid })
-        try ensure(self.scope == bound, "scope_mismatch")
+        try ensure(self.scope == originalScope, "scope_mismatch")
         try ensure(
           self.armed && self.online && self.writer == client
             && (screen != nil || self.m.selected?.windowID == source?.id), "请先为当前客户端授权")
@@ -985,7 +986,7 @@ final class Session: ObservableObject {
     if op == "status" { return status() }
     try ensure(q["session"] as? String == version, "请绑定当前会话")
     if suspended {
-      let backgroundRequest = op == "request" && q["scope"] as? String == "background"
+      let backgroundRequest = op == "request" && ["background","automatic"].contains(q["scope"] as? String ?? "")
         && paired(q["client"] as? String ?? "")
       if !backgroundRequest && !["visual-pair", "visual-check", "visual-close", "visual-forget",
         "cancel", "receipt", "jobs", "release", "hand-status"].contains(op) {
@@ -1010,7 +1011,9 @@ final class Session: ObservableObject {
       try ensure(visualToken==id,"pair_expired_or_busy")
       if op=="visual-forget" {disarm()}
       if op=="visual-close"{disarm();resetPair()}
-      return ["granted":visualGranted,"captureEpoch":captureEpoch,"suspended":suspended,"controlScope":armed && writer==helperClient ? scope.rawValue : "none","client":visualGranted ? helperClient:"","axTrusted":AXIsProcessTrusted(),"windowControl":canControl,"desktop":desktopEnabled,"window":inputTarget?.id as Any? ?? NSNull()]
+      let exact = op == "visual-check" && scope == .automatic && front == true
+        && inputTarget.map { WindowInput.isForeground($0) } == true
+      return ["granted":visualGranted,"exactForeground":exact,"captureEpoch":captureEpoch,"suspended":suspended,"controlScope":armed && writer==helperClient ? scope.rawValue : "none","client":visualGranted ? helperClient:"","axTrusted":AXIsProcessTrusted(),"windowControl":canControl,"desktop":desktopEnabled,"window":inputTarget?.id as Any? ?? NSNull()]
     case "windows":
       try ensure(visualGranted, "pair_required")
       if q["catalog"] as? Bool == true, let display = m.sharedDisplay {
@@ -1067,6 +1070,9 @@ final class Session: ObservableObject {
         } else if q["window"] != nil {
           try ensure(q["window"] as? UInt32 == m.selected?.windowID, "window_not_shared")
         }
+        if wanted == .automatic {
+          try ensure(!desktopEnabled && paired(client) && inputTarget != nil, "window_required")
+        }
         try request(client, scope: wanted)
         if wanted == .foreground && armed && paired(client) {
           windowReady = await focusRequestedWindow(client)
@@ -1087,8 +1093,9 @@ final class Session: ObservableObject {
         "windowReady": windowReady as Any? ?? NSNull(), "targetFront": front as Any? ?? NSNull(), "axTrusted": AXIsProcessTrusted(),
       ]
     case "input":
-      guard q["via"] as? String == "window" else { throw Problem("system_input_unsupported") }
-      guard scope == .background, !desktopEnabled, armed, writer == q["client"] as? String,
+      guard let via = q["via"] as? String, scope.permitsInput(via) else { throw Problem("invalid_via") }
+      let system = via == "system"
+      guard !desktopEnabled, armed, writer == q["client"] as? String,
             paired(writer), let target = inputTarget else { throw Problem("control_required") }
       guard let body = q["event"] as? Object, let id = q["action_id"] as? String,
             (1...96).contains(id.utf8.count), receipts[id] == nil else { throw Problem("invalid_action_id") }
@@ -1099,7 +1106,11 @@ final class Session: ObservableObject {
       try ensure(!performing || release, "input_busy")
       if windowInput?.target != target {
         windowInput?.releaseAll()
-        windowInput = WindowInput(target)
+        windowInput = WindowInput(target, system: system)
+      }
+      if let old = windowInput, old.system != system {
+        try ensure(!old.held && !performing, "input_route_held")
+        windowInput = WindowInput(target, system: system)
       }
       guard let input = windowInput else { throw Problem("window_required") }
       if !release { performing = true }

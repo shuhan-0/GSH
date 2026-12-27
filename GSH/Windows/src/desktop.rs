@@ -96,6 +96,9 @@ impl Window {
     pub fn minimized(self) -> bool {
         unsafe { IsIconic(hwnd(self.id)).as_bool() }
     }
+    pub fn exact_foreground(self) -> bool {
+        unsafe { GetForegroundWindow() == hwnd(self.id) }
+    }
     pub fn foreground(self) -> bool {
         unsafe {
             let active = GetForegroundWindow();

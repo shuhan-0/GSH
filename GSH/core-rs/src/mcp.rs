@@ -481,6 +481,17 @@ pub fn execute_tool_call(
     args: Value,
     cancel: &AtomicBool,
 ) -> (CallOutput, bool) {
+    execute_worker_tool_call(client, tool_list, name, args, cancel, None)
+}
+
+pub fn execute_worker_tool_call(
+    client: &GshClient,
+    tool_list: &[Value],
+    name: &str,
+    args: Value,
+    cancel: &AtomicBool,
+    submission: Option<&crate::client::WorkerSubmission>,
+) -> (CallOutput, bool) {
     let Some(tool) = tool_list.iter().find(|t| t["name"].as_str() == Some(name)) else {
         return (
             CallOutput {
@@ -505,7 +516,7 @@ pub fn execute_tool_call(
             return Err(CoreError::new("audio_action_required"));
         }
         validate_schema(&args, &tool["inputSchema"], "arguments")?;
-        let mut out = client.call(name, args, cancel)?;
+        let mut out = client.call_with_worker(name, args, cancel, submission)?;
         if let Some(obj) = out.data.as_object_mut() {
             if let Some(err) = obj.get("error").and_then(Value::as_str).map(str::to_string) {
                 if !obj.contains_key("hint") {

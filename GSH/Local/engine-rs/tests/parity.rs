@@ -96,6 +96,11 @@ fn parse_call_matches_js_gemma_aliases_json_and_coercion() {
         })
     );
 
+    let waits = parse_call(r#"call:screen{actions:[{waitMs:4000},{op:<|"|>key<|"|>,key:<|"|>KeyB<|"|>,waitMs:5}],waitMs:30}"#, &tools).unwrap();
+    assert_eq!(waits.args["actions"][0],json!({"op":"wait","ms":4000}));
+    assert_eq!(waits.args["actions"][1],json!({"op":"key","key":"KeyB","waitMs":5}));
+    assert_eq!(waits.args["waitMs"],30);
+
     // gsh verb aliases + check defaults
     assert_eq!(
         as_json(parse_call(r#"call:gsh{op:<|"|>click<|"|>,name:<|"|>Submit<|"|>}"#, &tools).unwrap()),

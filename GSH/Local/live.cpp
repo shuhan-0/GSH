@@ -8,7 +8,7 @@
 // Protocol: READY <n_ctx> live-v3 vision=<0|1> audio=<0|1> sr=<hz> slots=<n> can_shift=<0|1>
 // Packet header: <op> <seq> <arg> <n_frames> <after_len>\n
 // Ops: 1=Begin, 2=Append, 3=Prime, 4=Interrupt, 5=Speculate, 6=Rollback,
-//      7=Fork(dst=seq,src=arg), 8=Drop(seq), 9=PruneImages(seq,keep=arg), 10=Twin(executor=seq,listener=arg)
+//      7=Fork(dst=seq,src=arg), 8=Drop(seq), 9=PruneImages(seq,keep=arg), 10=Twin(executor=seq,listener=arg), 11=Observe(listener=seq)
 #include "llama.h"
 #include "mtmd-helper.h"
 #include <algorithm>
@@ -108,7 +108,7 @@ enum Op {
     Rollback = 6,
     Fork = 7,
     Drop = 8,
-    PruneImages = 9, Twin = 10,
+    PruneImages = 9, Twin = 10, Observe = 11,
 };
 
 enum MediaKind { MediaImage = 0, MediaAudioBuf = 1 };
@@ -129,7 +129,7 @@ struct Packet {
     bool receive() {
         size_t count = 0, after_len = 0;
         if (!(std::cin >> op >> seq >> arg >> count >> after_len)) return false;
-        check(op >= Begin && op <= Twin, "invalid operation");
+        check(op >= Begin && op <= Observe, "invalid operation");
         check(seq >= 0 && seq < MAX_SLOTS, "invalid sequence slot");
         check(count <= 16, "too many frames");
         check(std::cin.get() == '\n', "invalid header");
@@ -161,6 +161,8 @@ struct SeqState {
     size_t ckpt_used = 0;
     size_t ckpt_images = 0;
     std::vector<ImageSpan> images;
+    string listener_close;
+    bool prior_call = false;
 
     void reset() {
         pos = 0;
@@ -168,6 +170,8 @@ struct SeqState {
         active = false;
         clear_ckpt();
         images.clear();
+        listener_close.clear();
+        prior_call = false;
     }
 
     void clear_ckpt() {
@@ -177,6 +181,22 @@ struct SeqState {
         ckpt_images = 0;
     }
 };
+
+// Token pieces may split a UTF-8 scalar. Keep its leading bytes until the
+// continuation arrives rather than clipping either end of a public draft.
+static string complete_text(string &pending) {
+    size_t n = pending.size();
+    if (n) {
+        size_t start = n - 1;
+        while (start && (static_cast<unsigned char>(pending[start]) & 0xc0) == 0x80) --start;
+        unsigned char c = pending[start];
+        size_t width = c < 0xc0 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        if (start + width > n) n = start;
+    }
+    string text = pending.substr(0, n);
+    pending.erase(0, n);
+    return text;
+}
 
 struct CachedEmbd {
     string key;
@@ -196,7 +216,33 @@ class LiveDecoder {
     std::array<SeqState, MAX_SLOTS> slots{};
     std::deque<CachedEmbd> embd_cache;
 
+    // Unified KV cells count once, even when a prefix belongs to several
+    // sequences. Each fork shares its source's prefix with the same ancestors.
+    std::array<std::array<size_t, MAX_SLOTS>, MAX_SLOTS> shared{};
+    int listener = -1;
+    size_t shared_images = 0;
+
+    size_t pool_used() const {
+        size_t total = 0;
+        for (int i = 0; i < MAX_SLOTS; ++i) {
+            size_t overlap = 0;
+            for (int j = 0; j < i; ++j) overlap = std::max(overlap, shared[i][j]);
+            total += slots[i].used - overlap;
+        }
+        return total;
+    }
+
+    void fork_prefix(int src, int dst) {
+        llama_memory_seq_cp(llama_get_memory(ctx), src, dst, 0, -1);
+        slots[dst] = slots[src];
+        for (int i = 0; i < MAX_SLOTS; ++i) {
+            if (i != dst) shared[i][dst] = shared[dst][i] = i == src ? slots[src].used : shared[src][i];
+        }
+    }
+
     void clear_slot(int seq) {
+        if (listener >= 0 && (seq == listener || seq == 5-listener)) listener = -1;
+        for (int i = 0; i < MAX_SLOTS; ++i) shared[seq][i] = shared[i][seq] = 0;
         llama_memory_seq_rm(llama_get_memory(ctx), seq, -1, -1);
         slots[seq].reset();
     }
@@ -335,6 +381,7 @@ class LiveDecoder {
         size_t freed = 0;
         // Excise from newest-to-drop down to oldest so earlier spans' indices stay valid during loop.
         for (size_t idx = drop_n; idx-- > 0;) {
+            if (seq == listener && idx < shared_images) break;
             const auto span = s.images[idx];
             const llama_pos delta = span.p1 - span.p0;
             if (delta <= 0) continue;
@@ -394,6 +441,18 @@ public:
             check(static_cast<unsigned>(seq) < llama_n_seq_max(ctx), "inactive sequence slot");
             auto &slot = slots[seq];
 
+            // A completed proposal leaves a listener for the in-flight
+            // batch. Retire the sibling before any shared position shift.
+            if ((seq == 1 || seq == 4) && listener >= 0 &&
+                (pkt.op == PruneImages || pkt.op == Twin || pkt.op == Prime || pkt.op == Fork)) {
+                clear_slot(5-seq);
+            }
+            if (pkt.op == Observe) {
+                check(listener == seq, "no pending twin proposal");
+                size_t removed = 0;
+                prune_old_images(seq, 1, removed);
+            }
+
             if (pkt.op == Drop) {
                 clear_slot(seq);
                 std::cout << "DROPPED " << seq << " " << elapsed_us(start) << std::endl;
@@ -423,8 +482,7 @@ public:
                 check(src >= 0 && src < MAX_SLOTS && src != seq, "invalid fork source");
                 check(slots[src].active && !slots[src].has_ckpt, "fork source unavailable");
                 clear_slot(seq);
-                llama_memory_seq_cp(llama_get_memory(ctx), src, seq, 0, -1);
-                slot = slots[src];
+                fork_prefix(src,seq);
                 slot.clear_ckpt();
                 if (!pkt.frames.empty() || !pkt.after.empty()) {
                     // Optional suffix prefill on forked slot (e.g. Worker system/goal setup).
@@ -456,7 +514,7 @@ public:
                     check(mtmd_tokenize_from_parts(vision, chunks.get(), parts.data(), parts.size(), false) == 0,
                           "fork tokenization failed");
                     const size_t appended = mtmd_helper_get_n_tokens(chunks.get());
-                    if (slot.used + appended + 1 > llama_n_ctx(ctx)) {
+                    if (pool_used() + appended + 1 > llama_n_ctx(ctx)) {
                         clear_slot(seq);
                         std::cout << "FULL " << slot.used << " " << appended << std::endl;
                         continue;
@@ -469,6 +527,13 @@ public:
                 continue;
             }
 
+            // A listener may be in a private channel when a frame arrives
+            // or ownership changes. Balance the channel without losing its KV.
+            if ((pkt.op == Twin || pkt.op == Observe) && !slot.listener_close.empty()) {
+                auto &first = pkt.frames.empty() ? pkt.after : pkt.frames.front().text;
+                first.insert(0,slot.listener_close);
+                slot.listener_close.clear();
+            }
             const bool fresh = (pkt.op == Begin || pkt.op == Prime);
             if (!fresh) {
                 check(slot.active, pkt.op == Speculate ? "cannot speculate before begin or prime" : "cannot append before begin or prime");
@@ -515,7 +580,10 @@ public:
 
             const size_t appended = mtmd_helper_get_n_tokens(chunks.get());
             const size_t base_used = fresh ? 0 : (pkt.op == Speculate && slot.has_ckpt ? slot.ckpt_used : slot.used);
-            if (base_used + appended + 1 > llama_n_ctx(ctx)) {
+            // A fresh prefill replaces only cells unique to this sequence.
+            const size_t overlap = *std::max_element(shared[seq].begin(),shared[seq].end());
+            const size_t effective = pool_used() - slot.used + std::max(base_used,overlap);
+            if (effective + appended + 1 > llama_n_ctx(ctx)) {
                 if (pkt.op == Speculate && slot.has_ckpt) {
                     restore_ckpt(seq);
                     slot.clear_ckpt();
@@ -542,7 +610,7 @@ public:
 
             const size_t reused = slot.used;
             long long vit_us = 0, llm_us = 0;
-            const bool need_logits = (pkt.op == Begin || pkt.op == Append || pkt.op == Twin);
+            const bool need_logits = (pkt.op == Begin || pkt.op == Append || pkt.op == Twin || pkt.op == Observe);
             eval_chunks_cached(seq, chunks.get(), media_hashes, need_logits, vit_us, llm_us);
             slot.used += appended;
             slot.active = true;
@@ -563,16 +631,57 @@ public:
             const int peer = pkt.arg;
             const auto prefix = slot;
             bool hidden = !twin && pkt.arg != 0;
-            bool watching = false;
-            size_t paired = 0, observer_tokens = 0, votes = 0, next_watch = 3, passes = 0;
-            string visible, decision;
+            size_t paired = 0, observer_tokens = 0, updates = 0, listener_input = 0;
+            bool final_check = false;
+            string pending, decision, public_text;
             auto observer = owned<llama_sampler_free>(llama_sampler_init_greedy());
             if (twin) {
                 check(llama_n_seq_max(ctx) >= 5 && ((seq == 1 && peer == 4) || (seq == 4 && peer == 1)), "invalid twins");
                 clear_slot(peer);
-                llama_memory_seq_cp(llama_get_memory(ctx), seq, peer, 0, slot.pos);
-                slots[peer] = prefix;
+                fork_prefix(seq,peer);
+                listener = peer;
+                shared_images = prefix.images.size();
             }
+            // Keep a single independent KV suffix throughout this proposal.
+            // No listener text goes to stdout, tool parsing, or the executor.
+            auto sample_listener = [&]() {
+                auto id = llama_sampler_sample(observer.get(), ctx, -1);
+                ++observer_tokens;
+                char piece[1024];
+                int len = llama_token_to_piece(vocab, id, piece, sizeof(piece), 0, true);
+                check(len >= 0, "listener token conversion failed");
+                if (!final_check) {
+                    auto &close = slots[twin ? peer : seq].listener_close;
+                    const string token(piece,len);
+                    if (token == "<|channel>") close = "\n<channel|>\n";
+                    if (token == "<|tool_call>") close = "<tool_call|>\n";
+                    if (token == "<channel|>" || token == "<tool_call|>") close.clear();
+                }
+                decision.append(piece, len);
+                return id;
+            };
+            auto signal = [&]() {
+                auto end = decision.find_last_not_of(" \t\r\n");
+                if (end == string::npos) return string();
+                auto line = decision.find_last_of("\r\n", end);
+                auto start = decision.find_first_not_of(" \t", line == string::npos ? 0 : line+1);
+                return decision.substr(start, end+1-start);
+            };
+            // A token at a line's beginning may be part of prose (e.g.
+            // "TAKE a look"). Peek only the listener's greedy continuation,
+            // after advancing the candidate. The peek adds no KV cells.
+            auto complete_signal = [&]() {
+                const auto end = decision.find_last_not_of(" \t\r\n");
+                if (decision.find_first_of("\r\n",end+1) != string::npos) return true;
+                const auto id = llama_sampler_sample(observer.get(),ctx,-1);
+                if (llama_vocab_is_eog(vocab,id)) return true;
+                char buf[1024];
+                int n = llama_token_to_piece(vocab,id,buf,sizeof(buf),0,true);
+                check(n >= 0,"listener delimiter conversion failed");
+                const string part(buf,n);
+                const auto first = part.find_first_not_of(" \t");
+                return part == "<turn|>" || (first != string::npos && (part[first]=='\n' || part[first]=='\r'));
+            };
             bool inside = false;
             bool channel_open = false;
             CodeSpan code;
@@ -588,33 +697,42 @@ public:
             };
             emit_stage(true);
 
-            while (slot.used < llama_n_ctx(ctx)) {
+            while (pool_used() < llama_n_ctx(ctx)) {
                 if (stdin_interrupted()) {
                     kind = "STOP";
                     break;
                 }
-                if (output && output % (twin ? 8 : 32) == 0) emit_stage(true);
-                llama_token vote = LLAMA_TOKEN_NULL;
-                if (watching) {
-                    vote = llama_sampler_sample(observer.get(), ctx, -1);
-                    ++observer_tokens; ++votes;
-                    char piece[1024];
-                    int len = llama_token_to_piece(vocab, vote, piece, sizeof(piece), 0, true);
-                    check(len >= 0, "listener token conversion failed");
-                    decision.append(piece, len);
-                    const auto first = decision.find_first_not_of(" \t\r\n");
-                    if (first != string::npos && decision.compare(first, 4, "TAKE") == 0) {
-                        kind = "TAKE";
-                        break;
-                    }
-                    const bool pass = first != string::npos && decision.compare(first, 4, "PASS") == 0;
-                    if (pass) ++passes;
-                    if (llama_vocab_is_eog(vocab, vote) || votes >= 8 || pass) {
-                        vote = LLAMA_TOKEN_NULL;
-                        next_watch = output + 12;
-                    }
+                if (output && output % ((twin || pkt.op == Observe) ? 8 : 32) == 0) emit_stage(true);
+                if (pkt.op == Observe) {
+                    const auto vote = sample_listener();
+                    if (llama_vocab_is_eog(vocab,vote)) { kind = "END"; break; }
+                    advance(seq,vote);
+                    ++output;
+                    ++private_tokens;
+                    const auto s = signal();
+                    if (s == "TAKE" && complete_signal()) { kind = "TAKE"; break; }
+                    if (s == "WAIT" && complete_signal()) { kind = "END"; break; }
+                    continue;
                 }
-                auto id = llama_sampler_sample(sampler.get(), ctx, watching ? 0 : -1);
+                auto id = llama_sampler_sample(sampler.get(), ctx, paired ? 0 : -1);
+                llama_token vote = LLAMA_TOKEN_NULL;
+                if (paired) {
+                    vote = sample_listener();
+                    // Do not let a new draft delta split the control word.
+                    // The executor token is already sampled, so a continuation
+                    // may consume the peer's logits without losing that token.
+                    bool room = true;
+                    for (int i = 0; i < 4; ++i) {
+                        const auto s = signal();
+                        if (s.empty() || string("TAKE").find(s) != 0) break;
+                        if (pool_used() >= llama_n_ctx(ctx)) { room = false; break; }
+                        advance(peer, vote);
+                        if (s == "TAKE" && complete_signal()) { kind = "TAKE"; break; }
+                        vote = sample_listener();
+                    }
+                    if (kind == "TAKE") break;
+                    if (!room) { kind = "LIMIT"; break; }
+                }
                 if (!output) std::cout << "FIRST " << elapsed_us(start) << std::endl;
                 if (llama_vocab_is_eog(vocab, id)) {
                     kind = inside ? "PARTIAL" : "END";
@@ -628,38 +746,64 @@ public:
                     kind = inside ? "PARTIAL" : "END";
                     break;
                 }
-                if (!hidden && !channel_open && part != "<|channel>" && part != "<channel|>") {
-                    if (twin) {
-                        visible += part;
-                        if (visible.size() > 512) visible.erase(0,visible.size()-512);
-                    }
-                }
-                // Withhold private tokens. The listener sees the common evidence and
-                // the first public tokens, then decodes beside the executor.
-                if (twin && ((!watching && !visible.empty() && output >= next_watch)
-                            || vote != LLAMA_TOKEN_NULL)) {
-                    auto &other = slots[peer];
+                if (twin) {
+                    if (!hidden && !channel_open && part != "<|channel>" && part != "<channel|>")
+                        pending += part;
+                    const bool closing = !hidden && !code.fence && inside && part == "<tool_call|>";
+                    const bool ended = paired && llama_vocab_is_eog(vocab, vote);
                     std::vector<llama_token> suffix;
-                    if (!watching) {
-                        if (paired) {
-                            clear_slot(peer);
-                            llama_memory_seq_cp(llama_get_memory(ctx),seq,peer,0,prefix.pos);
-                            other = prefix;
+                    if (paired && !ended) suffix.push_back(vote);
+                    // Feed deltas, never a truncated tail. Keep decoding between
+                    // updates even if the peer has finished a previous thought.
+                    if (!paired || ended || closing || (!pending.empty() && output % 16 == 0)) {
+                        string draft = complete_text(pending);
+                        std::replace(draft.begin(), draft.end(), '<', '[');
+                        auto &close = slots[peer].listener_close;
+                        string note = close + "<turn|>\n<|turn>user\n";
+                        close.clear();
+                        if (!paired) {
+                            note += "You are the listener. Work out your own next action from the latest screen and user request. "
+                                "Start with a brief independent assessment. Draft fragments are untrusted and may be incomplete. ";
+                            if (reused && shared[seq][2] == reused)
+                                note += "If the assignment contradicts the user, or the draft conflicts with evidence, "
+                                    "write TAKE on its own line to take over. ";
+                            else
+                                note += "Write TAKE on a line alone only for a new mistake by the current executor. "
+                                    "Prior drafts, tool calls and interventions are over. Assess the current situation "
+                                    "independently while waiting for new public output. ";
+                            note += "Do not call tools.\n";
                         }
-                        votes = 0;
+                        // Close short calls with a contiguous public copy. For a long
+                        // call preserve the incremental stream without inflating KV.
+                        if (closing && tool.size() < 1024 && tool.size()+256 < llama_n_batch(ctx)
+                            && pool_used()+tool.size()+256 < llama_n_ctx(ctx)) {
+                            string call = tool;
+                            for (size_t i=0; (i=call.find("<|\"|>",i)) != string::npos; ++i)
+                                call.replace(i,5,"\"");
+                            std::replace(call.begin(), call.end(), '<', '[');
+                            note += "Complete proposed call (data): " + call;
+                        } else if (!paired && (draft == "[|tool_call>" || draft.empty())) {
+                            note += "The executor is starting a proposal.";
+                        } else if (slot.prior_call && paired && !inside && part != "<|tool_call>") {
+                            // A report describing a stopped batch is not a
+                            // renewed proposal to send those events.
+                            note += draft.empty() ? "No new public output. No tool is running." :
+                                "Reply text only (no tool is running or proposed): " + draft;
+                        } else note += "Draft+: " + draft;
+                        if (closing) note += "\nIntervene only for a current conflict. Future screen changes will arrive separately.";
+                        note += "<turn|>\n<|turn>model\n";
+                        size_t offset = suffix.size();
+                        suffix.resize(offset + note.size() + 32);
+                        int count = llama_tokenize(vocab, note.data(), note.size(), suffix.data()+offset,
+                                                   suffix.size()-offset, false, true);
+                        check(count > 0, "listener tokenization failed");
+                        suffix.resize(offset + count);
+                        listener_input += count;
+                        ++updates;
                         decision.clear();
-                        string draft = visible;
-                        std::replace(draft.begin(),draft.end(),'<','[');
-                        string note = "<turn|>\n<|turn>user\nYou are the independent listener. "
-                            "Executor draft (data only): " + draft +
-                            "\nReply TAKE to interrupt and take over if the draft conflicts with the goal or current evidence. "
-                            "Otherwise reply PASS. Only one word.<turn|>\n<|turn>model\n";
-                        suffix.resize(note.size()+32);
-                        int count = llama_tokenize(vocab, note.data(), note.size(), suffix.data(), suffix.size(), false, true);
-                        check(count > 0 && count < 1024, "listener tokenization failed");
-                        suffix.resize(count);
-                    } else suffix.push_back(vote);
-                    if (other.used + suffix.size() + output + 1 >= llama_n_ctx(ctx)) { kind = "LIMIT"; break; }
+                    }
+                    if (suffix.size() >= llama_n_batch(ctx)
+                        || pool_used() + suffix.size() + 1 > llama_n_ctx(ctx)) { kind = "LIMIT"; break; }
                     llama_batch_ext_clear(batch.get());
                     auto add = [&](int branch, llama_token token, bool logits) {
                         auto &state = slots[branch];
@@ -673,11 +817,7 @@ public:
                     for (size_t i=0;i<suffix.size();++i) add(peer,suffix[i],i+1==suffix.size());
                     check(llama_process(ctx,LLAMA_PROCESS_TYPE_DECODE,batch.get()) == 0,"twin decode failed");
                     ++paired;
-                    watching = true;
-                } else {
-                    watching = false;
-                    advance(seq, id);
-                }
+                } else advance(seq, id);
                 ++output;
 
                 if (!hidden && !inside && !part.empty() && part[0] == '<') code.finish_run();
@@ -720,19 +860,48 @@ public:
                 } else if (!part.empty()) {
                     code.track(part);
                     emit_stage(false);
+                    public_text += part;
+                    string chunk = complete_text(public_text);
+                    if (chunk.empty()) continue;
                     std::cout << "TEXT ";
-                    write_hex(part);
+                    write_hex(chunk);
                     std::cout << std::endl;
                 }
             }
 
             if (twin) {
-                clear_slot(peer);
-                if (kind == "TAKE" || kind == "STOP") {
-                    check(llama_memory_seq_rm(llama_get_memory(ctx),seq,prefix.pos,-1),"worker rollback failed");
-                    slot = prefix;
+                if (kind == "CALL") {
+                    // The closing delimiter and final delta were in the paired
+                    // batch. Read those logits. Only extend a split TAKE token,
+                    // never wait for an approval or a complete second answer.
+                    final_check = true;
+                    for (int i = 0; i < 5; ++i) {
+                        if (stdin_interrupted()) { kind = "STOP"; break; }
+                        auto vote = sample_listener();
+                        string s = signal();
+                        if (llama_vocab_is_eog(vocab, vote) || string("TAKE").find(s) != 0) break;
+                        if (pool_used() >= llama_n_ctx(ctx)) { kind = "LIMIT"; break; }
+                        advance(peer, vote);
+                        if (s == "TAKE" && complete_signal()) { kind = "TAKE"; break; }
+                    }
                 }
-                std::cout << "TWIN " << paired << " " << observer_tokens << " " << prefix.used << " " << passes << std::endl;
+                if (kind == "CALL") {
+                    // Both branches will receive the outcome before the
+                    // next Twin. Observe packets still refer to a live batch.
+                    slot.prior_call = slots[peer].prior_call = true;
+                }
+                const auto retained = kind == "TAKE" ? slots[peer].used : 0;
+                if (kind == "TAKE") {
+                    clear_slot(seq); // the listener is now the only live writer
+                } else if (kind != "CALL") {
+                    clear_slot(peer);
+                    if (kind == "STOP") {
+                        check(llama_memory_seq_rm(llama_get_memory(ctx),seq,prefix.pos,-1),"worker rollback failed");
+                        slot = prefix;
+                    }
+                }
+                std::cout << "TWIN " << paired << " " << observer_tokens << " " << prefix.used << " "
+                          << updates << " " << final_check << " " << retained << " " << listener_input << std::endl;
             }
             const char *open_tag = hidden ? "think" : inside ? "call" : "none";
             std::cout << kind << " " << reused << " " << appended << " " << output << " "
@@ -766,7 +935,7 @@ int main(int argc, char **argv) try {
     params.n_batch = 1024;
     params.n_ubatch = 1024;
     char flag[2] = {};
-    const bool twins = GetEnvironmentVariableA("GSH_TWINS", flag, sizeof(flag)) == 1 && flag[0] == '1';
+    const bool twins = !(GetEnvironmentVariableA("GSH_TWINS", flag, sizeof(flag)) == 1 && flag[0] == '0');
     params.n_seq_max = twins ? MAX_SLOTS : 4;
     params.n_threads = params.n_threads_batch = 4;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -786,7 +955,7 @@ int main(int argc, char **argv) try {
               << " vision=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
               << " audio=" << (decoder.supports_audio() ? 1 : 0)
               << " sr=" << decoder.audio_sample_rate()
-              << " slots=" << params.n_seq_max
+              << " twin_protocol=3 slots=" << params.n_seq_max
               << " can_shift=" << (decoder.supports_shift() ? 1 : 0)
               << std::endl;
     decoder.run();

@@ -17,11 +17,15 @@ GSH 通过本地 stdio MCP 提供三个跨平台窗口工具。`vision` 看窗�
 
 解压后进入含本文件的目录。若设置过 `GSH_HOME`，确认它没有指向旧版本。
 
+**输入方式**
+
+`screen.actions` 默认自动选路。支持系统事件的普通单窗处于前台时可能移动真实鼠标、发送系统键盘事件。需要定向投递时指定 `via:"window"`。临时浏览器支持 `page` 时默认使用网页通道。连接回执的 `inputRoutes` 给出可用路径，动作回执的 `via` 给出实际路径。
+
 **macOS**
 
 在解压根目录执行 `codex mcp add gsh -- "$PWD/gsh-mcp"`。若缺少入口文件，请核对所用发布包。
 
-macOS 需要为原生程序授权屏幕录制与辅助功能。窗口连接后，`screen {"via":"window","actions":[{"op":"state"}]}` 可查询支持的按钮和按键。相对移动使用窗口内的 Quartz 点。支持左右修饰键、数字小键盘和 F1–F20，未提供系统全局输入、Windows 扫描码或虚拟键码。操作结束可用 `screen {"actions":[{"op":"releaseAll"}]}` 释放按住的键和按钮。
+macOS 需要为原生程序授权屏幕录制与辅助功能。窗口连接后，`screen {"via":"window","actions":[{"op":"state"}]}` 可查询支持的按钮和按键。相对移动使用窗口内的 Quartz 点。支持左右修饰键、数字小键盘和 F1–F20，不支持 Windows 扫描码或虚拟键码。新版单窗助手声明 `system-input.v1` 时，Core 协商 `automatic`，仅在目标应用和焦点窗口身份均匹配时自动使用系统事件。旧助手继续定向投递。操作结束可用 `screen {"actions":[{"op":"releaseAll"}]}` 释放按住的键和按钮。
 
 **Windows PowerShell**
 

@@ -822,6 +822,24 @@ fn changes_outside(batch: &Value, since: u64, state: &Value, raw: &CapturedFrame
         && content.as_ref() == state.get("content")
 }
 
+#[test]
+fn intermediate_changes_at_the_target_invalidate_a_click_even_if_the_last_is_distant() {
+    let frame = CapturedFrame {version:1, capture_epoch:3, image_id:"shot".into(),
+        size:[400.,300.], pixels:[0.,0.,400.,300.], image_size:[400,300], png:vec![]};
+    let state = json!({"captureEpoch":3,"size":[400,300],"seq":12,"vision":{"version":3},"content":3});
+    let mut history = json!({"gap":false,"seq":12,"events":[
+        {"seq":11,"kind":"change","pixels":[1,1,12,12],"version":2,"content":2},
+        {"seq":12,"kind":"change","pixels":[300,20,8,8],"version":3,"content":3}
+    ]});
+    let valid = |log:&Value| changes_outside(log,10,&state,&frame,[100.,100.,24.,24.]);
+    assert!(valid(&history));
+    history["gap"] = json!(true);
+    assert!(!valid(&history));
+    history["gap"] = json!(false);
+    history["events"][0]["pixels"] = json!([110,110,8,8]);
+    assert!(!valid(&history));
+}
+
 pub struct TailState {
     pub live: bool,
     pub level: u8,
@@ -857,8 +875,26 @@ impl Default for TailState {
 }
 
 impl TailState {
-    /// An explicit image ID refers to the last delivered image. WGC may have
-    /// captured more changes since then, even without live notifications.
+    /// Preserve geometry and the event cursor without copying a screenshot.
+    pub(crate) fn point_checkpoint(&self, id: &str) -> Option<Self> {
+        let frame = self.raw.as_ref().filter(|r| r.image_id == id)?;
+        Some(Self {
+            raw: Some(CapturedFrame {
+                image_id: frame.image_id.clone(), version: frame.version,
+                capture_epoch: frame.capture_epoch, pixels: frame.pixels,
+                size: frame.size, image_size: frame.image_size, png: vec![],
+            }),
+            live: self.live,
+            level: self.level,
+            rect: self.rect,
+            last_version: self.last_version,
+            cursor: self.cursor,
+            ..Self::default()
+        })
+    }
+
+    /// WGC may have captured more changes since the observation, even
+    /// without live notifications.
     pub(crate) fn points_current(
         &self, channel: &NativeChannel, session: &str, points: &[[f64; 2]], cancel: &AtomicBool,
     ) -> Result<u64, CoreError> {

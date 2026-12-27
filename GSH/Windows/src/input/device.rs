@@ -1,5 +1,5 @@
 //! Window messages have independent coordinates and held state. Only the
-//! explicit system path emits OS input. Releases for inputs we own remain
+//! system path emits OS input. Releases for inputs we own remain
 //! possible after focus loss, but new presses require the exact foreground HWND.
 use super::*;
 mod navigation;
@@ -238,9 +238,6 @@ fn button(v: &Value) -> Result<Button> {
         up,
     })
 }
-fn exact_foreground(win: Window) -> bool {
-    unsafe { GetForegroundWindow() == hwnd(win.id) }
-}
 fn cursor() -> Result<POINT> {
     let mut p = POINT::default();
     unsafe {
@@ -346,7 +343,7 @@ impl Device {
         let Some(w) = self.win else { return };
         if w.check().is_err()
             || w.minimized()
-            || (self.system && self.held() && !exact_foreground(w))
+            || (self.system && self.held() && !w.exact_foreground())
         {
             let _ = self.release();
             self.leave();
@@ -394,7 +391,7 @@ impl Device {
         w.check()?;
         ensure!(!w.minimized(), "suspended");
         if self.system {
-            ensure!(exact_foreground(w), "system_foreground_required");
+            ensure!(w.exact_foreground(), "system_foreground_required");
             for vk in [160, 161, 162, 163, 164, 165, 91, 92] {
                 ensure!(self.has(vk) || !pressed(vk as i32), "system_input_conflict");
             }
@@ -892,7 +889,7 @@ impl Device {
                 _ => bail!("invalid_input_op"),
             }
         }
-        let position = if system && !exact_foreground(w) {
+        let position = if system && !w.exact_foreground() {
             None
         } else {
             self.screen(w)

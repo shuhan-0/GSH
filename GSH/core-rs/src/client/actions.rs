@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) struct Batch {
     via: String,
+    automatic: bool,
     steps: Vec<Vec<Value>>,
     points: Vec<[f64; 2]>,
     wait: u64,
@@ -180,11 +181,12 @@ pub(super) fn compile(
     if !matches!(via, "page" | "window" | "system") || (via == "page" && !page) {
         return Err(CoreError::new("invalid_via"));
     }
-    if via == "system" && !WINDOWS {
+    if via == "system" && !cfg!(any(windows, target_os = "macos")) {
         return Err(CoreError::new("system_input_unsupported"));
     }
     let mut batch = Batch {
         via: via.into(),
+        automatic: input.get("via").is_none(),
         steps: vec![],
         points: vec![],
         wait: time(input.get("waitMs"))?,
@@ -310,6 +312,10 @@ pub(super) struct State {
 impl State {
     pub(super) fn held(&self) -> bool {
         !self.keys.is_empty() || !self.buttons.is_empty()
+    }
+    pub(super) fn snapshot(&self) -> Value {
+        json!({"via":self.route,"position":self.pos,"heldKeys":self.keys,"buttons":self.buttons,
+            "captureEpoch":self.epoch})
     }
     fn sync(&mut self, r: &Value) {
         self.keys = r["heldKeys"]
@@ -767,6 +773,20 @@ pub(super) fn cleanup(c: &Connection) {
     let _ = release_held(c);
 }
 
+// Native helpers may have released a held gesture on focus loss while
+// the model was decoding. Distinguish a fresh state from a cached one.
+pub(super) fn reconcile(c: &Connection) -> Value {
+    let mut state = c.input.lock().unwrap();
+    if !state.route.is_empty() && state.route != "page" {
+        let q = request(c, &state, &json!({"op":"state","keys":[]}), &new_uuid());
+        match c.read(q, &AtomicBool::new(false)) {
+            Ok(reply) => state.sync(&reply),
+            Err(err) => return json!({"error":err.code, "cached":state.snapshot()}),
+        }
+    }
+    state.snapshot()
+}
+
 pub(super) fn release_held(c: &Connection) -> Result<bool, CoreError> {
     let mut s = c.input.lock().unwrap();
     if !s.held() {
@@ -783,7 +803,7 @@ pub(super) fn routes(c: &Connection) -> Value {
     }
     if !c.desktop && !c.isolated.load(Ordering::Relaxed) {
         routes.push("window");
-        if WINDOWS {
+        if c.system_input && !c.background_only {
             routes.push("system")
         }
     }
@@ -804,11 +824,27 @@ fn uncertain_dispatch(code: &str) -> bool {
                 | "timeout"
                 | "geometry_changed"
                 | "release_failed"
+                | "needs_foreground"
+                | "window_changed"
                 | "foreground_changed_after_dispatch"
         )
 }
 
-pub(super) fn run(c: &Connection, batch: Batch, cancel: &AtomicBool) -> CallOutput {
+impl Batch {
+    // Choose once before preflight. Never replay a partially sent batch
+    // through a different backend, even if focus changes during dispatch.
+    fn select_route(&mut self, state: &State, system_available: bool) {
+        if self.automatic {
+            if state.held() {
+                self.via.clone_from(&state.route);
+            } else if self.via != "page" && system_available {
+                self.via = "system".into();
+            }
+        }
+    }
+}
+
+pub(super) fn run(c: &Connection, mut batch: Batch, cancel: &AtomicBool) -> CallOutput {
     let mut state = c.input.lock().unwrap();
     let s = &mut *state;
     let mut receipts = vec![];
@@ -821,16 +857,21 @@ pub(super) fn run(c: &Connection, batch: Batch, cancel: &AtomicBool) -> CallOutp
         if c.desktop {
             return Err(CoreError::new("single_window_required"));
         }
+        let status = c.read(json!({"op":"visual-check","token":c.token}), cancel)?;
+        if status["granted"] != true || !c.control.load(Ordering::Relaxed) {
+            return Err(CoreError::new("control_required"));
+        }
+        let isolated = c.isolated.load(Ordering::Relaxed) || c.background_only;
+        batch.select_route(s, c.system_input && !isolated && status["exactForeground"] == true);
+        if batch.via == "system" && !c.system_input {
+            return Err(CoreError::new("system_input_unsupported"));
+        }
         let page = batch.via == "page";
-        if c.isolated.load(Ordering::Relaxed) && !page {
+        if isolated && !page {
             return Err(CoreError::new("background_input_only"));
         }
         if s.route != batch.via && s.held() {
             return Err(CoreError::new("input_route_held"));
-        }
-        let status = c.read(json!({"op":"visual-check","token":c.token}), cancel)?;
-        if status["granted"] != true || !c.control.load(Ordering::Relaxed) {
-            return Err(CoreError::new("control_required"));
         }
         let epoch = status["captureEpoch"]
             .as_u64()
@@ -928,13 +969,15 @@ pub(super) fn run(c: &Connection, batch: Batch, cancel: &AtomicBool) -> CallOutp
         let mut check = !batch.points.is_empty();
         for (i, group) in batch.steps.iter().enumerate() {
             step = i + 1;
-            for e in group {
+            for (event_index, e) in group.iter().enumerate() {
                 if cancelled(cancel, Some(&c.abort)) {
                     return Err(CoreError::new("aborted"));
                 }
                 let op = e["op"].as_str().unwrap();
+                let more = event_index + 1 < group.len() || i + 1 < batch.steps.len();
                 if matches!(op, "wait" | "hover") {
-                    sleep_until_cancel(e["ms"].as_u64().unwrap(), cancel, Some(&c.abort))?;
+                    c.begin_event(step, op, more, s, receipts.last())?;
+                    c.wait_input(e["ms"].as_u64().unwrap(), cancel)?;
                     receipts.push(json!({"step":step,"op":op,"result":"completed"}));
                     continue;
                 }
@@ -953,6 +996,7 @@ pub(super) fn run(c: &Connection, batch: Batch, cancel: &AtomicBool) -> CallOutp
                 } else {
                     None
                 };
+                c.begin_event(step, op, more, s, receipts.last())?;
                 let releasing = op == "releaseAll" && s.held();
                 attempted = actual || releasing;
                 let mut receipt = if page {
@@ -981,9 +1025,12 @@ pub(super) fn run(c: &Connection, batch: Batch, cancel: &AtomicBool) -> CallOutp
             }
             done += 1;
         }
-        sleep_until_cancel(batch.wait, cancel, Some(&c.abort))?;
+        if batch.wait > 0 {
+            c.wait_input(batch.wait, cancel)?;
+        }
         Ok(())
     })();
+    c.sync.0.lock().unwrap().progress = None;
     let mut out = json!({"ok":result.is_ok(),"via":batch.via,"done":done,"sent":sent});
     if let Some(last) = receipts
         .iter()
@@ -1029,7 +1076,12 @@ pub(super) fn run(c: &Connection, batch: Batch, cancel: &AtomicBool) -> CallOutp
                 Value::Null
             };
         }
-        if (attempted && err.code != "stale_image") || s.held() {
+        // A handover transfers the same connection and its held gesture.
+        // A user interruption, cancellation or delivery error still releases.
+        if err.code == "handover" {
+            out["inherited"] = json!(s.held());
+            out["nextStep"] = json!(step);
+        } else if (attempted && err.code != "stale_image") || s.held() {
             match release(c, s) {
                 Ok(()) => {
                     out["released"] = json!(true);
@@ -1063,6 +1115,27 @@ mod tests {
         assert!(!uncertain_dispatch("stale_image"));
         assert!(!uncertain_dispatch("position_required"));
     }
+    #[test]
+    fn route_selection_preserves_explicit_routes_and_held_gestures() {
+        let select = |via: Option<&str>, page, system_available, state: &State| {
+            let mut input = json!({"actions":[{"op":"state"}]});
+            if let Some(v) = via { input["via"] = json!(v); }
+            let mut batch = compile(&input, None, page).unwrap();
+            batch.select_route(state, system_available);
+            batch.via
+        };
+        let mut state = State::default();
+        assert_eq!(select(None,false,true,&state),"system");
+        assert_eq!(select(None,false,false,&state),"window");
+        assert_eq!(select(None,true,true,&state),"page");
+        assert_eq!(select(Some("window"),false,true,&state),"window");
+        state.route = "window".into();
+        state.buttons.push(1);
+        assert_eq!(select(None,false,true,&state),"window");
+        state.route = "system".into();
+        assert_eq!(select(None,false,false,&state),"system");
+    }
+
     #[test]
     fn action_positions_and_physical_deltas_are_distinct() {
         let frame = FrameMeta {

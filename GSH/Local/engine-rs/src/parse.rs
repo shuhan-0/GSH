@@ -691,6 +691,18 @@ pub fn parse_call(body: &str, tools: &HashMap<String, Value>) -> Result<ParsedCa
                 args.remove(*alias);
             }
         }
+        // The model sometimes emits the outer wait spelling inside an
+        // event list. Only a standalone wait has an unambiguous meaning.
+        if let Some(events) = args.get_mut("actions").and_then(Value::as_array_mut) {
+            for event in events {
+                if let Some(obj) = event.as_object_mut().filter(|o| o.len() == 1) {
+                    if let Some(ms) = obj.remove("waitMs") {
+                        obj.insert("op".into(), Value::String("wait".into()));
+                        obj.insert("ms".into(), ms);
+                    }
+                }
+            }
+        }
         let mut action = String::new();
         for field in ["action", "op", "type"] {
             if let Some(v) = args.remove(field) {

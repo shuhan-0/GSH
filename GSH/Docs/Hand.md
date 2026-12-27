@@ -4,7 +4,7 @@ DSH 的 `hand` 按当前图归一化到 0–1000。GSH MCP 的 `screen` 使用�
 
 DSH 的 `click 500 500 ax` 和 `click 500 500 mouse` 分别对应 GSH 单点简写的 `via:"ax"` 和 `via:"mouse"`。前者只接受无障碍动作，后者请求窗口鼠标消息。隔离浏览器禁止原生鼠标按下和拖动。`clickVia` 标明点击路径。
 
-连续按住、移动和释放请用 `screen.actions`。Windows 的 `window` 向指定窗口发送事件，`page` 操作临时网页，显式 `system` 会影响前台真实输入。编辑框导航、降级回执和系统相对移动见 [Windows.md](Windows.md)。
+连续按住、移动和释放请用 `screen.actions`。省略 `via` 时，普通单窗在精确前台且支持系统输入时使用 `system`，会影响真实键鼠。后台走 `window`，临时浏览器有网页通道时走 `page`。也可显式指定路径。编辑框导航、降级回执和系统相对移动见 [Windows.md](Windows.md)。
 
 ## 操作后看哪里
 

@@ -28,6 +28,31 @@ use std::{
 };
 
 mod actions;
+mod worker;
+pub use worker::{WorkerSession, WorkerSubmission, WorkerWatch};
+
+pub fn sends_input(tool: &str, args: &Map<String, Value>) -> bool {
+    match tool {
+        "screen" => ["x","y","toX","toY","dy","key","text","replace"].iter().any(|k| args.contains_key(*k))
+            || args.get("actions").and_then(Value::as_array).is_some_and(|events| {
+                events.iter().any(|e| !matches!(e["op"].as_str(), Some("state" | "wait" | "hover")))
+            }),
+        "gsh" => {
+            let writes = |op: Option<&str>| matches!(op, Some("press" | "check" | "set" | "reveal" | "center"));
+            let op = args.get("op").and_then(Value::as_str);
+            writes(op) || (op == Some("run") && args.get("steps").and_then(Value::as_array)
+                .is_some_and(|steps| steps.iter().any(|step| writes(step["op"].as_str()))))
+        }
+        _ => false,
+    }
+}
+
+// A release goes to the existing held set even after the target repaints.
+pub fn needs_current_frame(tool: &str, args: &Map<String, Value>) -> bool {
+    sends_input(tool, args) && !(tool == "screen" && args.get("actions")
+        .and_then(Value::as_array).is_some_and(|events| events.iter().all(|e|
+            matches!(e["op"].as_str(), Some("up" | "keyUp" | "releaseAll" | "state" | "wait" | "hover")))))
+}
 
 const WINDOWS: bool = cfg!(windows);
 
@@ -651,6 +676,7 @@ struct PageSession {
 
 struct Connection {
     id: u64,
+    sync: Arc<(Mutex<SyncState>, Condvar)>,
     channel: Arc<NativeChannel>,
     session: String,
     token: String,
@@ -658,6 +684,7 @@ struct Connection {
     source: SourceSpec,
     desktop: bool,
     background_only: bool,
+    system_input: bool,
     control: AtomicBool,
     needs_view: AtomicBool,
     document: AtomicBool,
@@ -712,7 +739,14 @@ impl Connection {
     }
 }
 
+#[derive(Default)]
 struct SyncState {
+    // Input admission and retirement share this lock. Never hold it for an
+    // RPC. The already admitted event owns its completion and receipt.
+    steering: Option<Arc<AtomicBool>>,
+    retiring: bool,
+    progress: Option<Value>,
+    worker: Option<worker::ActiveWorker>,
     busy: bool,
     stream_sampling: bool,
 }
@@ -721,7 +755,10 @@ struct BusyGuard<'a>(&'a (Mutex<SyncState>, Condvar));
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
         let (mu, cv) = self.0;
-        mu.lock().unwrap().busy = false;
+        let mut st = mu.lock().unwrap();
+        st.busy = false;
+        st.retiring = false;
+        st.progress = None;
         cv.notify_all();
     }
 }
@@ -791,14 +828,16 @@ impl GshClient {
             helper,
             job,
             sync: Arc::new((
-                Mutex::new(SyncState {
-                    busy: false,
-                    stream_sampling: false,
-                }),
+                Mutex::new(SyncState::default()),
                 Condvar::new(),
             )),
             current: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_steering(self, pending: Arc<AtomicBool>) -> Self {
+        self.sync.0.lock().unwrap().steering = Some(pending);
+        self
     }
 
     pub fn set_action_animations(&self, enabled: bool) {
@@ -838,6 +877,15 @@ impl GshClient {
         }
     }
 
+    /// End a held gesture on user interruption between calls. This uses the
+    /// original route, including when the window has since lost foreground.
+    pub fn release_input(&self) -> Result<bool, CoreError> {
+        match self.current_conn() {
+            Some(c) => actions::release_held(&c),
+            None => Ok(false),
+        }
+    }
+
     pub fn close(&self) -> Option<String> {
         let prev = self.current.lock().unwrap().take();
         if let Some(c) = prev {
@@ -849,6 +897,11 @@ impl GshClient {
     }
 
     pub fn call(&self, tool: &str, args: Value, cancel: &AtomicBool) -> Result<CallOutput, CoreError> {
+        self.call_with_worker(tool, args, cancel, None)
+    }
+
+    pub(crate) fn call_with_worker(&self, tool: &str, mut args: Value, cancel: &AtomicBool,
+        submission: Option<&WorkerSubmission>) -> Result<CallOutput, CoreError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(CoreError::new("aborted"));
         }
@@ -868,9 +921,53 @@ impl GshClient {
             if st.busy {
                 return Err(CoreError::new("busy"));
             }
+            st.admit(submission)?;
             st.busy = true;
         }
         let _guard = BusyGuard(&self.sync);
+        let input = submission.filter(|_| args.as_object().is_some_and(|a| sends_input(tool, a)));
+        // Sampling updates the tail before the asynchronous Local callback.
+        // Compare inside the busy interval, before touching held input.
+        if let Some((ticket, id)) = input.and_then(|s| s.image_id().map(|id| (s, id)))
+            .filter(|_| args.as_object().is_some_and(|a| needs_current_frame(tool, a)))
+        {
+            let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
+            // The native capture can advance before the stream samples it,
+            // or while streaming is off. Recheck the actual view, including
+            // keyboard and element actions that have no native point guard.
+            // Identical pixels and changes outside the crop keep the old ID.
+            if !args.as_object().is_some_and(|a| ticket.can_recheck(tool,a)) {
+                match sample_conn(&c,cancel,false) {
+                    Ok(mut fresh) if fresh.png.is_some() && fresh.data["imageID"] != id => {
+                        fresh.merge_json(json!({"ok":false,"sent":false,"error":"stale_image"}));
+                        return Ok(fresh);
+                    }
+                    Err(e) if e.code == "frame_changed" => {
+                        let mut fresh = sample_conn(&c,cancel,true)?;
+                        fresh.merge_json(json!({"ok":false,"sent":false,"error":"stale_image"}));
+                        return Ok(fresh);
+                    }
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
+                }
+            }
+            let verified = {
+                let tail = c.tail.lock().unwrap();
+                tail.raw.as_ref().and_then(|frame| {
+                    if frame.image_id == id { Some(id.to_owned()) }
+                    else { ticket.recheck(&c, tool, &args, frame, cancel) }
+                })
+            };
+            let Some(id) = verified else {
+                let mut fresh = self.dispatch_op("vision", json!({"action":"view"}), cancel, None, true)?;
+                fresh.merge_json(json!({"ok":false,"sent":false,"error":"stale_image"}));
+                return Ok(fresh);
+            };
+            if tool == "screen" && args.get("imageID").is_none() && (args.get("x").is_some()
+                || args["actions"].as_array().is_some_and(|a| a.iter().any(|e| e["op"] == "move"))) {
+                args["imageID"] = json!(id);
+            }
+        }
         let batch = tool == "screen" && args.get("actions").is_some();
         let mut output = self.call_inner(tool, args, cancel);
         if batch && (output.is_err() || cancel.load(Ordering::Relaxed)) {
@@ -887,6 +984,9 @@ impl GshClient {
                     }
                 }
             }
+        }
+        if let Some(ticket) = input {
+            self.record_input(ticket, &output);
         }
         output
     }
@@ -1763,11 +1863,14 @@ impl GshClient {
                 )?
                 .json;
             let client = check["client"].as_str().unwrap_or("").to_string();
+            let automatic = cfg!(target_os = "macos") && !desktop && !background
+                && st["features"].as_array().is_some_and(|v| v.iter().any(|s| s == "system-input.v1"));
+            let scope = if automatic { "automatic" } else { "background" };
             let control_reply = if !client.is_empty() {
                 Some(
                     channel
                         .call(
-                            json!({ "op": "request", "session": session, "client": client, "scope": "background" }),
+                            json!({ "op": "request", "session": session, "client": client, "scope": scope }),
                             cancel,
                         )?
                         .json,
@@ -1783,6 +1886,7 @@ impl GshClient {
             let init_size = parse_f64_2(&st["size"]);
             Ok(Arc::new(Connection {
                 id: conn_id,
+                sync: self.sync.clone(),
                 channel: Arc::clone(&channel),
                 session,
                 token,
@@ -1790,6 +1894,7 @@ impl GshClient {
                 source,
                 desktop,
                 background_only,
+                system_input: WINDOWS || (automatic && control_reply.as_ref().is_some_and(|r| r["scope"] == "automatic")),
                 control: AtomicBool::new(granted),
                 needs_view: AtomicBool::new(false),
                 document: AtomicBool::new(false),
@@ -1976,6 +2081,12 @@ impl GshClient {
             meta.insert("connected".into(), json!(true));
             meta.insert("source".into(), json!(source.label));
             meta.insert("inputRoutes".into(), actions::routes(&next));
+            if !next.desktop {
+                let default = if has_page { "page" } else if next.system_input && !next.background_only {
+                    "foregroundSystemOrWindow"
+                } else { "window" };
+                meta.insert("defaultInputRoute".into(), json!(default));
+            }
             meta.insert(
                 "control".into(),
                 json!(if next.control.load(Ordering::Relaxed) {
@@ -3106,6 +3217,7 @@ fn run_screen(
                     return Err(CoreError::new("background_input_only"));
                 }
                 let r = if page_dispatch {
+                    c.admit_input()?;
                     send_page_input(c, &q, &view, cancel, &mut scroll_before, check_pixels && idx == 0)?
                 } else {
                     if cfg!(target_os = "macos") && qop == "click" && step_via.is_none() {
@@ -3123,6 +3235,7 @@ fn run_screen(
                     if check_pixels && idx == 0 {
                         q["expectedVersion"] = json!(dispatch_version(c, step, cancel)?);
                     }
+                    c.admit_input()?;
                     let res = c.read(q, cancel);
                     if qop == "flow" && res.is_err() && cancelled(cancel, Some(&c.abort)) {
                         let _ = c.read(
@@ -3251,10 +3364,12 @@ fn run_screen(
             }
             m.insert("done".into(), json!(done));
             if changed { m.insert("foregroundChanged".into(), json!(true)); }
-            if done == 0 && matches!(e.code.as_str(),
+            let interrupted = matches!(e.code.as_str(), "user_steered" | "handover");
+            let action_id = action_id.filter(|_| !interrupted);
+            if done == 0 && (interrupted || matches!(e.code.as_str(),
                 "background_input_only" | "double_click_unsupported"
                 | "stale_image" | "control_required" | "suspended" | "refresh_view_first"
-            ) {
+            )) {
                 m.insert("sent".into(), json!(false));
             }
             if let Some(partial) = receipts.last() {
@@ -3410,6 +3525,7 @@ fn control_action(
         c,
         cancel,
         || {
+            c.admit_input()?;
             let r = c.read(Value::Object(req), cancel)?;
             let rs = r["result"].as_str().unwrap_or("unknown");
             if rs != "verified" && rs != "dispatched" {
@@ -3448,6 +3564,8 @@ fn control_action(
             }
             Ok(receipt)
         }
+        Err(e) if matches!(e.code.as_str(), "handover" | "user_steered") =>
+            Ok(json!({"ok":false,"sent":false,"error":e.code})),
         Err(e) => Ok(json!({
             "ok": false,
             "error": e.code,

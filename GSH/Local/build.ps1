@@ -91,13 +91,22 @@ $null = New-Item -ItemType Directory -Force -Path $out,$runtime,$llamaOut,"$out\
 Copy-Item -LiteralPath $license -Destination $runtime
 $libraries = @('gsh-live.exe','llama.dll','mtmd.dll','ggml.dll','ggml-base.dll','ggml-vulkan.dll','libomp.dll','LICENSE-LLVM-OpenMP')
 $libraries += @(Get-ChildItem -LiteralPath $llama -Filter 'ggml-cpu-*.dll' -File -Name)
+function Copy-GshRuntimeFile([string]$Source,[string]$Directory) {
+    # Unchanged decoder and helper binaries may be in use by a running task.
+    $target = Join-Path $Directory ([IO.Path]::GetFileName($Source))
+    if ((Test-Path -LiteralPath $target -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $Source).Hash -eq (Get-FileHash -LiteralPath $target).Hash) {
+        return
+    }
+    Copy-Item -LiteralPath $Source -Destination $Directory
+}
 foreach ($file in $libraries) {
-    Copy-Item -LiteralPath "$llama\$file" -Destination $llamaOut
+    Copy-GshRuntimeFile "$llama\$file" $llamaOut
 }
 
 # Pure-Rust runtime manifest: both `gsh-local-engine` and `gsh-core` are embedded
 # directly inside `GSH-Local.exe` (zero Node.js, zero `.mjs`, zero Codex).
-Copy-Item -LiteralPath "$build\windows\gsh-windows.exe" -Destination $runtime
+Copy-GshRuntimeFile "$build\windows\gsh-windows.exe" $runtime
 Copy-Item -LiteralPath "$PSScriptRoot\README.md" -Destination $out
 Copy-Item -LiteralPath "$project\GSH-VoiceLab.cmd" -Destination $out
 Copy-Item -LiteralPath "$PSScriptRoot\voice-lab\install-sensevoice.ps1","$PSScriptRoot\voice-lab\README.md" -Destination "$out\voice-lab"

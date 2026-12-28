@@ -656,6 +656,13 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
     assert!(res.get("observation").is_none());
     assert_eq!(res["skipped"], json!(1));
     assert_eq!(io.presses, 1);
+    // "Op" also matches several links. Only the checkbox is eligible.
+    let checked = execute_program(
+        &json!({"op":"run","steps":[{"op":"check","contains":"Op","checked":true,"stableMs":0}]}),
+        &mut io, &cancel,
+    );
+    assert_eq!(checked["skipped"], 1);
+    assert_eq!(io.presses, 1);
     assert_eq!(res["observations"], json!([{ "as": "receipt", "role": "AXStaticText", "name": "DONE ok-123" }]));
 
     let amb = execute_program(

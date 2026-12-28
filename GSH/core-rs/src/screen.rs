@@ -144,7 +144,7 @@ pub fn make_screen_tool(page_input: bool, windows: bool) -> Value {
         "description":"Omit via for actions. Temporary browser uses page. Supported native windows use the real system mouse and keyboard on the exact foreground window, otherwise window events. Held input keeps its route. Legacy x,y accepts ax or mouse on Windows."}));
     props.insert("actions".into(), json!({
         "type":"array","minItems":1,"maxItems":256,
-        "description":"Ordered input events. Move to PNG x,y before clicking. moveBy uses signed raw deltas. scroll positive right/down. chord uses keys. wait/hover use ms. Held keys/buttons persist until up, releaseAll or disconnect. state reports capabilities. Do not mix with legacy input fields.",
+        "description":"Ordered events only. Only move takes x,y. click uses the current position and optional button/count. moveBy uses signed deltas. scroll positive right/down. op key takes key, op text takes text, chord takes keys. wait/hover use ms. Held keys/buttons persist until up, releaseAll or disconnect. state reports capabilities. Omit top-level input fields.",
         "items":{"type":"object","additionalProperties":false,"required":["op"],"properties":{
             "op":{"type":"string","enum":["move","moveBy","down","up","click","scroll","keyDown","keyUp","key","text","releaseAll","state","wait","hover","chord"]},
             "x":pixel,"y":pixel,"dx":{"type":"integer"},"dy":{"type":"integer"},
@@ -156,12 +156,13 @@ pub fn make_screen_tool(page_input: bool, windows: bool) -> Value {
         }}
     }));
     let mut description = String::from(
-        "{} refreshes the screenshot. Use latest PNG pixels. Click x,y or drag x,y to toX,toY. \
-         Scroll dy (positive down, optional x,y). Fill with x,y,text and replace:true to overwrite. \
-         Without x,y, text goes to current focus. key runs after text. Returns a PNG and imageID by default; input replies report result:dispatched and optional pixel observation.",
+        "{} refreshes the screenshot. Single click uses top-level x,y in latest PNG pixels, no op or actions. \
+         In actions use op move with x,y then op click without coordinates. Drag x,y to toX,toY. \
+         Scroll dy (positive down, optional x,y). x,y,text fills a field, replace:true overwrites. \
+         text alone types at current focus. key runs after text. Returns PNG and imageID by default. dispatched means input sent.",
     );
     if page_input {
-        description.push_str(" Temporary browser defaults to page events. Use back/forward keys for history.");
+        description.push_str(" Temporary browser uses page events. Press a single letter, digit or named key with top-level key. Use back/forward for history.");
     }
     json!({
         "name": "screen",

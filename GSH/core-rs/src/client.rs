@@ -332,11 +332,12 @@ pub fn browser_url(args: &Value) -> Result<String, CoreError> {
     let Some(obj) = args.as_object() else {
         return Err(CoreError::new("http_url_required"));
     };
-    if obj
-        .keys()
-        .any(|k| !matches!(k.as_str(), "action" | "url" | "ms" | "fresh" | "document"))
+    if let Some(field) = obj.keys()
+        .find(|k| !matches!(k.as_str(), "action" | "url" | "ms" | "fresh" | "document"))
     {
-        return Err(CoreError::new("choose_one_source"));
+        return Err(CoreError::with_hint("choose_one_source", format!(
+            "Unexpected browser parameter {field}. Use vision with action browser and url only to open a temporary page. No page was opened."
+        )));
     }
     if let Some(ms_v) = obj.get("ms") {
         if is_safe_positive_int(ms_v).is_none() {
@@ -517,6 +518,9 @@ pub fn normalize_call(tool: &str, args: &Value) -> Result<Value, CoreError> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        if op != "read" && ["within", "limit", "mode"].iter().any(|key| obj.contains_key(*key)) {
+            return Err(CoreError::new("read_fields_only"));
+        }
         let direct_ref = matches!(op.as_str(), "press" | "set" | "center") && obj.contains_key("ref");
         if direct_ref {
             if obj.contains_key("name")

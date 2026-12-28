@@ -314,14 +314,14 @@ pub fn validate_steps(steps: &[Value], caps: IoCaps) -> Result<(), ProgramStepEr
         let has_role = obj.contains_key("role");
         let role = obj.get("role").and_then(Value::as_str).unwrap_or("");
         if has_contains {
-            if !matches!(op, "wait" | "press" | "set")
+            if !matches!(op, "wait" | "press" | "set" | "check")
                 || !nonempty(obj.get("contains"))
                 || obj.contains_key("name")
                 || ((op == "wait" || has_role) && !nonempty(obj.get("role")))
             {
                 return Err(ProgramStepError::code("invalid_contains"));
             }
-        } else if (op == "press" || op == "set") && !has_role {
+        } else if matches!(op, "press" | "set" | "check") && !has_role {
             if !nonempty(obj.get("name")) {
                 return Err(ProgramStepError::code("name_required"));
             }
@@ -356,7 +356,7 @@ pub fn validate_steps(steps: &[Value], caps: IoCaps) -> Result<(), ProgramStepEr
                 return Err(ProgramStepError::code("check_unavailable"));
             }
             if !matches!(op, "check" | "wait")
-                || role != "AXCheckBox"
+                || ((op != "check" || has_role) && role != "AXCheckBox")
                 || obj.get("checked").and_then(Value::as_bool).is_none()
             {
                 return Err(ProgramStepError::code("checkbox_state_required"));
@@ -413,7 +413,10 @@ pub fn unique_match<'a>(
 ) -> Result<Option<&'a Value>, ProgramStepError> {
     let op = query["op"].as_str().unwrap_or("");
     let input = op == "press" || op == "set";
-    let want_role = query.get("role").and_then(Value::as_str);
+    // A check operation targets only checkboxes, even if a button has
+    // the same label. Ambiguous matches must still be rejected.
+    let want_role = query.get("role").and_then(Value::as_str)
+        .or_else(|| (op == "check").then_some("AXCheckBox"));
     let want_contains = query.get("contains").and_then(Value::as_str);
     let want_name = query.get("name").and_then(Value::as_str);
 

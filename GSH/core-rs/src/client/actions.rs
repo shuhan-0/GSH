@@ -160,9 +160,10 @@ pub(super) fn compile(
     frame: Option<&FrameMeta>,
     page: bool,
 ) -> Result<Batch, CoreError> {
-    if input
-        .as_object()
-        .unwrap()
+    let Some(input_obj) = input.as_object() else {
+        return Err(CoreError::new("invalid_actions"));
+    };
+    if input_obj
         .keys()
         .any(|k| !matches!(k.as_str(), "actions" | "via" | "waitMs" | "imageID"))
     {
@@ -196,6 +197,9 @@ pub(super) fn compile(
         .filter(|a| !a.is_empty() && a.len() <= 256)
         .ok_or_else(|| CoreError::new("invalid_actions"))?;
     for action in actions {
+        let Some(action_obj) = action.as_object() else {
+            return Err(CoreError::new("invalid_action"));
+        };
         let op = action["op"].as_str().unwrap_or("");
         let allowed: &[&str] = match op {
             "move" => &["x", "y", "durationMs"],
@@ -210,13 +214,19 @@ pub(super) fn compile(
             "state" | "releaseAll" => &[],
             _ => return Err(CoreError::new("invalid_input_op")),
         };
-        if action
-            .as_object()
-            .unwrap()
+        if let Some(field) = action_obj
             .keys()
-            .any(|k| k != "op" && !allowed.contains(&k.as_str()))
+            .find(|k| k.as_str() != "op" && !allowed.contains(&k.as_str()))
         {
-            return Err(CoreError::new("invalid_action_fields"));
+            let mut hint = format!(
+                "No events sent. actions[{}] {op} does not accept {field}. Allowed fields: op",
+                batch.steps.len()
+            );
+            for key in allowed { hint.push_str(", "); hint.push_str(key); }
+            if op == "click" {
+                hint.push_str(". For a single click use screen with top-level x,y. In a batch use move with x,y then click.");
+            }
+            return Err(CoreError::with_hint("invalid_action_fields", hint));
         }
         let mut event = json!({"op":op});
         match op {

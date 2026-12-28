@@ -261,17 +261,16 @@ pub fn tools_with_audio(
     let mut gsh_props = Map::new();
     gsh_props.insert("op".into(), one_of(&gsh_ops));
     gsh_props.insert("ref".into(), str_s.clone());
-    gsh_props.insert("text".into(), str_s.clone());
-    gsh_props.insert("name".into(), str_s.clone());
+    gsh_props.insert("text".into(), json!({"type":"string","description":"New value for set. Also supply name, ref or contains to identify the field."}));
+    gsh_props.insert("name".into(), json!({"type":"string","description":"Exact label of the field for set, button or link for press, checkbox for check."}));
     gsh_props.insert("role".into(), str_s.clone());
     gsh_props.insert("contains".into(), str_s.clone());
     gsh_props.insert("as".into(), str_s.clone());
     gsh_props.insert("mode".into(), one_of(&["text", "rows"]));
     gsh_props.insert("limit".into(), json!({ "type": "integer", "minimum": 1 }));
-    gsh_props.insert(
-        "within".into(),
-        obj_schema(json!({ "role": str_s, "name": str_s, "contains": str_s }), &["role"]),
-    );
+    let mut within = obj_schema(json!({ "role": str_s, "name": str_s, "contains": str_s }), &["role"]);
+    within["description"] = json!("Only for read. Limits results to a container. For set or press put name at the top level.");
+    gsh_props.insert("within".into(), within);
     if windows {
         gsh_props.insert("checked".into(), bool_s.clone());
         gsh_props.insert("selected".into(), bool_s.clone());
@@ -286,11 +285,12 @@ pub fn tools_with_audio(
     insert_feedback(&mut gsh_props);
 
     let gsh_desc = format!(
-        "Operate accessibility controls by ref, unique name, or unique substring (contains), or batch multiple control steps with run. \
-         set replaces the whole text field. Optional ms waits for the target.{} \
-         Single actions report result:dispatched and optional pixel observation. On error, done and step report progress; never blindly replay already-dispatched input.",
+        "Click a button or link with {{op:press,name:label}}. Replace a field with {{op:set,name:label,text:value}}. \
+         One target is required. Instead of name use ref from controls or contains for a unique substring. Optional role or ms for named targets. \
+         For focused typing use screen with text. run takes ordered steps without refs.{} \
+         dispatched means input sent. Check done and step before retrying.",
         if windows {
-            " Supports check (toggle AXCheckBox to checked boolean), reveal (scroll offscreen item into view), and center (scroll control near vertical center)."
+            " check sets a checkbox by name or contains with checked true or false. reveal and center scroll by role and name."
         } else {
             ""
         }
@@ -313,7 +313,8 @@ pub fn hint_for(code: &str) -> Option<&'static str> {
     match code {
         "outside_webpage" => Some("Only the webpage area accepts clicks. Use screen with key \"back\" or \"forward\" for browser history."),
         "document_unavailable" => Some("The webpage was unavailable during observation. Take a fresh screenshot and check progress."),
-        "invalid_action" => Some("vision observes only. Use screen for pixel clicks/typing/scrolling, or gsh for named controls."),
+        "invalid_action" => Some("Use gsh op press for a named button or link. For a pixel click use screen with top-level x,y."),
+        "mixed_screen_actions" => Some("Use screen with x,y for a single click. For a batch put input events in actions and omit top-level input fields."),
         "invalid_feedback" => Some("Use screen {} for a screenshot. Omit feedback on recall or status."),
         "invalid_limit" => Some("Use a positive integer limit."),
         "query_required" => Some("Supply the visible text to search for in query."),
@@ -339,18 +340,24 @@ pub fn hint_for(code: &str) -> Option<&'static str> {
         "stale_image" => Some("The current screenshot changed since imageID. Inspect the fresh screenshot first."),
         "ref_required" => Some("Specify a ref from vision elements, or a unique name/contains."),
         "ref_no_wait" => Some("ms and stableMs are for name/contains matching, not an existing ref."),
+        "read_fields_only" => Some("Remove within, limit and mode. These are for read only. For set use top-level name, op and text. For press use name and op."),
         "unknown_ref" => Some("Use a current ref from vision elements, or a unique name."),
         "stale_ref" => Some("The control changed or disappeared. Use a unique name or fetch fresh elements."),
         "element_missing" => Some("No visible matching control in the current viewport. Try scrolling with screen(dy), inspecting vision elements(document:true), or clicking visible pixels with screen(x,y)."),
         "element_timeout" => Some("The target did not become ready within ms or stableMs. Omit ms for the default discovery wait or increase it for a loading UI. Check partial or lastActionID before retrying."),
         "ambiguous_element" => Some("Multiple controls matched. Add role, use a specific ref, or click via screen x,y."),
         "invalid_timeout" => Some("Use ms for loading/waiting; timeoutMs is only for until conditions."),
+        "invalid_until" => Some("Omit optional until for ordinary actions. In context mode until takes an array of control conditions, each with a role."),
         "invalid_document" => Some("document is a boolean (true or false)."),
         "keyboard_target_required" => Some("This native window has no active keyboard target. gsh set does not focus a field."),
         "element_not_actionable" => Some("The control is visible but has no usable accessibility action (e.g. a heading or text). Try screen(x,y) or screen(dy) instead."),
         "no_actionable_control" => Some("No unique accessibility action at that point. Use a normal screen pixel click for self-drawn surfaces, or keep via:\"ax\" for accessibility-only input."),
         "invalid_step_fields" => Some("text is only for op \"set\"; use name or contains to target a control, or use screen(x,y) / screen(dy) / vision(action:\"context\")."),
-        "name_required" => Some("Provide ref, name, or contains to target a control, or use screen(x,y) / vision(action:\"elements\", document:true)."),
+        "name_required" => Some("Missing target. For set supply op, name (field label) AND text (new value). For press supply op and name. A current ref or a unique contains may replace name."),
+        "text_field_required" => Some("Use op set with an editable field and text for its new value. For typing at current focus use screen with text."),
+        "invalid_contains" => Some("Use a nonempty contains instead of name for press, set or check. For wait include role. For reveal or center use exact name and role."),
+        "checkbox_state_required" => Some("Use op check with the checkbox name and checked true or false. The checkbox role is AXCheckBox."),
+        "choose_ref_or_name" => Some("Use ref alone for press, set or center. For check use name and checked without ref."),
         "role_and_name_required" => Some("Provide both role and name, or use ref / screen(x,y)."),
         "marks_required" => Some("Provide a non-empty marks array or set clear:true."),
         "card_text_required" => Some("reply and question cards require non-empty label or text."),
@@ -379,10 +386,20 @@ fn is_safe_integer(v: &Value) -> Option<f64> {
     None
 }
 
+fn invalid_choice(v: &Value) -> String {
+    match v {
+        Value::Object(_) => "object".into(),
+        Value::Array(_) => "array".into(),
+        Value::String(s) if s.len() > 96 => json!(format!("{}…", s.chars().take(64).collect::<String>())).to_string(),
+        _ => v.to_string(),
+    }
+}
+
 pub fn validate_schema(v: &Value, schema: &Value, key: &str) -> Result<(), CoreError> {
     if let Some(choices) = schema["anyOf"].as_array() {
         if choices.iter().any(|choice| validate_schema(v, choice, key).is_ok()) { return Ok(()); }
-        return Err(CoreError::new(format!("invalid_{key}")));
+        return Err(CoreError::with_hint(format!("invalid_{key}"),
+            format!("Invalid {key}={}. Allowed forms {}.", invalid_choice(v), &schema["anyOf"])));
     }
     let ty = schema["type"].as_str().unwrap_or("");
     let fail = |hint: String| Err(CoreError::with_hint(format!("invalid_{key}"), hint));
@@ -414,7 +431,14 @@ pub fn validate_schema(v: &Value, schema: &Value, key: &str) -> Result<(), CoreE
                 .iter()
                 .map(|o| o.as_str().map(str::to_string).unwrap_or_else(|| o.to_string()))
                 .collect();
-            format!("Expected {key} to be one of: {}.", joined.join(", "))
+            let usage = if key == "op" && opts.iter().any(|op| op == "press") {
+                " Use press to click a button or link. Use set with text to change a field."
+            } else if key == "op" && opts.iter().any(|op| op == "move") {
+                " For a single click use screen with top-level x,y. In actions use move with x,y then click."
+            } else {
+                ""
+            };
+            format!("Invalid {key}={}. Choose one of {}.{usage}", invalid_choice(v), joined.join(", "))
         } else {
             let min_part = min.map(|m| format!(" (>= {m})")).unwrap_or_default();
             let max_part = max.map(|m| format!(" (<= {m})")).unwrap_or_default();
@@ -464,8 +488,11 @@ pub fn validate_schema(v: &Value, schema: &Value, key: &str) -> Result<(), CoreE
                 .unwrap_or_else(|| "unlimited".into());
             return fail(format!("Expected {key} length between {min_s} and {max_s}."));
         }
-        for item in arr {
-            validate_schema(item, item_schema, key)?;
+        for (i, item) in arr.iter().enumerate() {
+            validate_schema(item, item_schema, key).map_err(|mut error| {
+                error.hint = error.hint.map(|hint| format!("{key}[{i}] {hint}"));
+                error
+            })?;
         }
     }
 

@@ -7,10 +7,6 @@ use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     rc::Rc,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
     time::{Duration, Instant},
 };
 
@@ -81,7 +77,6 @@ pub struct Eye {
     pinned: Option<Mark>,
     pub epoch: u64,
     pub seq: u64,
-    pub dispatch_version: Arc<AtomicU64>,
     frame: u64,
     version: u64,
     last_change: Option<Rect>,
@@ -98,7 +93,6 @@ impl Eye {
             pinned: None,
             epoch: 1,
             seq: 0,
-            dispatch_version: Arc::new(AtomicU64::new(0)),
             frame: 0,
             version: 0,
             last_change: None,
@@ -171,7 +165,6 @@ impl Eye {
             return Ok(());
         };
         self.version += 1;
-        self.dispatch_version.store(self.version, Ordering::Release);
         self.last_change = Some(change.pixels);
         let mark = Mark {
             surface: change.surface,

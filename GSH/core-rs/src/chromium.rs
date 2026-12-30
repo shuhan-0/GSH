@@ -1,5 +1,5 @@
 //! Private anonymous-pipe Chromium/Edge CDP driver (`--remote-debugging-pipe`, zero open TCP ports)
-//! plus CSS viewport coordinate mapping & page input (1:1 parity with DSH/visual-context/chromium.mjs).
+//! plus CSS viewport coordinate mapping & page history. Input events live in client/actions.rs.
 use crate::screen::CoreError;
 use serde_json::{json, Value};
 use std::{
@@ -28,11 +28,14 @@ pub fn find_browser() -> Result<PathBuf, CoreError> {
     }
     #[cfg(windows)]
     {
-        let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+        let mut roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
             .into_iter()
             .filter_map(env::var_os)
             .map(PathBuf::from)
             .collect();
+        if let Some(profile) = env::var_os("USERPROFILE") {
+            roots.push(PathBuf::from(profile).join(r"AppData\Local"));
+        }
         for rel in [
             "Google\\Chrome\\Application\\chrome.exe",
             "Microsoft\\Edge\\Application\\msedge.exe",
@@ -80,230 +83,21 @@ pub fn page_point(
     Ok((px * scale, py * scale))
 }
 
-pub(crate) fn validate_page_key(key: &str) -> Result<(), CoreError> {
-    let name = key.to_ascii_lowercase();
-    if matches!(name.as_str(), "back" | "forward" | "alt+left" | "alt+right") {
-        return Ok(());
-    }
-    page_key(&name).map(|_| ())
-}
-
-fn page_key(name: &str) -> Result<(String, String, u32), CoreError> {
-    let all = name == "ctrl+a";
-    let control = all || name == "ctrl+home" || name == "ctrl+end";
-    let single = if control { &name[5..] } else { name };
-    let is_single_alnum = single.len() == 1 && single.as_bytes()[0].is_ascii_alphanumeric();
-    let (code, key_str, vk): (String, String, u32) = if is_single_alnum {
-        let b = single.as_bytes()[0];
-        let prefix = if b.is_ascii_digit() { "Digit" } else { "Key" };
-        let upper = (b as char).to_ascii_uppercase();
-        (format!("{prefix}{upper}"), single.to_string(), upper as u32)
-    } else {
-        let named: &[(&str, u32)] = &[
-            ("Enter", 13),
-            ("Escape", 27),
-            ("Tab", 9),
-            ("Backspace", 8),
-            ("Delete", 46),
-            ("Home", 36),
-            ("End", 35),
-            ("PageUp", 33),
-            ("PageDown", 34),
-            ("ArrowLeft", 37),
-            ("ArrowUp", 38),
-            ("ArrowRight", 39),
-            ("ArrowDown", 40),
-            ("Space", 32),
-        ];
-        let found = named.iter().find(|(k, _)| {
-            let kl = k.to_ascii_lowercase();
-            kl == single || kl.strip_prefix("arrow") == Some(single)
-        });
-        let Some(&(kname, kvk)) = found else {
-            return Err(CoreError::new("unsupported_page_key"));
-        };
-        let kstr = if kname == "Space" { " " } else { kname };
-        (kname.to_string(), kstr.to_string(), kvk)
-    };
-    Ok((code, key_str, vk))
-}
-
-pub fn page_input<F>(mut send: F, q: &Value, point: Option<(f64, f64)>) -> Result<Value, CoreError>
+/// Browser history uses the page's own entries, never an OS shortcut.
+pub fn page_history<F>(mut send: F, forward: bool) -> Result<(), CoreError>
 where
     F: FnMut(&str, Value) -> Result<Value, CoreError>,
 {
-    let op = q["op"].as_str().unwrap_or("");
-    match op {
-        "click" => {
-            let (px, py) = point.ok_or_else(|| CoreError::new("point_required"))?;
-            let count = q["clickCount"].as_u64().unwrap_or(1);
-            if !(1..=2).contains(&count) {
-                return Err(CoreError::new("invalid_click_count"));
-            }
-            for n in 1..=count {
-                let press = send(
-                    "Input.dispatchMouseEvent",
-                    json!({ "x": px, "y": py, "button": "left", "clickCount": n, "type": "mousePressed", "buttons": 1 }),
-                );
-                let release = send(
-                    "Input.dispatchMouseEvent",
-                    json!({ "x": px, "y": py, "button": "left", "clickCount": n, "type": "mouseReleased", "buttons": 0 }),
-                );
-                press?;
-                release?;
-            }
-        }
-        "move" => {
-            let (px, py) = point.ok_or_else(|| CoreError::new("point_required"))?;
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "x": px, "y": py, "type": "mouseMoved" }),
-            )?;
-        }
-        "scroll" => {
-            let (px, py) = point.ok_or_else(|| CoreError::new("point_required"))?;
-            let delta = q["delta"].as_f64().unwrap_or(0.0);
-            send(
-                "Input.dispatchMouseEvent",
-                json!({ "x": px, "y": py, "type": "mouseWheel", "deltaX": 0, "deltaY": -delta }),
-            )?;
-        }
-        "type" => {
-            let text = q["text"].as_str().unwrap_or("");
-            if text.is_empty() {
-                return Err(CoreError::new("invalid_text"));
-            }
-            send("Input.insertText", json!({ "text": text }))?;
-        }
-        "key" => {
-            let name = q["key"].as_str().unwrap_or("").to_ascii_lowercase();
-            if matches!(name.as_str(), "back" | "forward" | "alt+left" | "alt+right") {
-                let hist = send("Page.getNavigationHistory", json!({}))?;
-                let entries = hist["entries"].as_array().ok_or_else(|| CoreError::new("no_page_history"))?;
-                let idx = hist["currentIndex"].as_i64().unwrap_or(-1);
-                let offset = if name == "back" || name == "alt+left" { -1 } else { 1 };
-                let target_idx = idx + offset;
-                if target_idx < 0 || (target_idx as usize) >= entries.len() {
-                    return Err(CoreError::new("no_page_history"));
-                }
-                let entry = &entries[target_idx as usize];
-                let url = entry["url"].as_str().unwrap_or("");
-                let lower_url = url.to_ascii_lowercase();
-                if !(lower_url.starts_with("http://") || lower_url.starts_with("https://")) {
-                    return Err(CoreError::new("no_page_history"));
-                }
-                send("Page.navigateToHistoryEntry", json!({ "entryId": entry["id"] }))?;
-                return Ok(json!({ "result": "dispatched", "via": "page" }));
-            }
-            let (code, key_str, vk) = page_key(&name)?;
-            let all = name == "ctrl+a";
-            let control = all || name == "ctrl+home" || name == "ctrl+end";
-            let single = name.as_str();
-            let is_single_alnum = single.len() == 1 && single.as_bytes()[0].is_ascii_alphanumeric();
-            let text = if is_single_alnum && !control {
-                Some(single.to_string())
-            } else if code == "Enter" {
-                Some("\r".to_string())
-            } else if code == "Space" {
-                Some(" ".to_string())
-            } else {
-                None
-            };
-            let modifiers = if control { 2 } else { 0 };
-            let mut down = json!({
-                "code": code,
-                "key": key_str,
-                "windowsVirtualKeyCode": vk,
-                "modifiers": modifiers,
-                "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
-            });
-            if let Some(t) = text {
-                down["text"] = json!(t);
-            }
-            if all {
-                down["commands"] = json!(["selectAll"]);
-            }
-            let press = send("Input.dispatchKeyEvent", down);
-            let release = send(
-                "Input.dispatchKeyEvent",
-                json!({
-                    "code": code,
-                    "key": key_str,
-                    "windowsVirtualKeyCode": vk,
-                    "modifiers": modifiers,
-                    "type": "keyUp",
-                }),
-            );
-            press?;
-            release?;
-        }
-        _ => return Err(CoreError::new("unsupported_page_input")),
-    }
-    Ok(json!({ "result": "dispatched", "via": "page" }))
-}
-
-pub(crate) fn page_drag<F>(
-    mut send: F,
-    from: (f64, f64),
-    to: (f64, f64),
-    duration_ms: u64,
-    cancel: &AtomicBool,
-) -> Result<Value, CoreError>
-where
-    F: FnMut(&str, Value, Option<&AtomicBool>) -> Result<Value, CoreError>,
-{
-    const METHOD: &str = "Input.dispatchMouseEvent";
-    let check = || {
-        if cancel.load(Ordering::Relaxed) {
-            Err(CoreError::new("aborted"))
-        } else {
-            Ok(())
-        }
-    };
-    check()?;
-    let mut at = from;
-    let drag = (|| {
-        send(METHOD, json!({
-            "type": "mousePressed", "button": "left", "buttons": 1,
-            "clickCount": 1, "x": at.0, "y": at.1
-        }), Some(cancel))?;
-        let start = Instant::now();
-        let duration = Duration::from_millis(duration_ms);
-        let frame = Duration::from_millis(16);
-        let mut next = frame.min(duration);
-        loop {
-            check()?;
-            let elapsed = start.elapsed();
-            if elapsed < next {
-                thread::sleep(next - elapsed);
-                continue;
-            }
-            // Use wall time so slow CDP replies don't accumulate frame delays.
-            let done = elapsed >= duration;
-            at = if done {
-                to
-            } else {
-                let t = elapsed.as_secs_f64() / duration.as_secs_f64();
-                (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)
-            };
-            send(METHOD, json!({
-                "type": "mouseMoved", "button": "left", "buttons": 1,
-                "x": at.0, "y": at.1
-            }), Some(cancel))?;
-            if done {
-                return check();
-            }
-            next = (elapsed + frame).min(duration);
-        }
-    })();
-    // Even a failed press may have reached the page before its reply was lost.
-    let release = send(METHOD, json!({
-        "type": "mouseReleased", "button": "left", "buttons": 0,
-        "clickCount": 1, "x": at.0, "y": at.1
-    }), None);
-    drag?;
-    release?;
-    Ok(json!({ "result": "dispatched", "via": "page" }))
+    let hist = send("Page.getNavigationHistory", json!({}))?;
+    let current = hist["currentIndex"].as_u64().ok_or_else(|| CoreError::new("no_page_history"))?;
+    let index = if forward { current.checked_add(1) } else { current.checked_sub(1) };
+    let entry = index.and_then(|i| hist["entries"].get(i as usize))
+        .filter(|e| e["url"].as_str().is_some_and(|url| {
+            let url = url.to_ascii_lowercase();
+            url.starts_with("http://") || url.starts_with("https://")
+        })).ok_or_else(|| CoreError::new("no_page_history"))?;
+    send("Page.navigateToHistoryEntry", json!({"entryId":entry["id"]}))?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -562,6 +356,11 @@ mod win_spawn {
 type CdpResult = Result<Value, String>;
 pub type DomReadyCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
+fn stopped(cancel: Option<&AtomicBool>, stops: &[&AtomicBool]) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        || stops.iter().any(|flag| flag.load(Ordering::Relaxed))
+}
+
 // A new document can be exposed to UIA before it has reached the compositor.
 // Track only top-level lifecycle events for the session we opened, never
 // subframes, and do not treat a previous loader's paint as the new one.
@@ -659,6 +458,8 @@ impl ChromiumSession {
                 "--disable-renderer-backgrounding".into(),
             ]
         };
+        // Keep Chromium's own sandbox in every host. An unsupported host
+        // must surface the startup error instead of changing the isolation.
         args.extend([
             "--remote-debugging-pipe".into(),
             format!("--user-data-dir={}", profile_dir.to_string_lossy()),
@@ -859,6 +660,36 @@ impl ChromiumSession {
         session_id: Option<&str>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, CoreError> {
+        self.call_with_stops(method, params, session_id, cancel, &[])
+    }
+
+    pub fn call_with_stops(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        cancel: Option<&AtomicBool>,
+        stops: &[&AtomicBool],
+    ) -> Result<Value, CoreError> {
+        self.call_with_stops_timeout(
+            method,
+            params,
+            session_id,
+            cancel,
+            stops,
+            Duration::from_secs(15),
+        )
+    }
+
+    pub fn call_with_stops_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        cancel: Option<&AtomicBool>,
+        stops: &[&AtomicBool],
+        timeout: Duration,
+    ) -> Result<Value, CoreError> {
         if self.is_closed() {
             return Err(self.browser_closed_err(Some(method)));
         }
@@ -875,7 +706,7 @@ impl ChromiumSession {
 
         let write_res = {
             let mut guard = self.writer.lock().unwrap();
-            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            if stopped(cancel, stops) {
                 drop(guard);
                 self.pending.lock().unwrap().remove(&id);
                 return Err(CoreError::new("aborted"));
@@ -891,13 +722,11 @@ impl ChromiumSession {
             return Err(self.browser_closed_err(Some(method)));
         }
 
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + timeout;
         loop {
-            if let Some(c) = cancel {
-                if c.load(Ordering::Relaxed) {
-                    self.pending.lock().unwrap().remove(&id);
-                    return Err(CoreError::new("aborted"));
-                }
+            if stopped(cancel, stops) {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(CoreError::new("aborted"));
             }
             match rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(Ok(val)) => return Ok(val),
@@ -994,29 +823,6 @@ mod tests {
         assert!(paint.painted.is_some());
         paint.update(&json!({"sessionId":"s","method":"Page.frameStartedLoading","params":{"frameId":"main"}}));
         assert!(paint.painted.is_none());
-    }
-
-    #[test]
-    fn page_drag_releases_at_last_move_after_cancel() {
-        let cancel = AtomicBool::new(false);
-        let mut events = Vec::new();
-        let result = page_drag(|method, event, token| {
-            assert_eq!(method, "Input.dispatchMouseEvent");
-            assert_eq!(token.is_none(), event["type"] == "mouseReleased");
-            if event["type"] == "mouseMoved" {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            events.push(event);
-            Ok(Value::Null)
-        }, (1.0, 2.0), (101.0, 52.0), 420, &cancel);
-        assert_eq!(result.unwrap_err().code, "aborted");
-        assert_eq!(events.len(), 3);
-        assert_eq!(events[0]["type"], "mousePressed");
-        assert_eq!(events[1]["buttons"], 1);
-        assert_eq!(events[2]["type"], "mouseReleased");
-        assert_eq!(events[2]["buttons"], 0);
-        assert_eq!(events[2]["x"], events[1]["x"]);
-        assert_eq!(events[2]["y"], events[1]["y"]);
     }
 
     #[cfg(windows)]

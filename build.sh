@@ -45,7 +45,7 @@ import subprocess, json
 request = json.dumps(dict(jsonrpc='2.0',id=1,method='tools/list'))+'\n'
 reply = subprocess.check_output(['./gsh-mcp'],input=request,text=True,timeout=10)
 names = [t['name'] for t in json.loads(reply)['result']['tools']]
-if not {'vision','screen','gsh'} <= set(names):
+if not {'vision','screen','control'} <= set(names):
     raise SystemExit(f'Unexpected MCP tools: {names}')
 PY
 )

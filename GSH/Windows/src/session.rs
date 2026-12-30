@@ -433,17 +433,6 @@ impl Session {
                     !self.receipts.iter().any(|(a, _)| a == &action),
                     "duplicate_action"
                 );
-                let version = q
-                    .get("expectedVersion")
-                    .map(|v| {
-                        let expected = v.as_u64().context("stale_image")?;
-                        ensure!(
-                            expected == self.eye.dispatch_version.load(Ordering::Acquire),
-                            "stale_image"
-                        );
-                        Ok::<_, anyhow::Error>((expected, self.eye.dispatch_version.clone()))
-                    })
-                    .transpose()?;
                 let (target, point) = input::target(self.source, self.pin, self.last, q)?;
                 let stop = Arc::new(AtomicBool::new(false));
                 self.worker
@@ -452,7 +441,6 @@ impl Session {
                         op: op.into(),
                         action: action.clone(),
                         target,
-                        version,
                         point,
                         q: q.clone(),
                         stop: stop.clone(),

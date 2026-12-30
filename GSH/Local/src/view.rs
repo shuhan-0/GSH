@@ -51,6 +51,29 @@ pub struct LayoutLine {
     segs: Vec<StyledSeg>,
 }
 
+enum Decor {
+    UserBubble(Rect),
+    SteerChip(i32, String),
+    Logo(i32),
+    BulletMarker(i32, i32, String),
+    CodeBox(Rect, String),
+    Step(i32, usize, usize),
+    Meta(usize, i32, String, bool),
+}
+
+// Finished turns keep their measured text and card positions across token,
+// pointer and scroll events. Only the in-progress tail needs fresh layout.
+#[derive(Default)]
+struct HistoryLayout {
+    width: i32,
+    turns: usize,
+    y: i32,
+    group: usize,
+    lines: usize,
+    decor: Vec<Decor>,
+    fixed_decor: usize,
+}
+
 pub const EXAMPLES: [&str; 3] = [
     "在临时浏览器中打开 https://www.python.org/ ，告诉我首页上最新两条新闻的标题和日期。",
     "看看我现在打开了哪些窗口，按应用归类。",
@@ -59,6 +82,7 @@ pub const EXAMPLES: [&str; 3] = [
 
 pub fn model_name(name: &str) -> &'static str {
     match name {
+        "gemma4-e4b" => "Gemma-4-E4B · 视听",
         "gemma4" => "Gemma-4-E2B · 视听",
         _ => "未找到模型",
     }
@@ -128,6 +152,7 @@ pub struct View {
     pub model: String,
     pub error: String,
     pub waiting: bool,
+    pub steering: bool,
     pub recording: bool,
     pub mic_level: u8,
     pub has_input: bool,
@@ -136,6 +161,7 @@ pub struct View {
     pub selection: Option<(TextPos, TextPos)>,
     hits: Vec<(Rect, Action)>,
     lines_cache: Vec<LayoutLine>,
+    history_layout: HistoryLayout,
     history_clip: Rect,
     history_offset: i32,
     scroll: i32,
@@ -162,10 +188,16 @@ impl View {
             fast: false,
             control: true,
             stream: true,
-            hive: false,
+            hive: gsh_local_engine::live::hive_default(),
             animations: true,
             ..Self::default()
         }
+    }
+
+    pub fn invalidate_layout(&mut self) {
+        self.lines_cache.clear();
+        self.history_layout = HistoryLayout::default();
+        self.selection = None;
     }
 
     pub fn patch(&mut self, mut msg: Value) -> bool {
@@ -176,29 +208,37 @@ impl View {
         }
         if self.state["id"] != msg["id"] {
             // Use the engine's defaults on startup and its retained choices on reset.
+            self.model = msg["model"].as_str().unwrap_or_default().into();
+            self.control = msg["control"].as_bool().unwrap_or(self.control);
+            self.fast = msg["fast"].as_bool().unwrap_or(self.fast);
+            self.live = msg["live"].as_bool().unwrap_or(self.live);
             self.hive = msg["hive"].as_bool().unwrap_or(self.hive);
             self.animations = msg["animations"].as_bool().unwrap_or(self.animations);
             self.stream = msg["stream"].as_bool().unwrap_or(self.stream);
             self.turns.clear();
             self.preview = None;
-            self.selection = None;
-            self.lines_cache.clear();
+            self.invalidate_layout();
             self.scroll = 0;
+            self.max_scroll = 0;
+            self.steering = false;
             self.error.clear();
-            if self.model.is_empty() {
-                self.model = msg["model"].as_str().unwrap_or_default().into();
-            }
         }
         let count = msg["count"].as_u64().unwrap_or(0) as usize;
+        if count < self.turns.len() {
+            return false;
+        }
         let new = count > self.turns.len();
         if count > 0 {
-            let prev_len = self.turns.len();
+            if !new && self.history_layout.turns == count && self.turns.last() != Some(&msg["turn"]) {
+                self.invalidate_layout();
+            }
             self.turns.truncate(count - 1);
             self.turns.push(msg["turn"].take());
             if new {
                 self.scroll = 0;
                 self.selection = None;
-            } else if prev_len == count && matches!(msg["phase"].as_str(), Some("thinking" | "working")) {
+            } else if self.selection.is_some_and(|(a,b)| a.line.max(b.line) >= self.history_layout.lines)
+                && matches!(msg["phase"].as_str(), Some("thinking" | "working")) {
                 self.selection = None;
             }
         }
@@ -224,14 +264,22 @@ impl View {
         })
     }
 
-    pub fn can_steer(&self) -> bool {
-        self.live
-            && self.has_input
+    pub fn accepts_updates(&self) -> bool {
+        self.live && !self.steering && !self.state["voiceStatus"].is_string()
             && matches!(self.state["phase"].as_str(), Some("thinking" | "working"))
     }
 
+    pub fn can_steer(&self) -> bool {
+        self.accepts_updates() && self.has_input
+    }
+
     pub fn idle(&self) -> bool {
-        self.state["phase"] == "idle" && !self.waiting
+        self.state["phase"] == "idle" && !self.waiting && !self.steering
+            && !self.state["voiceStatus"].is_string()
+    }
+    fn disconnected(&self) -> bool {
+        !self.state["runtime"].is_object() && self.state["phase"] == "idle"
+            && self.turns.iter().any(|turn| turn["readyMs"].is_number())
     }
     pub fn adjustable(&self) -> bool {
         self.idle() && self.turns.is_empty()
@@ -240,18 +288,20 @@ impl View {
         self.idle()
             && self.has_input
             && !self.model.is_empty()
-            && (self.turns.is_empty() || self.state["runtime"].is_object())
+            && !self.disconnected()
     }
     pub fn can_mic(&self) -> bool {
         !self.model.is_empty()
-            && ((self.idle() && (self.turns.is_empty() || self.state["runtime"].is_object()))
-                || (self.live && matches!(self.state["phase"].as_str(), Some("thinking" | "working"))))
+            && ((self.idle() && !self.disconnected()) || self.accepts_updates())
     }
     pub fn running(&self) -> bool {
         matches!(
             self.state["phase"].as_str(),
             Some("working" | "loading" | "connecting" | "thinking")
         )
+    }
+    pub fn can_stop(&self) -> bool {
+        self.running() || self.state["voiceStatus"].is_string()
     }
 
     pub fn page(&mut self, amount: i32) {
@@ -389,6 +439,7 @@ impl View {
             None => "启动中",
             Some("offline") => "服务已退出",
             Some("loading") => "加载模型",
+            Some("connecting") => "连接中",
             Some("thinking") => match stage {
                 Some("call") => "准备操作",
                 Some("think") => "思考中",
@@ -403,6 +454,7 @@ impl View {
             Some("stopping") => "停止中",
             Some("closing") => "释放模型",
             _ if self.model.is_empty() => "缺少权重",
+            _ if self.disconnected() => "连接已结束",
             _ if self.state["warming"] == true => "预热中",
             _ if self.state["runtime"].is_object()
                 || (self.state["warmMs"].is_number()
@@ -445,7 +497,7 @@ impl View {
             4,
             if self.running() || self.state["warming"] == true {
                 BLUE
-            } else if self.idle() && !self.model.is_empty() {
+            } else if self.idle() && !self.model.is_empty() && !self.disconnected() {
                 0x14b88a
             } else {
                 0x96a9cc
@@ -646,8 +698,8 @@ impl View {
         }
 
         let send = Rect(x + w - 59, baseline - 21, 42, 42);
-        let steer_ready = self.can_steer();
-        let active = self.running() || self.can_send();
+        let steer_ready = self.can_steer() && !self.recording;
+        let active = self.recording || self.can_stop() || self.can_send();
         c.pill(
             send,
             21,
@@ -663,7 +715,7 @@ impl View {
             None,
         );
         let m = x + w - 38;
-        if (self.running() || self.state["phase"] == "stopping") && !steer_ready {
+        if !self.recording && (self.can_stop() || self.state["phase"] == "stopping") && !steer_ready {
             c.pill(Rect(m - 7, baseline - 7, 14, 14), 3, WHITE, None);
         } else {
             c.line(WHITE, 2.2, &[(m - 7, baseline), (m, baseline - 7), (m + 7, baseline)]);
@@ -676,9 +728,13 @@ impl View {
             "正在录音… 再点麦克风或按 Enter 发送语音    ·    Esc 取消"
         } else if self.state["id"].is_string() && self.model.is_empty() {
             "请将 GGUF 权重和视觉投影放入 models 文件夹，重新打开应用"
+        } else if self.state["voiceStatus"].is_string() {
+            "正在识别语音    ·    Esc 停止"
+        } else if self.disconnected() {
+            "连接已结束，按 Ctrl + N 新建对话后可重新发送，输入框草稿会保留"
         } else if !self.turns.is_empty() {
             if self.running() {
-                if self.live {
+                if self.accepts_updates() {
                     "运行中直接输入并按 Enter 实时插话    ·    Ctrl + M 语音插话    ·    Esc 停止"
                 } else {
                     "可继续编辑下一条消息    ·    Esc 停止"
@@ -877,27 +933,24 @@ impl View {
     }
 
     fn history(&mut self, c: &mut Canvas) {
-        enum Decor<'a> {
-            UserBubble(Rect),
-            SteerChip(i32, String),
-            Logo(i32),
-            BulletMarker(i32, i32, String),
-            CodeBox(Rect, String),
-            Step(i32, &'a Value),
-            Meta(usize, i32, String, bool),
-        }
-
         let Rect(x, top, width, _) = self.input();
         let (y1, y2) = (68, top - 14);
         let left = x + 48;
         let limit = (width - 52).max(160);
-        let mut decor = Vec::new();
-        let mut layout_lines = Vec::new();
-        let mut y = 12i32;
-        let mut group = 0usize;
+        if self.history_layout.width != self.w {
+            self.invalidate_layout();
+            self.history_layout.width = self.w;
+        }
+        let mut cache = std::mem::take(&mut self.history_layout);
+        let mut decor = std::mem::take(&mut cache.decor);
+        decor.truncate(cache.fixed_decor);
+        let mut layout_lines = std::mem::take(&mut self.lines_cache);
+        layout_lines.truncate(cache.lines);
+        let mut y = cache.y.max(12);
+        let mut group = cache.group;
         let active_idx = if self.running() { self.turns.len().checked_sub(1) } else { None };
 
-        for (i, t) in self.turns.iter().enumerate() {
+        for (i, t) in self.turns.iter().enumerate().skip(cache.turns) {
             // User prompt bubble (selectable!)
             let prompt = t["prompt"].as_str().unwrap_or_default().replace('\r', "");
             let bubble_max = (width * 4 / 5 - 34).max(120);
@@ -928,7 +981,7 @@ impl View {
             // Assistant logo + flow
             decor.push(Decor::Logo(y));
             let mut has_text = false;
-            for part in t["flow"].as_array().into_iter().flatten() {
+            for (part_idx, part) in t["flow"].as_array().into_iter().flatten().enumerate() {
                 if let Some(s) = part["text"].as_str() {
                     has_text = true;
                     for block in markdown::parse(s) {
@@ -983,7 +1036,7 @@ impl View {
                                     y += 16;
                                 }
                                 let mut cy = y;
-                                for line_str in if lines.is_empty() { vec![String::new()] } else { lines.clone() } {
+                                for line_str in if lines.is_empty() { vec![String::new()] } else { lines } {
                                     let single = [Span { text: line_str, style: SpanStyle::Code }];
                                     let before = layout_lines.len();
                                     Self::layout_spans(
@@ -1008,10 +1061,11 @@ impl View {
                         }
                     }
                 } else if let Some(steer) = part["steer"].as_str() {
-                    decor.push(Decor::SteerChip(y, format!("实时补充 · {steer}")));
+                    let source = if part["kind"] == "hive" { "蜂群" } else { "实时补充" };
+                    decor.push(Decor::SteerChip(y, format!("{source} · {steer}")));
                     y += 42;
                 } else {
-                    decor.push(Decor::Step(y, part));
+                    decor.push(Decor::Step(y, i, part_idx));
                     y += 46;
                     if let Some(reason) = part["error"].as_str() {
                         let spans = [Span { text: reason.replace('\r', ""), style: SpanStyle::Normal }];
@@ -1058,9 +1112,17 @@ impl View {
                     now.saturating_sub(t["start"].as_u64().unwrap_or(now)) / 1000
                 )
             };
-            let can_copy = has_text && active_idx != Some(i);
+            let can_copy = has_text && active_idx != Some(i)
+                && t["finalReply"].as_str().is_some_and(|s| !s.is_empty());
             decor.push(Decor::Meta(i, y, meta, can_copy));
             y += 50;
+            if t["elapsed"].is_number() {
+                cache.turns = i + 1;
+                cache.y = y;
+                cache.group = group;
+                cache.lines = layout_lines.len();
+                cache.fixed_decor = decor.len();
+            }
         }
 
         let height = (y2 - y1).max(1);
@@ -1114,11 +1176,12 @@ impl View {
                         c.draw_run(*mx, top, marker, FontSpec::ui(16, true), BLUE);
                     }
                 }
-                Decor::Step(cy, step) => {
+                Decor::Step(cy, turn_idx, part_idx) => {
                     let top = y1 + cy - offset;
                     if top + 37 < y1 || top >= y2 {
                         continue;
                     }
+                    let step = &self.turns[*turn_idx]["flow"][*part_idx];
                     let r = Rect(left, top, limit, 37);
                     let action = step["image"].as_u64().map(|n| Picture(n as usize));
                     let unverified = step["inputEffect"] == "unverified" || step["error"] == "input_effect_unverified";
@@ -1166,7 +1229,12 @@ impl View {
                             _ => "",
                         }.to_owned()
                     };
-                    let label = format!("{}{}", step["label"].as_str().unwrap_or("GSH"), status);
+                    let caller = match step["caller"].as_str() {
+                        Some("queen") => "蜂后 · ",
+                        Some("worker") => "工蜂 · ",
+                        _ => "",
+                    };
+                    let label = format!("{caller}{}{status}", step["label"].as_str().unwrap_or("GSH"));
                     c.label(Rect(left + 31, top, limit - 123, 37), &label, 14, if bad { RED } else { INK }, false);
                     if let Some(a) = action {
                         c.label(Rect(left + limit - 85, top, 80, 37), "查看画面", 13, BLUE, true);
@@ -1212,6 +1280,9 @@ impl View {
                 }
             }
         }
+
+        cache.decor = decor;
+        self.history_layout = cache;
 
         // 2. Paint selection highlights + text runs
         let norm_sel = self.selection.and_then(|(a, b)| {
@@ -1389,7 +1460,7 @@ mod tests {
     #[test]
     fn view_patch_status_and_picture_navigation() {
         let mut v = View::new();
-        assert!(!v.hive);
+        assert_eq!(v.hive, gsh_local_engine::live::hive_default());
         assert_eq!(v.status(), "启动中");
         assert!(!v.patch(json!({"id":"s1","phase":"idle","model":"gemma4","models":["gemma4"],"warmMs":1200,"count":0,
             "hive":true,"animations":false})));
@@ -1417,6 +1488,7 @@ mod tests {
             "turn":{"prompt":"hi","generating":{"stage":"worker:call"},"flow":[{"label":"a","image":1},{"label":"b","image":2}]}
         })));
         assert_eq!(v.status(), "工蜂操作中");
+        assert_eq!(model_name("gemma4-e4b"), "Gemma-4-E4B · 视听");
         assert_eq!(model_name("gemma4"), "Gemma-4-E2B · 视听");
         assert_eq!(model_name("unknown"), "未找到模型");
         v.preview = Some((1, None));

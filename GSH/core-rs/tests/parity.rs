@@ -4,8 +4,8 @@
 //! - `DSH/visual-context/program.mjs` invariants
 //! - Real stdio JSON-RPC 2.0 `gsh-mcp.exe` protocol & validation
 use gsh_core::{
-    chromium::{page_input, page_point},
-    client::{browser_url, normalize_call, source_rect_to_image_pixels},
+    chromium::{page_history, page_point},
+    client::{browser_url, normalize_call, source_rect_to_image_units},
     context::{match_outcome, validate_context, ContextJournal},
     program::{execute_program, ActionOutcome, IoCaps, ProgramIo, ProgramStepError},
     screen::{compile_annotations, screen_steps, FrameMeta},
@@ -189,98 +189,33 @@ fn context_until_validates_and_matches() {
 }
 
 #[test]
-fn screen_uses_png_pixels_positive_down_dy_drag_and_literal_text() {
+fn screen_uses_image_thousandths_positive_down_dy_drag_and_literal_text() {
     let frame = FrameMeta {
         image_id: "f1".into(),
         image_size: [1024, 748],
         size: [1024.0, 748.0],
         pixels: [0.0, 0.0, 1024.0, 748.0],
     };
-    let typed = screen_steps(
-        &json!({ "x": 511, "y": 373, "text": "name\nclick 40 50", "key": "enter" }),
-        Some(&frame),
-    )
-    .unwrap();
-    assert!(!typed.view_only);
-    assert_eq!(typed.last_click_pixel, Some([511, 373]));
-    let ops: Vec<&str> = typed.steps.iter().map(|s| s["op"].as_str().unwrap()).collect();
-    assert_eq!(ops, vec!["click", "type", "key", "wait"]);
-    assert_eq!(typed.steps[1]["text"], json!("name\nclick 40 50"));
-    assert!((typed.steps[0]["x"].as_f64().unwrap() - 511.5 / 1024.0).abs() < 1e-12);
-    assert_eq!(typed.steps.last().unwrap()["adaptive"], json!(true));
-
-    let scrolled = screen_steps(&json!({ "dy": 400 }), Some(&frame)).unwrap();
-    assert_eq!(scrolled.steps[0]["op"], json!("scroll"));
-    assert_eq!(scrolled.steps[0]["delta"], json!(-400));
-    assert_eq!(scrolled.steps[0]["x"], json!(0.5));
-    assert_eq!(scrolled.steps[0]["y"], json!(0.5));
-
-    let dragged = screen_steps(
-        &json!({ "x": 100, "y": 200, "toX": 400, "toY": 500, "durationMs": 300 }),
-        Some(&frame),
-    )
-    .unwrap();
-    assert_eq!(dragged.steps[0]["op"], json!("drag"));
-    assert_eq!(dragged.steps[0]["durationMs"], json!(300));
-
-    let replaced = screen_steps(
-        &json!({ "x": 0, "y": 0, "replace": true, "text": "22 419", "key": "enter" }),
-        Some(&frame),
-    )
-    .unwrap();
-    let seq: Vec<&str> = replaced
-        .steps
-        .iter()
-        .map(|s| {
-            s["text"]
-                .as_str()
-                .or_else(|| s["key"].as_str())
-                .or_else(|| s["op"].as_str())
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(seq, vec!["click", if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" }, "22 419", "enter", "wait"]);
-
-    assert!(screen_steps(&json!({}), Some(&frame)).unwrap().view_only);
-
-    assert_eq!(
-        screen_steps(&json!({ "x": 1024, "y": 373 }), Some(&frame)).unwrap_err().code,
-        "point_outside_image"
-    );
-    assert_eq!(
-        screen_steps(&json!({ "x": 10 }), Some(&frame)).unwrap_err().code,
-        "point_required"
-    );
-    assert_eq!(
-        screen_steps(&json!({ "key": "enter\nclick 0 0" }), Some(&frame)).unwrap_err().code,
-        "invalid_key"
-    );
-    assert_eq!(
-        screen_steps(&json!({ "x": 100, "y": 200 }), None).unwrap_err().code,
-        "refresh_view_first"
-    );
-    assert_eq!(
-        screen_steps(&json!({ "replace": true, "text": "value" }), Some(&frame)).unwrap_err().code,
-        "replace_requires_field_and_text"
-    );
-    assert_eq!(
-        screen_steps(&json!({ "dy": 100, "text": "a" }), Some(&frame)).unwrap_err().code,
-        "invalid_scroll"
-    );
-    assert_eq!(
-        screen_steps(&json!({ "x": 1, "y": 1, "toX": 2, "toY": 2, "key": "enter" }), Some(&frame))
-            .unwrap_err()
-            .code,
-        "invalid_drag"
-    );
-
-    let explicit_wait = screen_steps(&json!({ "x": 100, "y": 200, "waitMs": 120 }), Some(&frame)).unwrap();
-    assert!(explicit_wait.steps.last().unwrap().get("adaptive").is_none());
-    assert_eq!(explicit_wait.steps.last().unwrap()["ms"], json!(120));
+    let plan = screen_steps(&json!({"actions":[
+        {"op":"click","x":850,"y":920},
+        {"op":"type","text":"name\nclick 40 50"},
+        {"op":"scroll","dy":400},
+        {"op":"drag","x":10,"y":20,"toX":40,"toY":90,"durationMs":300}
+    ],"waitMs":120}), Some(&frame)).unwrap();
+    assert_eq!(plan.steps[0]["x"], 0.85);
+    assert_eq!(plan.steps[0]["y"], 0.92);
+    assert_eq!(plan.steps[1]["text"], "name\nclick 40 50");
+    assert_eq!(plan.steps[2]["delta"], -400);
+    assert_eq!(plan.steps[2]["x"], 0.5);
+    assert_eq!(plan.steps[3]["durationMs"], 300);
+    assert_eq!(plan.steps[4]["ms"], 120);
+    let outside = json!({"actions":[{"op":"click","x":1024,"y":373}]});
+    assert_eq!(screen_steps(&outside,Some(&frame)).unwrap_err().code,"point_outside_image");
+    assert_eq!(screen_steps(&outside,None).unwrap_err().code,"refresh_view_first");
 }
 
 #[test]
-fn compile_annotations_maps_pixels_and_guards_bounds() {
+fn compile_annotations_maps_thousandths_and_guards_bounds() {
     let frame = FrameMeta {
         image_id: "f1".into(),
         image_size: [1000, 500],
@@ -303,7 +238,7 @@ fn compile_annotations_maps_pixels_and_guards_bounds() {
     assert_eq!(compiled["marks"].as_array().unwrap().len(), 4);
     assert!((compiled["marks"][0]["x"].as_f64().unwrap() - 0.1).abs() < 1e-9);
     assert!((compiled["marks"][0]["width"].as_f64().unwrap() - 0.2).abs() < 1e-9);
-    assert!((compiled["marks"][2]["radius"].as_f64().unwrap() - 0.1).abs() < 1e-9);
+    assert!((compiled["marks"][2]["radius"].as_f64().unwrap() - 0.05).abs() < 1e-9);
     assert_eq!(compiled["ttlMs"], json!(8000));
     assert_eq!(compile_annotations(&json!({ "clear": true }), None).unwrap(), json!({ "clear": true }));
     assert_eq!(
@@ -326,7 +261,7 @@ fn compile_annotations_maps_pixels_and_guards_bounds() {
         Some(&cropped),
     )
     .unwrap();
-    assert!((circle["marks"][0]["radius"].as_f64().unwrap() - 0.1).abs() < 1e-9);
+    assert!((circle["marks"][0]["radius"].as_f64().unwrap() - 0.02).abs() < 1e-9);
 
     assert_eq!(
         compile_annotations(
@@ -381,8 +316,8 @@ fn compile_annotations_maps_pixels_and_guards_bounds() {
         Some(&frame),
     )
     .unwrap();
-    assert!((anchored["marks"][0]["x"].as_f64().unwrap() - 0.5005).abs() < 1e-6);
-    assert!((anchored["marks"][0]["y"].as_f64().unwrap() - 0.501).abs() < 1e-6);
+    assert!((anchored["marks"][0]["x"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+    assert!((anchored["marks"][0]["y"].as_f64().unwrap() - 0.25).abs() < 1e-6);
 
     assert_eq!(
         compile_annotations(&json!({ "marks": [{ "type": "reply" }] }), None)
@@ -399,7 +334,7 @@ fn compile_annotations_maps_pixels_and_guards_bounds() {
 }
 
 #[test]
-fn browser_url_and_source_rect_to_image_pixels_edge_cases() {
+fn browser_url_and_source_rect_to_image_units_edge_cases() {
     if cfg!(windows) {
         assert_eq!(
             browser_url(&json!({ "action": "browser", "url": "rustlang.org", "document": true })).unwrap(),
@@ -442,40 +377,22 @@ fn browser_url_and_source_rect_to_image_pixels_edge_cases() {
         pixels: [0.0, 0.0, 2000.0, 1000.0],
         image_size: [1000, 500],
     };
-    assert_eq!(source_rect_to_image_pixels([1.0, 0.0, 2.0, 10.0], &frame), Some([0, 0, 2, 5]));
+    assert_eq!(source_rect_to_image_units([1.0, 0.0, 2.0, 10.0], &frame), Some([0, 0, 2, 10]));
 }
 
 #[test]
-fn normalize_call_unifies_single_step_gsh_and_role_aliases() {
-    for action in ["find", "elements"] {
-        let args = json!({"action":action,"query":"Open","feedback":"context"});
-        assert_eq!(normalize_call("vision", &args).unwrap_err().code, "invalid_feedback");
+fn single_and_batched_calls_have_the_same_meaning() {
+    for (tool, action) in [
+        ("control", json!({"op":"set","role":"textfield","name":"Query","text":"example"})),
+        ("control", json!({"op":"press","ref":"@id"})),
+        ("screen", json!({"op":"scroll","dy":350})),
+        ("screen", json!({"op":"click","x":12,"y":13})),
+    ] {
+        assert_eq!(normalize_call(tool, &action).unwrap(),
+            normalize_call(tool, &json!({"actions":[action]})).unwrap());
     }
-    let action = json!({ "op": "set", "role": "AXTextField", "name": "Query", "text": "example" });
-    let mut with_fb = action.clone();
-    with_fb["feedback"] = json!("both");
-    assert_eq!(
-        normalize_call("gsh", &with_fb).unwrap(),
-        json!({ "op": "run", "steps": [action], "feedback": "both" })
-    );
-    let mut with_ref = action.clone();
-    with_ref["ref"] = json!("@id");
-    assert_eq!(
-        normalize_call("gsh", &with_ref).unwrap_err().code,
-        "choose_ref_or_name"
-    );
-    assert_eq!(
-        normalize_call("gsh", &json!({ "op": "press", "ref": "@id" })).unwrap(),
-        json!({ "op": "press", "ref": "@id" })
-    );
-    assert_eq!(
-        normalize_call("gsh", &json!({ "op": "press", "role": "button", "name": "Next" })).unwrap()["steps"],
-        json!([{ "op": "press", "role": "AXButton", "name": "Next" }])
-    );
-    assert_eq!(
-        normalize_call("gsh", &json!({ "op": "read", "mode": "rows", "as": "tbl", "limit": 5 })).unwrap()["steps"],
-        json!([{ "op": "read", "mode": "rows", "as": "tbl", "limit": 5 }])
-    );
+    assert_eq!(normalize_call("control", &json!({"op":"press","role":"button","name":"Next"})).unwrap()["actions"][0]["role"],"AXButton");
+    assert_eq!(normalize_call("vision",&json!({"action":"elements","query":"Open","feedback":"context"})).unwrap_err().code, "invalid_feedback");
     assert_eq!(
         normalize_call("vision", &json!({ "action": "browser", "timeoutMs": 2300 })).unwrap(),
         json!({ "action": "browser", "ms": 2300 })
@@ -493,22 +410,6 @@ fn direct_client_audio_requires_opt_in_before_connection() {
     let client = gsh_core::client::GshClient::new(Default::default());
     let err = client.call("vision", json!({"action":"audio","enable":true}), &AtomicBool::new(false)).err().unwrap();
     assert_eq!(err.code, "audio_disabled");
-}
-
-#[test]
-fn page_press_error_still_releases_without_replaying() {
-    for (input, down, up) in [
-        (json!({"op":"click","clickCount":2}), "mousePressed", "mouseReleased"),
-        (json!({"op":"key","key":"enter"}), "keyDown", "keyUp"),
-    ] {
-        let mut events = Vec::new();
-        let err = page_input(|_, event| {
-            events.push(event["type"].clone());
-            Err(gsh_core::screen::CoreError::new("aborted"))
-        }, &input, Some((3., 7.))).unwrap_err();
-        assert_eq!(err.code, "aborted");
-        assert_eq!(events, [down, up]);
-    }
 }
 
 #[test]
@@ -538,32 +439,17 @@ fn page_input_geometry_and_history_without_fallback() {
         Ok(json!({}))
     };
 
-    page_input(&mut send, &json!({ "op": "click" }), Some(at(600.0, 450.0).unwrap())).unwrap();
-    page_input(&mut send, &json!({ "op": "key", "key": "enter" }), None).unwrap();
-    page_input(&mut send, &json!({ "op": "key", "key": "back" }), None).unwrap();
-    page_input(&mut send, &json!({ "op": "key", "key": "alt+right" }), None).unwrap();
+    page_history(&mut send, false).unwrap();
+    page_history(&mut send, true).unwrap();
     assert_eq!(
-        page_input(&mut send, &json!({ "op": "key", "key": "other" }), None)
-            .unwrap_err()
-            .code,
-        "unsupported_page_key"
-    );
-
-    let types: Vec<&str> = sent[..4].iter().map(|x| x["type"].as_str().unwrap()).collect();
-    assert_eq!(types, vec!["mousePressed", "mouseReleased", "keyDown", "keyUp"]);
-    assert_eq!(
-        sent[4..],
+        sent,
         vec![
             json!({ "method": "Page.navigateToHistoryEntry", "entryId": 13 }),
             json!({ "method": "Page.navigateToHistoryEntry", "entryId": 3 }),
         ]
     );
     assert_eq!(
-        page_input(
-            |_, _| Ok(json!({ "currentIndex": 0, "entries": [] })),
-            &json!({ "op": "key", "key": "back" }),
-            None,
-        )
+        page_history(|_, _| Ok(json!({ "currentIndex": 0, "entries": [] })), false)
         .unwrap_err()
         .code,
         "no_page_history"
@@ -638,8 +524,7 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
     let mut io = MockIo { checked: false, presses: 0, scans: 0, text: String::new() };
     let res = execute_program(
         &json!({
-            "op": "run",
-            "steps": [
+            "actions": [
                 { "op": "set", "role": "AXTextField", "name": "Input", "text": "ok-123" },
                 { "op": "check", "role": "AXCheckBox", "name": "Opt", "checked": true, "stableMs": 0 },
                 { "op": "check", "role": "AXCheckBox", "name": "Opt", "checked": true, "stableMs": 0 },
@@ -658,7 +543,7 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
     assert_eq!(io.presses, 1);
     // "Op" also matches several links. Only the checkbox is eligible.
     let checked = execute_program(
-        &json!({"op":"run","steps":[{"op":"check","contains":"Op","checked":true,"stableMs":0}]}),
+        &json!({"actions":[{"op":"check","contains":"Op","checked":true,"stableMs":0}]}),
         &mut io, &cancel,
     );
     assert_eq!(checked["skipped"], 1);
@@ -666,7 +551,7 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
     assert_eq!(res["observations"], json!([{ "as": "receipt", "role": "AXStaticText", "name": "DONE ok-123" }]));
 
     let amb = execute_program(
-        &json!({ "op": "run", "steps": [{ "op": "press", "contains": "Cell 53" }] }),
+        &json!({ "actions": [{ "op": "press", "contains": "Cell 53" }] }),
         &mut io,
         &cancel,
     );
@@ -674,21 +559,21 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
     assert_eq!(amb["done"], json!(0));
     assert_eq!(amb["matches"].as_array().unwrap().len(), 2);
     let missing = execute_program(
-        &json!({"op":"run","steps":[{"op":"set","name":"Search","text":"do not type"}]}),
+        &json!({"actions":[{"op":"set","name":"Search","text":"do not type"}]}),
         &mut io, &cancel,
     );
     assert_eq!(missing["error"], "element_missing");
     assert_eq!(missing["candidates"], json!([{"role":"AXTextField","name":"Input","ref":"f1","bounds":[10,10,100,20]}]));
     assert_eq!(io.text, "ok-123");
     let timed_out = execute_program(
-        &json!({"op":"run","steps":[{"op":"press","name":"Search","ms":1}]}),
+        &json!({"actions":[{"op":"press","name":"Search","ms":1}]}),
         &mut io, &cancel,
     );
     assert_eq!(timed_out["error"], "element_timeout");
     assert_eq!(timed_out["waitMs"], 1);
     assert_eq!(timed_out["stableMs"], 0);
     let similar = execute_program(
-        &json!({"op":"run","steps":[{"op":"press","name":"cell 53"}]}),
+        &json!({"actions":[{"op":"press","name":"cell 53"}]}),
         &mut io, &cancel,
     );
     assert_eq!(similar["candidates"][0]["ref"], "b0");
@@ -700,7 +585,7 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
         step["op"] = json!("press");
         step["role"] = json!("AXStaticText");
         let scans = io.scans;
-        let out = execute_program(&json!({"op":"run","steps":[step]}), &mut io, &cancel);
+        let out = execute_program(&json!({"actions":[step]}), &mut io, &cancel);
         assert_eq!(out["error"], error);
         assert_eq!(io.scans, scans + 1);
         assert_eq!(out["candidates"].as_array().unwrap().len(), 2);
@@ -709,12 +594,12 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
         assert_eq!(out["candidates"][1]["bounds"], json!([80,130,40,20]));
     }
     let conflicting = execute_program(
-        &json!({"op":"run","steps":[{"op":"press","name":"Cell 530","ref":"b1"}]}),
+        &json!({"actions":[{"op":"press","name":"Cell 530","ref":"b1"}]}),
         &mut io, &cancel,
     );
     assert_eq!(conflicting["error"], "choose_ref_or_name");
     assert_eq!(io.presses, 1);
-    let mut request = json!({"op":"run","steps":[{"op":"set","name":"Input","text":"abc"}]});
+    let mut request = json!({"actions":[{"op":"set","name":"Input","text":"abc"}]});
     let single = execute_program(&request, &mut io, &cancel);
     assert_eq!(single["done"], 1);
     assert_eq!(single["foregroundChanged"], true);
@@ -723,12 +608,12 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
     assert_eq!(single["observation"], json!({"changed":false}));
     assert_eq!(single["via"], "background");
     assert_eq!(single["documentScroll"], json!({"dy":0}));
-    request["repeat"] = json!(2);
+    request["actions"] = json!([request["actions"][0], request["actions"][0]]);
     let repeated = execute_program(&request, &mut io, &cancel);
     assert_eq!(repeated["done"], 2);
     assert!(repeated.get("result").is_none());
     let partial = execute_program(
-        &json!({"op":"run","steps":[request["steps"][0], {"op":"press","name":"Missing"}]}),
+        &json!({"actions":[request["actions"][0], {"op":"press","name":"Missing"}]}),
         &mut io, &cancel,
     );
     assert_eq!(partial["done"], 1);
@@ -737,7 +622,7 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
     let set = json!({"op":"set","name":"Input","text":"truncated"});
     for steps in [json!([set]), json!([set, {"op":"press","name":"Cell 530"}])] {
         let scans = io.scans;
-        let failure = execute_program(&json!({"op":"run","steps":steps}), &mut io, &cancel);
+        let failure = execute_program(&json!({"actions":steps}), &mut io, &cancel);
         assert_eq!(failure["error"], "value_mismatch");
         assert_eq!(failure["actionID"], "write");
         assert_eq!(failure["partial"]["result"], "dispatched");
@@ -798,9 +683,9 @@ fn real_stdio_gsh_mcp_exposes_unified_tools_and_validates_schema() {
         .collect();
     names.sort();
     let expected = if cfg!(windows) {
-        vec!["annotate", "gsh", "screen", "vision"]
+        vec!["annotate", "control", "screen", "vision"]
     } else {
-        vec!["gsh", "screen", "vision"]
+        vec!["control", "screen", "vision"]
     };
     assert_eq!(names, expected);
 
@@ -810,24 +695,27 @@ fn real_stdio_gsh_mcp_exposes_unified_tools_and_validates_schema() {
     };
 
     for args in [
-        json!({}),
-        json!({ "x": 25, "y": 75 }),
-        json!({ "text": "hello", "key": "enter" }),
-        json!({ "dy": 300 }),
+        json!({"op":"click","x":25,"y":75}),
+        json!({"op":"type","text":"hello"}),
+        json!({"actions":[{"op":"scroll","dy":300}]}),
     ] {
         assert_eq!(call("screen", args)["error"], json!("connect_first"));
     }
+    for args in [json!({}), json!({"x":1,"y":2}), json!({"op":"key","actions":[{"op":"state"}]})] {
+        assert_eq!(call("screen", args)["error"], "invalid_arguments");
+    }
+    assert_eq!(call("control",json!({"op":"press","mode":"text"}))["error"], "invalid_arguments");
     if cfg!(windows) {
         assert_eq!(call("annotate", json!({ "clear": true }))["error"], json!("connect_first"));
         let empty = call("annotate", json!({ "marks": [] }));
         assert_eq!(empty["error"], json!("invalid_marks"));
         assert!(empty["hint"].as_str().unwrap().contains("length between 1 and 32"));
     }
-    assert_eq!(call("screen", json!({ "x": -10, "y": 1 }))["error"], json!("invalid_x"));
-    assert!(call("vision", json!({ "action": "hand" }))["hint"]
-        .as_str()
-        .unwrap()
-        .contains("vision observes only"));
+    assert_eq!(call("screen", json!({ "op":"click", "x": -10, "y": 1 }))["error"], json!("invalid_x"));
+    let invalid = call("vision", json!({ "action": "hand" }));
+    assert_eq!(invalid["error"], "invalid_action");
+    let hint = invalid["hint"].as_str().unwrap();
+    assert!(hint.contains("control") && hint.contains("screen"));
     assert_eq!(
         call("vision", json!({ "action": "connect", "display": "main" }))["error"],
         json!("invalid_arguments")

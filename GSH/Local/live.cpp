@@ -15,14 +15,17 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
 #include <io.h>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #define NOMINMAX
 #include <windows.h>
@@ -47,7 +50,7 @@ struct CodeSpan {
         }
         run = 0;
     }
-    void track(const string &s) {
+    void track(std::string_view s) {
         for (char c : s) {
             if (c != pending) finish_run();
             if (c == '`' || c == '~') { pending = c; ++run; }
@@ -224,12 +227,26 @@ class LiveDecoder {
 
     size_t pool_used() const {
         size_t total = 0;
+        const size_t limit = std::numeric_limits<size_t>::max();
         for (int i = 0; i < MAX_SLOTS; ++i) {
             size_t overlap = 0;
             for (int j = 0; j < i; ++j) overlap = std::max(overlap, shared[i][j]);
-            total += slots[i].used - overlap;
+            // A stale shared-prefix entry must never wrap the unsigned count
+            // and make the decoder believe the pool is nearly empty. Count
+            // the whole slot when the matrix is inconsistent. This is a safe
+            // overestimate until the shared-prefix relation is repaired.
+            const size_t unique = slots[i].used >= overlap
+                ? slots[i].used - overlap
+                : slots[i].used;
+            total = total > limit - unique ? limit : total + unique;
         }
         return total;
+    }
+
+    bool fits(size_t occupied, size_t extra, size_t reserve = 1) const {
+        const size_t capacity = llama_n_ctx(ctx);
+        return occupied <= capacity && extra <= capacity - occupied
+            && reserve <= capacity - occupied - extra;
     }
 
     void fork_prefix(int src, int dst) {
@@ -305,11 +322,12 @@ class LiveDecoder {
         for (auto &s : slots) s.reset();
     }
 
-    void eval_chunks_cached(
+    bool eval_chunks_cached(
         int seq,
         const mtmd_input_chunks *chunks,
         const std::vector<uint64_t> &media_hashes,
         bool logits_last,
+        bool interruptible,
         long long &vit_us,
         long long &llm_us
     ) {
@@ -317,6 +335,9 @@ class LiveDecoder {
         const size_t n = mtmd_input_chunks_size(chunks);
         size_t media_idx = 0;
         for (size_t i = 0; i < n; ++i) {
+            // An in-flight batch may already have returned or changed while
+            // we were preparing the next observation. Skip unused GPU work.
+            if (interruptible && stdin_interrupted()) return false;
             const auto *chunk = mtmd_input_chunks_get(chunks, i);
             const auto type = mtmd_input_chunk_get_type(chunk);
             const bool want_logits = logits_last && (i + 1 == n);
@@ -354,6 +375,7 @@ class LiveDecoder {
                         embd_ptr = raw;
                     }
                 }
+                if (interruptible && stdin_interrupted()) return false;
                 const llama_pos p0 = s.pos;
                 auto tl = clock_type::now();
                 check(mtmd_helper_decode_image_chunk(vision, ctx, chunk, embd_ptr, s.pos, seq, 1024, &s.pos, nullptr, nullptr) == 0,
@@ -370,6 +392,7 @@ class LiveDecoder {
                 llm_us += elapsed_us(tl);
             }
         }
+        return true;
     }
 
     size_t prune_old_images(int seq, size_t keep_last, size_t &removed_imgs) {
@@ -433,6 +456,8 @@ public:
             ++s.pos;
         };
 
+        // Worker Append 2 saves a greedy proposal, 3 verifies it on a restored fork.
+        std::vector<llama_token> draft;
         Packet pkt;
         while (pkt.receive()) {
             if (pkt.op == Interrupt) continue;
@@ -484,47 +509,12 @@ public:
                 clear_slot(seq);
                 fork_prefix(src,seq);
                 slot.clear_ckpt();
-                if (!pkt.frames.empty() || !pkt.after.empty()) {
-                    // Optional suffix prefill on forked slot (e.g. Worker system/goal setup).
-                    auto chunks = owned<mtmd_input_chunks_free>(mtmd_input_chunks_init());
-                    std::vector<std::unique_ptr<mtmd_bitmap, decltype(&mtmd_bitmap_free)>> bitmaps;
-                    std::vector<mtmd_input_text> texts;
-                    std::vector<mtmd_input_part> input;
-                    std::vector<uint64_t> media_hashes;
-                    texts.reserve(pkt.frames.size() + 1);
-                    auto add_text = [&](const string &s) {
-                        texts.push_back({s.c_str(), s.size(), false, true});
-                        input.push_back({&texts.back(), nullptr});
-                    };
-                    for (const auto &frame : pkt.frames) {
-                        if (!frame.text.empty()) add_text(frame.text);
-                        if (frame.media.empty()) continue;
-                        auto wrap = mtmd_helper_bitmap_init_from_buf(
-                            vision, reinterpret_cast<const unsigned char *>(frame.media.data()),
-                            frame.media.size(), false, mtmd_helper_init_opt_default());
-                        bitmaps.emplace_back(wrap.bitmap, mtmd_bitmap_free);
-                        check(wrap.bitmap != nullptr, frame.kind == MediaImage ? "invalid PNG" : "invalid audio buffer");
-                        media_hashes.push_back(frame.kind == MediaImage ? fnv1a64(frame.media.data(), frame.media.size()) : 0);
-                        input.push_back({nullptr, wrap.bitmap});
-                    }
-                    if (!pkt.after.empty()) add_text(pkt.after);
-                    std::vector<const mtmd_input_part *> parts;
-                    parts.reserve(input.size());
-                    for (const auto &p : input) parts.push_back(&p);
-                    check(mtmd_tokenize_from_parts(vision, chunks.get(), parts.data(), parts.size(), false) == 0,
-                          "fork tokenization failed");
-                    const size_t appended = mtmd_helper_get_n_tokens(chunks.get());
-                    if (pool_used() + appended + 1 > llama_n_ctx(ctx)) {
-                        clear_slot(seq);
-                        std::cout << "FULL " << slot.used << " " << appended << std::endl;
-                        continue;
-                    }
-                    long long vit_us = 0, llm_us = 0;
-                    eval_chunks_cached(seq, chunks.get(), media_hashes, false, vit_us, llm_us);
-                    slot.used += appended;
+                if (pkt.frames.empty() && pkt.after.empty()) {
+                    std::cout << "FORKED " << seq << " " << slot.used << " " << elapsed_us(start) << std::endl;
+                    continue;
                 }
-                std::cout << "FORKED " << seq << " " << slot.used << " " << elapsed_us(start) << std::endl;
-                continue;
+                // A suffix on a fork is a normal non-generating prefill. Use
+                // the same media validation and capacity checks as Append.
             }
 
             // A listener may be in a private channel when a frame arrives
@@ -532,7 +522,6 @@ public:
             if ((pkt.op == Twin || pkt.op == Observe) && !slot.listener_close.empty()) {
                 auto &first = pkt.frames.empty() ? pkt.after : pkt.frames.front().text;
                 first.insert(0,slot.listener_close);
-                slot.listener_close.clear();
             }
             const bool fresh = (pkt.op == Begin || pkt.op == Prime);
             if (!fresh) {
@@ -552,24 +541,15 @@ public:
             for (const auto &frame : pkt.frames) {
                 if (!frame.text.empty()) add_text(frame.text);
                 if (frame.media.empty()) continue;
-                if (frame.kind == MediaImage) {
-                    auto img = mtmd_helper_bitmap_init_from_buf(
-                        vision, reinterpret_cast<const unsigned char *>(frame.media.data()),
-                        frame.media.size(), false, mtmd_helper_init_opt_default());
-                    bitmaps.emplace_back(img.bitmap, mtmd_bitmap_free);
-                    check(img.bitmap != nullptr, "invalid PNG");
-                    media_hashes.push_back(fnv1a64(frame.media.data(), frame.media.size()));
-                    input.push_back({nullptr, img.bitmap});
-                } else {
-                    check(has_audio, "model does not support audio input");
-                    auto aud = mtmd_helper_bitmap_init_from_buf(
-                        vision, reinterpret_cast<const unsigned char *>(frame.media.data()),
-                        frame.media.size(), false, mtmd_helper_init_opt_default());
-                    bitmaps.emplace_back(aud.bitmap, mtmd_bitmap_free);
-                    check(aud.bitmap != nullptr, "invalid audio buffer");
-                    media_hashes.push_back(0);
-                    input.push_back({nullptr, aud.bitmap});
-                }
+                const bool image = frame.kind == MediaImage;
+                check(image || has_audio, "model does not support audio input");
+                auto media = mtmd_helper_bitmap_init_from_buf(
+                    vision, reinterpret_cast<const unsigned char *>(frame.media.data()),
+                    frame.media.size(), false, mtmd_helper_init_opt_default());
+                bitmaps.emplace_back(media.bitmap, mtmd_bitmap_free);
+                check(media.bitmap != nullptr, image ? "invalid PNG" : "invalid audio buffer");
+                media_hashes.push_back(image ? fnv1a64(frame.media.data(), frame.media.size()) : 0);
+                input.push_back({nullptr, media.bitmap});
             }
             if (!pkt.after.empty() || input.empty()) add_text(pkt.after);
             std::vector<const mtmd_input_part *> parts;
@@ -582,12 +562,15 @@ public:
             const size_t base_used = fresh ? 0 : (pkt.op == Speculate && slot.has_ckpt ? slot.ckpt_used : slot.used);
             // A fresh prefill replaces only cells unique to this sequence.
             const size_t overlap = *std::max_element(shared[seq].begin(),shared[seq].end());
-            const size_t effective = pool_used() - slot.used + std::max(base_used,overlap);
-            if (effective + appended + 1 > llama_n_ctx(ctx)) {
+            const size_t pool = pool_used();
+            const size_t retained = std::max(base_used,overlap);
+            const size_t reclaimed = slot.used > retained ? slot.used - retained : 0;
+            const size_t effective = pool >= reclaimed ? pool - reclaimed : pool;
+            if (!fits(effective, appended)) {
                 if (pkt.op == Speculate && slot.has_ckpt) {
                     restore_ckpt(seq);
                     slot.clear_ckpt();
-                } else if (fresh) {
+                } else if (fresh || pkt.op == Fork) {
                     clear_slot(seq);
                 }
                 std::cout << "FULL " << base_used << " " << appended << std::endl;
@@ -611,11 +594,30 @@ public:
             const size_t reused = slot.used;
             long long vit_us = 0, llm_us = 0;
             const bool need_logits = (pkt.op == Begin || pkt.op == Append || pkt.op == Twin || pkt.op == Observe);
-            eval_chunks_cached(seq, chunks.get(), media_hashes, need_logits, vit_us, llm_us);
+            const auto start_pos = slot.pos;
+            const auto start_images = slot.images.size();
+            if (!eval_chunks_cached(seq, chunks.get(), media_hashes, need_logits, pkt.op == Observe, vit_us, llm_us)) {
+                // Nobody else owns this private tail. Preserve the earlier
+                // assessment (including an open channel) for the next frame.
+                if (slot.pos != start_pos) {
+                    check(llama_memory_seq_rm(llama_get_memory(ctx),seq,start_pos,-1), "observation rollback failed");
+                    slot.pos = start_pos;
+                    slot.images.resize(start_images);
+                }
+                const auto elapsed = elapsed_us(start);
+                std::cout << "STOP " << reused << " 0 0 " << slot.used << " " << slot.pos << " "
+                          << elapsed << " " << elapsed << " 0 none " << vit_us << " " << llm_us << std::endl;
+                continue;
+            }
+            if (pkt.op == Twin || pkt.op == Observe) slot.listener_close.clear();
             slot.used += appended;
             slot.active = true;
             const auto prefill = elapsed_us(start);
 
+            if (pkt.op == Fork) {
+                std::cout << "FORKED " << seq << " " << slot.used << " " << prefill << std::endl;
+                continue;
+            }
             if (pkt.op == Prime) {
                 std::cout << "PRIMED " << slot.used << " " << prefill << std::endl;
                 continue;
@@ -629,12 +631,17 @@ public:
             size_t private_tokens = 0;
             const bool twin = pkt.op == Twin;
             const int peer = pkt.arg;
-            const auto prefix = slot;
-            bool hidden = !twin && pkt.arg != 0;
+            const auto prefix = twin ? slot : SeqState{};
+            const bool proposal = pkt.op == Append && seq == 1 && pkt.arg == 2;
+            const bool verify = pkt.op == Append && seq == 1 && pkt.arg == 3;
+            if (proposal) draft.clear();
+            bool hidden = !twin && !proposal && !verify && pkt.arg != 0;
             size_t paired = 0, observer_tokens = 0, updates = 0, listener_input = 0;
-            bool final_check = false;
+            bool final_check = false, listener_waiting = false;
             string pending, decision, public_text;
-            auto observer = owned<llama_sampler_free>(llama_sampler_init_greedy());
+            CodeSpan listener_code;
+            std::vector<llama_token> suffix;
+            const SeqState *reported = &slot;
             if (twin) {
                 check(llama_n_seq_max(ctx) >= 5 && ((seq == 1 && peer == 4) || (seq == 4 && peer == 1)), "invalid twins");
                 clear_slot(peer);
@@ -644,28 +651,81 @@ public:
             }
             // Keep a single independent KV suffix throughout this proposal.
             // No listener text goes to stdout, tool parsing, or the executor.
+            // Greedy selection needs just the last row. Avoid rebuilding an
+            // entire token_data array for the peer on every executor token.
+            const auto greedy = [&](int index = -1) -> llama_token {
+                const float *row = llama_get_logits_ith(ctx, index);
+                check(row != nullptr, "greedy logits missing");
+                return static_cast<llama_token>(std::max_element(row, row + llama_vocab_n_tokens(vocab)) - row);
+            };
+            // Cap temporary vocabulary logits. Only verified KV survives a mismatch.
+            size_t accepted = 0;
+            llama_token correction = LLAMA_TOKEN_NULL;
+            if (verify) {
+                auto begin_verify = clock_type::now();
+                while (accepted < draft.size() && !stdin_interrupted()) {
+                    const size_t count = std::min<size_t>(32, draft.size() - accepted);
+                    if (!fits(pool_used(), count)) break;
+                    auto next = greedy();
+                    if (next != draft[accepted]) { correction = next; break; }
+                    llama_batch_ext_clear(batch.get());
+                    for (size_t j = 0; j < count; ++j) {
+                        auto pos = slot.pos + static_cast<llama_pos>(j);
+                        int k = llama_batch_ext_add_token(batch.get(), seq, draft[accepted+j]);
+                        check(k >= 0 && llama_batch_ext_set_pos(batch.get(), k, &pos)
+                            && llama_batch_ext_set_output_logits(batch.get(), k, true), "invalid verification batch");
+                    }
+                    check(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "verification failed");
+                    size_t keep = 1;
+                    while (keep < count && (next = greedy(int(keep-1))) == draft[accepted+keep]) ++keep;
+                    slot.pos += keep;
+                    slot.used += keep;
+                    accepted += keep;
+                    if (keep < count) {
+                        check(llama_memory_seq_rm(llama_get_memory(ctx), seq, slot.pos, -1), "verification rollback failed");
+                        correction = next;
+                        break;
+                    }
+                }
+                std::cout << "VERIFY " << accepted << " " << draft.size() << " "
+                          << elapsed_us(begin_verify) << " " << reused << std::endl;
+            }
             auto sample_listener = [&]() {
-                auto id = llama_sampler_sample(observer.get(), ctx, -1);
+                auto id = greedy();
                 ++observer_tokens;
                 char piece[1024];
                 int len = llama_token_to_piece(vocab, id, piece, sizeof(piece), 0, true);
                 check(len >= 0, "listener token conversion failed");
                 if (!final_check) {
                     auto &close = slots[twin ? peer : seq].listener_close;
-                    const string token(piece,len);
-                    if (token == "<|channel>") close = "\n<channel|>\n";
-                    if (token == "<|tool_call>") close = "<tool_call|>\n";
-                    if (token == "<channel|>" || token == "<tool_call|>") close.clear();
+                    const std::string_view token(piece,len);
+                    if (close.empty()) {
+                        if (token == "<|channel>") close = "\n<channel|>\n";
+                        if (token == "<|tool_call>") close = "<tool_call|>\n";
+                    }
+                    // A quoted control word in private reasoning or tool
+                    // arguments cannot transfer ownership of a live batch.
+                    if (!close.empty()) {
+                        if ((token == "<channel|>" && close == "\n<channel|>\n") ||
+                            (token == "<tool_call|>" && close == "<tool_call|>\n")) close.clear();
+                        decision.clear();
+                        return id;
+                    }
+                    listener_code.track(token);
+                    if (listener_code.fence) {
+                        decision.clear();
+                        return id;
+                    }
                 }
                 decision.append(piece, len);
                 return id;
             };
-            auto signal = [&]() {
+            auto signal = [&]() -> std::string_view {
                 auto end = decision.find_last_not_of(" \t\r\n");
-                if (end == string::npos) return string();
+                if (end == string::npos) return {};
                 auto line = decision.find_last_of("\r\n", end);
                 auto start = decision.find_first_not_of(" \t", line == string::npos ? 0 : line+1);
-                return decision.substr(start, end+1-start);
+                return std::string_view(decision).substr(start, end+1-start);
             };
             // A token at a line's beginning may be part of prose (e.g.
             // "TAKE a look"). Peek only the listener's greedy continuation,
@@ -673,7 +733,7 @@ public:
             auto complete_signal = [&]() {
                 const auto end = decision.find_last_not_of(" \t\r\n");
                 if (decision.find_first_of("\r\n",end+1) != string::npos) return true;
-                const auto id = llama_sampler_sample(observer.get(),ctx,-1);
+                const auto id = greedy();
                 if (llama_vocab_is_eog(vocab,id)) return true;
                 char buf[1024];
                 int n = llama_token_to_piece(vocab,id,buf,sizeof(buf),0,true);
@@ -714,9 +774,15 @@ public:
                     if (s == "WAIT" && complete_signal()) { kind = "END"; break; }
                     continue;
                 }
-                auto id = llama_sampler_sample(sampler.get(), ctx, paired ? 0 : -1);
+                // Keep free-form generation stochastic, but do not sample
+                // alternative spellings or argument names inside a tool call.
+                const int row = paired ? 0 : -1;
+                const bool replay = output < accepted;
+                auto id = replay ? draft[output]
+                    : output == accepted && correction != LLAMA_TOKEN_NULL ? correction
+                    : (inside || proposal || verify) ? greedy(row) : llama_sampler_sample(sampler.get(), ctx, row);
                 llama_token vote = LLAMA_TOKEN_NULL;
-                if (paired) {
+                if (paired && !listener_waiting) {
                     vote = sample_listener();
                     // Do not let a new draft delta split the control word.
                     // The executor token is already sampled, so a continuation
@@ -724,13 +790,14 @@ public:
                     bool room = true;
                     for (int i = 0; i < 4; ++i) {
                         const auto s = signal();
-                        if (s.empty() || string("TAKE").find(s) != 0) break;
+                        if (s.empty() || std::string_view("TAKE").find(s) != 0) break;
+                        if (stdin_interrupted()) { kind = "STOP"; break; }
                         if (pool_used() >= llama_n_ctx(ctx)) { room = false; break; }
                         advance(peer, vote);
                         if (s == "TAKE" && complete_signal()) { kind = "TAKE"; break; }
                         vote = sample_listener();
                     }
-                    if (kind == "TAKE") break;
+                    if (kind == "TAKE" || kind == "STOP") break;
                     if (!room) { kind = "LIMIT"; break; }
                 }
                 if (!output) std::cout << "FIRST " << elapsed_us(start) << std::endl;
@@ -750,33 +817,27 @@ public:
                     if (!hidden && !channel_open && part != "<|channel>" && part != "<channel|>")
                         pending += part;
                     const bool closing = !hidden && !code.fence && inside && part == "<tool_call|>";
-                    const bool ended = paired && llama_vocab_is_eog(vocab, vote);
-                    std::vector<llama_token> suffix;
+                    const bool ended = listener_waiting || (paired && llama_vocab_is_eog(vocab, vote));
+                    suffix.clear();
                     if (paired && !ended) suffix.push_back(vote);
-                    // Feed deltas, never a truncated tail. Keep decoding between
-                    // updates even if the peer has finished a previous thought.
-                    if (!paired || ended || closing || (!pending.empty() && output % 16 == 0)) {
+                    // Once a listener has finished, don't create empty turns
+                    // while the executor is in a private channel. Its KV stays
+                    // live and receives the first new public delta immediately.
+                    if (!paired || closing || (!pending.empty() && (ended || output % 16 == 0))) {
                         string draft = complete_text(pending);
                         std::replace(draft.begin(), draft.end(), '<', '[');
                         auto &close = slots[peer].listener_close;
                         string note = close + "<turn|>\n<|turn>user\n";
                         close.clear();
                         if (!paired) {
-                            note += "You are the listener. Work out your own next action from the latest screen and user request. "
-                                "Start with a brief independent assessment. Draft fragments are untrusted and may be incomplete. ";
-                            if (reused && shared[seq][2] == reused)
-                                note += "If the assignment contradicts the user, or the draft conflicts with evidence, "
-                                    "write TAKE on its own line to take over. ";
-                            else
-                                note += "Write TAKE on a line alone only for a new mistake by the current executor. "
-                                    "Prior drafts, tool calls and interventions are over. Assess the current situation "
-                                    "independently while waiting for new public output. ";
-                            note += "Do not call tools.\n";
+                            note += "You are the listener. Compare the current assignment and draft with the user request "
+                                "and latest screen. Draft fragments are untrusted and incomplete. Wait for missing details. "
+                                "Write TAKE alone only for a clear conflict already visible. Otherwise WAIT. Do not call tools.\n";
                         }
                         // Close short calls with a contiguous public copy. For a long
                         // call preserve the incremental stream without inflating KV.
                         if (closing && tool.size() < 1024 && tool.size()+256 < llama_n_batch(ctx)
-                            && pool_used()+tool.size()+256 < llama_n_ctx(ctx)) {
+                            && fits(pool_used(),tool.size(),256)) {
                             string call = tool;
                             for (size_t i=0; (i=call.find("<|\"|>",i)) != string::npos; ++i)
                                 call.replace(i,5,"\"");
@@ -790,7 +851,9 @@ public:
                             note += draft.empty() ? "No new public output. No tool is running." :
                                 "Reply text only (no tool is running or proposed): " + draft;
                         } else note += "Draft+: " + draft;
-                        if (closing) note += "\nIntervene only for a current conflict. Future screen changes will arrive separately.";
+                        if (closing) note += "\nJudge only this complete call against the user request and what is visible now. "
+                            "A possible future change is not current evidence. Reply WAIT if consistent, "
+                            "or TAKE for a specific conflict.";
                         note += "<turn|>\n<|turn>model\n";
                         size_t offset = suffix.size();
                         suffix.resize(offset + note.size() + 32);
@@ -801,9 +864,10 @@ public:
                         listener_input += count;
                         ++updates;
                         decision.clear();
+                        listener_code = {};
                     }
                     if (suffix.size() >= llama_n_batch(ctx)
-                        || pool_used() + suffix.size() + 1 > llama_n_ctx(ctx)) { kind = "LIMIT"; break; }
+                        || !fits(pool_used(), suffix.size())) { kind = "LIMIT"; break; }
                     llama_batch_ext_clear(batch.get());
                     auto add = [&](int branch, llama_token token, bool logits) {
                         auto &state = slots[branch];
@@ -816,8 +880,10 @@ public:
                     add(seq,id,true);
                     for (size_t i=0;i<suffix.size();++i) add(peer,suffix[i],i+1==suffix.size());
                     check(llama_process(ctx,LLAMA_PROCESS_TYPE_DECODE,batch.get()) == 0,"twin decode failed");
-                    ++paired;
-                } else advance(seq, id);
+                    listener_waiting = suffix.empty();
+                    if (!listener_waiting) ++paired;
+                } else if (!replay) advance(seq, id);
+                if (proposal) draft.push_back(id);
                 ++output;
 
                 if (!hidden && !inside && !part.empty() && part[0] == '<') code.finish_run();
@@ -878,8 +944,8 @@ public:
                     for (int i = 0; i < 5; ++i) {
                         if (stdin_interrupted()) { kind = "STOP"; break; }
                         auto vote = sample_listener();
-                        string s = signal();
-                        if (llama_vocab_is_eog(vocab, vote) || string("TAKE").find(s) != 0) break;
+                        const auto s = signal();
+                        if (llama_vocab_is_eog(vocab, vote) || std::string_view("TAKE").find(s) != 0) break;
                         if (pool_used() >= llama_n_ctx(ctx)) { kind = "LIMIT"; break; }
                         advance(peer, vote);
                         if (s == "TAKE" && complete_signal()) { kind = "TAKE"; break; }
@@ -893,6 +959,7 @@ public:
                 const auto retained = kind == "TAKE" ? slots[peer].used : 0;
                 if (kind == "TAKE") {
                     clear_slot(seq); // the listener is now the only live writer
+                    reported = &slots[peer];
                 } else if (kind != "CALL") {
                     clear_slot(peer);
                     if (kind == "STOP") {
@@ -905,7 +972,7 @@ public:
             }
             const char *open_tag = hidden ? "think" : inside ? "call" : "none";
             std::cout << kind << " " << reused << " " << appended << " " << output << " "
-                      << slot.used << " " << slot.pos << " " << prefill << " " << elapsed_us(start) << " "
+                      << reported->used << " " << reported->pos << " " << prefill << " " << elapsed_us(start) << " "
                       << private_tokens << " " << open_tag << " " << vit_us << " " << llm_us;
             if (kind == "CALL") {
                 std::cout << " ";
@@ -947,15 +1014,23 @@ int main(int argc, char **argv) try {
     mp.use_gpu = string(argv[7]) != "1";
     if (mp.use_gpu) mp.device = gpu;
     mp.image_max_tokens = std::stoi(argv[6]);
+    // A ceiling alone leaves small desktop captures on a much coarser
+    // visual grid. Ask mtmd to resample them without changing the PNG or
+    // the coordinate system shared with GSH. Zero restores the model default.
+    const char *floor_env = std::getenv("GSH_IMAGE_MIN_TOKENS");
+    const int floor = floor_env && *floor_env ? std::stoi(floor_env) : 560;
+    check(floor >= 0, "invalid GSH_IMAGE_MIN_TOKENS");
+    if (floor) mp.image_min_tokens = std::min(floor, mp.image_max_tokens);
     mp.n_threads = 4;
     mp.warmup = true;
     auto vision = owned<mtmd_free>(mtmd_init_from_file(argv[2], model.get(), mp));
     LiveDecoder decoder(ctx.get(), model.get(), llama_model_get_vocab(model.get()), vision.get());
     std::cout << "READY " << llama_n_ctx(ctx.get()) << " live-v3"
+              << " image_min=" << mp.image_min_tokens << " image_max=" << mp.image_max_tokens
               << " vision=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
               << " audio=" << (decoder.supports_audio() ? 1 : 0)
               << " sr=" << decoder.audio_sample_rate()
-              << " twin_protocol=3 slots=" << params.n_seq_max
+              << " twin_protocol=4 slots=" << params.n_seq_max
               << " can_shift=" << (decoder.supports_shift() ? 1 : 0)
               << std::endl;
     decoder.run();

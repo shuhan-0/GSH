@@ -1,5 +1,4 @@
-// Swift can map individual PNG points directly. Motion flows instead take
-// normalized window coordinates, so convert both endpoints through the crop.
+// Map the 0..1000 image grid through the current crop for all pointer operations.
 export function screenSteps(a,frame){
   const {x,y,toX,toY,durationMs,dy,text,key,replace,via}=a
   const point=x!==undefined,drag=toX!==undefined,scroll=dy!==undefined
@@ -15,21 +14,18 @@ export function screenSteps(a,frame){
        mods.some(m=>!['cmd','opt','ctrl','shift'].includes(m))||new Set(mods).size!==mods.length)throw Error('invalid_key')
   }
   if(!point&&!scroll&&text===undefined&&!key)return []
-  if(!frame?.imageID)throw Error('refresh_view_first')
-  const {imageID,imageSize:[width,height],pixels:[l,t,w,h],size:[W,H]}=frame
-  function pixel(x,y){
-    if(!Number.isInteger(x)||!Number.isInteger(y)||x<0||x>=width||y<0||y>=height)throw Error('point_outside_image')
-    return {imageID,x,y}
-  }
   function source(x,y){
-    pixel(x,y)
-    return {x:(l+(x+.5)*w/width)/W,y:(t+(y+.5)*h/height)/H}
+    if(!Number.isInteger(x)||!Number.isInteger(y)||x<0||x>1000||y<0||y>1000)throw Error('point_outside_image')
+    if(!frame)throw Error('refresh_view_first')
+    const {pixels:[l,t,w,h],size:[W,H]}=frame
+    const axis=(n,size)=>n===1000?size-.5:n*size/1000
+    return {x:(l+axis(x,w))/W,y:(t+axis(y,h))/H}
   }
   if(drag)return [{op:'flow',steps:[{op:'down',...source(x,y)},
     {op:'move',...source(toX,toY),ms:durationMs??420},{op:'up'}]}]
-  if(scroll)return [{op:'scroll',...pixel(x??Math.floor(width/2),y??Math.floor(height/2)),delta:-dy}]
+  if(scroll)return [{op:'scroll',...source(x??500,y??500),delta:-dy}]
   const steps=[]
-  if(point)steps.push({op:'click',...pixel(x,y),via})
+  if(point)steps.push({op:'click',...source(x,y),via})
   if(replace)steps.push({op:'key',key:'cmd+a'})
   if(text)steps.push({op:'type',text})
   if(text==='')steps.push({op:'key',key:'backspace'})

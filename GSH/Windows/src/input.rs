@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::{
     mem::size_of,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender},
         Arc,
     },
@@ -49,7 +49,6 @@ pub struct Work {
     pub action: String,
     pub q: Value,
     pub target: Window,
-    pub version: Option<(u64, Arc<AtomicU64>)>,
     pub stop: Arc<AtomicBool>,
     pub point: Option<POINT>,
 }
@@ -94,7 +93,7 @@ pub fn worker(tx: Sender<Message>) -> Worker {
             let start = Instant::now();
             let background = !job.target.foreground();
             let result = if job.op == "input" {
-                device.run(&job)
+                device.run(&job, hand.automation.as_ref())
             } else if job.op != "ax" && device.held() {
                 Err(anyhow::anyhow!("input_route_held"))
             } else {
@@ -439,9 +438,6 @@ impl Hand {
         };
         let check = || -> Result<()> {
             check_live()?;
-            if let Some((expected, version)) = &job.version {
-                ensure!(version.load(Ordering::Acquire) == *expected, "stale_image");
-            }
             Ok(())
         };
         check()?;

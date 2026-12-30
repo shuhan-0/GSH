@@ -288,12 +288,7 @@ try {
 fn make_app() -> (Arc<Assistant>, StateWatcher) {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let app_home = repo_root.join("build/GSH-Local");
-    let mut paths = EnginePaths::from_runtime_root(&app_home);
-    paths.models_dir = repo_root.join("build/models");
-    let fresh_live = repo_root.join("build/llama-b13368/gsh-live.exe");
-    if fresh_live.is_file() {
-        paths.live_exe = fresh_live;
-    }
+    let paths = EnginePaths::from_runtime_root(&app_home);
     let (watcher, cb) = StateWatcher::new();
     let app = Assistant::new(paths, cb);
     (app, watcher)
@@ -314,10 +309,10 @@ fn live_e2e_1_fast_chat_browser_annotate_steer_stop() {
         "[1_WARM] model={} warmMs={} hive={} caps={}",
         warmed["model"], warmed["warmMs"], warmed["hive"], warmed["capabilities"]
     );
-    assert_eq!(warmed["model"], "gemma4");
-    assert_eq!(warmed["hive"], true);
+    assert_eq!(warmed["model"], "gemma4-e4b");
+    assert_eq!(warmed["hive"], gsh_local_engine::live::hive_default());
     assert_eq!(warmed["capabilities"]["audio"], true);
-    assert_eq!(warmed["capabilities"]["slots"], 4);
+    assert!(warmed["capabilities"]["slots"].as_u64().unwrap() >= 4);
 
     // 2. Simple chat (0 steps, fast path, escalated = false)
     watcher.reset_turn_telemetry();
@@ -325,7 +320,7 @@ fn live_e2e_1_fast_chat_browser_annotate_steer_stop() {
     app.send(&json!({
         "id": sid,
         "text": "请只用阿拉伯数字回答：7+5等于几？",
-        "model": "gemma4",
+        "model": "gemma4-e4b",
         "control": true,
         "fast": true,
         "hive": true
@@ -353,7 +348,7 @@ fn live_e2e_1_fast_chat_browser_annotate_steer_stop() {
     app.send(&json!({
         "id": sid,
         "text": format!("用临时浏览器打开 {} ，告诉我页面里的概览码是什么，并在页面上的“配置”按钮上画一个蓝色高亮框标注（annotate）。", srv.url),
-        "model": "gemma4",
+        "model": "gemma4-e4b",
         "control": true,
         "fast": true,
         "hive": true
@@ -376,7 +371,9 @@ fn live_e2e_1_fast_chat_browser_annotate_steer_stop() {
         ans3
     );
     assert!(ans3.contains("SIMPLE-4021"), "expected SIMPLE-4021: {ans3}");
-    assert_ne!(t3["escalated"], true, "simple 1-2 step task should not escalate");
+    let budget = t3["soloEstimate"].as_u64().unwrap_or(0);
+    assert!(t3["mainGshCalls"].as_u64().unwrap() <= budget);
+    assert!(budget > 0 || t3["escalated"] == true);
     let shot_num = shot_id.expect("expected screenshot") as usize;
     let raw_png = app.screenshot(&sid, shot_num).expect("raw PNG in cache");
     assert!(raw_png.len() > 100 && &raw_png[0..8] == b"\x89PNG\r\n\x1a\n");
@@ -392,7 +389,7 @@ fn live_e2e_1_fast_chat_browser_annotate_steer_stop() {
     app.send(&json!({
         "id": sid,
         "text": "请切回“总览”页签，详细列出你看到的每一个按钮和文字。",
-        "model": "gemma4",
+        "model": "gemma4-e4b",
         "control": true,
         "fast": true,
         "hive": true
@@ -426,7 +423,7 @@ fn live_e2e_1_fast_chat_browser_annotate_steer_stop() {
     app.send(&json!({
         "id": sid,
         "text": "请写一篇 500 字关于操作系统的详细技术文章，分 5 个章节展开。",
-        "model": "gemma4",
+        "model": "gemma4-e4b",
         "control": true,
         "fast": true,
         "hive": true
@@ -472,7 +469,7 @@ fn live_e2e_2_native_multimodal_voice() {
         "wavBase64": STANDARD.encode(&wav),
         "sampleRate": 16000,
         "text": "",
-        "model": "gemma4",
+        "model": "gemma4-e4b",
         "control": true,
         "fast": true,
         "hive": true
@@ -528,9 +525,9 @@ fn live_e2e_3_multistep_hive_9step() {
             "用临时浏览器打开 {} ，按顺序完成：1) 点“配置”页签，在“访问密钥”里输入 KEY-7781 并点“保存配置”；2) 点“审核”页签，勾选“我已核对”并点“提交审核”；3) 点“结果”页签，向下滚动页面，告诉我绿色框里的最终令牌。",
             srv.url
         ),
-        "model": "gemma4",
+        "model": "gemma4-e4b",
         "control": true,
-        "fast": true,
+        "fast": std::env::var("GSH_TEST_FAST").as_deref() != Ok("0"),
         "hive": true
     }))
     .expect("send 9-step workflow");
@@ -544,8 +541,10 @@ fn live_e2e_3_multistep_hive_9step() {
     let step_trace: Vec<String> = steps
         .iter()
         .map(|st| {
+            if st["ok"] == false { println!("[FAILED_CALL] {}", st["observation"]); }
             format!(
-                "{}({}{})",
+                "{} {}({}{})",
+                st["caller"].as_str().unwrap_or("rejected"),
                 st["label"].as_str().unwrap_or("?"),
                 if st["ok"] == true { "ok" } else { "ERR:" },
                 st["error"].as_str().unwrap_or("")
@@ -565,13 +564,14 @@ fn live_e2e_3_multistep_hive_9step() {
         t["error"],
         ans
     );
+    println!("[HIVE] delegations={} workers={} caps={}", t["delegations"],t["workerGshCalls"],s["capabilities"]);
     app.close();
     assert!(
         ans.contains("FINAL-9315"),
         "expected FINAL-9315 in 9-step hive answer: {ans} (error={:?})",
         t["error"]
     );
-    assert_eq!(t["escalated"], true, "expected lazy Queen escalation");
+    assert_eq!(t["escalated"], true, "expected Queen escalation");
     assert!(
         t["prunedImages"].as_u64().unwrap_or(0) > 0,
         "expected visual tape pruning"
@@ -694,7 +694,7 @@ fn live_e2e_4_mspaint_generalization() {
     let (pencil, pencil_err) = execute_tool_call(
         &client,
         &tool_list,
-        "gsh",
+        "control",
         json!({ "op": "press", "role": "AXButton", "name": "铅笔" }),
         &cancel,
     );
@@ -710,7 +710,7 @@ fn live_e2e_4_mspaint_generalization() {
         &client,
         &tool_list,
         "screen",
-        json!({ "x": cx - 80, "y": cy - 30, "toX": cx + 80, "toY": cy + 30, "durationMs": 280, "waitMs": 300 }),
+        json!({ "op":"drag", "x": cx - 80, "y": cy - 30, "toX": cx + 80, "toY": cy + 30, "durationMs": 280, "waitMs": 300 }),
         &cancel,
     );
     let bytes_changed = match (&conn.png, &drag.png) {
@@ -725,7 +725,7 @@ fn live_e2e_4_mspaint_generalization() {
         let _ = fs::write(out_dir.join("2_probe_drag.png"), png);
     }
 
-    // Disconnect probe client cleanly before handing off to autonomous Gemma-4-E2B Assistant.
+    // Disconnect probe client cleanly before handing off to autonomous Gemma-4-E4B Assistant.
     let _ = execute_tool_call(&client, &tool_list, "vision", json!({ "action": "disconnect" }), &cancel);
     let _ = client.close();
 
@@ -743,7 +743,7 @@ fn live_e2e_4_mspaint_generalization() {
             "我已经打开了 Windows 画图（mspaint，window={}，pid={}）。请你连接这个画图窗口，观察白色画布区域，用 screen 拖动（x,y,toX,toY）在画布上画一个三角形（3 条首尾相连的线段），最后告诉我你画了什么以及画布上是否真的出现了线条。",
             paint_win, actual_pid
         ),
-        "model": "gemma4",
+        "model": "gemma4-e4b",
         "control": true,
         "fast": true,
         "hive": true
@@ -820,7 +820,7 @@ fn live_e2e_5_voice_skydive_cards_and_action_fx() {
             "用临时浏览器打开 {} ，先点击“配置”页签，再点回“总览”页签，然后简短回复“已就绪”。",
             srv.url
         ),
-        "model": "gemma4",
+        "model": "gemma4-e4b",
         "control": true,
         "fast": true,
         "hive": true
@@ -863,7 +863,7 @@ fn live_e2e_5_voice_skydive_cards_and_action_fx() {
         "wavBase64": STANDARD.encode(&wav),
         "sampleRate": 16000,
         "text": "",
-        "model": "gemma4",
+        "model": "gemma4-e4b",
         "control": true,
         "fast": true,
         "hive": true
@@ -948,7 +948,7 @@ fn live_e2e_6_real_python_org_autonomy() {
     app.send(&json!({
         "id": sid,
         "text": "打开 https://www.python.org/ ，帮我找到页面上最新的两条新闻（Latest News）的标题和日期。",
-        "model": "gemma4",
+        "model": "gemma4-e4b",
         "control": true,
         "fast": fast,
         "hive": true

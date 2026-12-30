@@ -58,6 +58,22 @@ impl From<CoreError> for ProgramStepError {
 
 pub trait ProgramIo {
     fn caps(&self) -> IoCaps;
+    fn begin_step(
+        &mut self,
+        _step: usize,
+        _op: &str,
+        _more: bool,
+        _cancel: &AtomicBool,
+    ) -> Result<(), ProgramStepError> {
+        Ok(())
+    }
+    fn finish_step(
+        &mut self,
+        _step: usize,
+        _result: Option<&Value>,
+    ) -> Result<(), ProgramStepError> {
+        Ok(())
+    }
     fn elements(&mut self, cancel: &AtomicBool) -> Result<Vec<Value>, ProgramStepError>;
     fn press(&mut self, item: &Value, cancel: &AtomicBool) -> Result<ActionOutcome, ProgramStepError>;
     fn set(
@@ -296,7 +312,20 @@ pub fn validate_steps(steps: &[Value], caps: IoCaps) -> Result<(), ProgramStepEr
             continue;
         }
         if obj.contains_key("ref") {
-            return Err(ProgramStepError::code("choose_ref_or_name"));
+            if !matches!(op, "press" | "set" | "center") || !nonempty(obj.get("ref"))
+                || obj.keys().any(|k| !matches!(k.as_str(), "op" | "ref" | "text")) {
+                return Err(ProgramStepError::code("choose_ref_or_name"));
+            }
+            if op == "set" && (!caps.set || !step["text"].is_string()) {
+                return Err(ProgramStepError::code("text_field_required"));
+            }
+            if op != "set" && obj.contains_key("text") {
+                return Err(ProgramStepError::code("invalid_step_fields"));
+            }
+            if op == "center" && !caps.center {
+                return Err(ProgramStepError::code("center_unavailable"));
+            }
+            continue;
         }
         if obj.contains_key("mode") || obj.contains_key("within") || obj.contains_key("limit") {
             return Err(ProgramStepError::code("read_fields_only"));
@@ -610,197 +639,210 @@ pub fn execute_program(
     io: &mut dyn ProgramIo,
     cancel: &AtomicBool,
 ) -> Value {
-    let op = args["op"].as_str().unwrap_or("");
-    if op != "run" {
-        return json!({ "ok": false, "error": "unknown_program_op" });
-    }
-    let Some(steps) = args["steps"].as_array() else {
-        return json!({ "ok": false, "error": "steps_required" });
+    let Some(steps) = args["actions"].as_array().filter(|a| !a.is_empty()) else {
+        return json!({ "ok": false, "error": "actions_required" });
     };
     let caps = io.caps();
-    if let Err(e) = validate_steps(steps, caps) {
-        return json!({ "ok": false, "done": 0, "skipped": 0, "step": 1, "error": e.code });
+    for (index, step) in steps.iter().enumerate() {
+        if let Err(e) = validate_steps(std::slice::from_ref(step), caps) {
+            return json!({ "ok": false, "done": 0, "skipped": 0, "step": index + 1, "sent": false, "error": e.code });
+        }
     }
-    let repeat = match args.get("repeat") {
-        None | Some(Value::Null) => 1usize,
-        Some(v) => match exact_i64(v).filter(|&n| n >= 1) {
-            Some(n) => n as usize,
-            None => return json!({ "ok": false, "done": 0, "skipped": 0, "step": 1, "error": "invalid_repeat" }),
-        },
-    };
 
     let mut done = 0usize;
     let mut skipped = 0usize;
     let mut observations: Vec<Value> = Vec::new();
     let mut last_action_id: Option<String> = None;
     let mut single_receipt = None;
+    let mut receipts = Vec::new();
     let mut foreground_changed = false;
     let mut pending_partial: Option<Value> = None;
     let mut candidates = Vec::new();
 
     let run_res: Result<(), ProgramStepError> = (|| {
-        for _ in 0..repeat {
-            for step in steps {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(ProgramStepError::code("aborted"));
-                }
-                candidates.clear();
-                let sop = step["op"].as_str().unwrap_or("");
-                if sop == "read" {
-                    let ms = step["ms"].as_u64().unwrap_or(0);
-                    let until = Instant::now() + Duration::from_millis(ms);
-                    loop {
-                        let items = io.elements(cancel)?;
-                        if cancel.load(Ordering::Relaxed) {
-                            return Err(ProgramStepError::code("aborted"));
-                        }
-                        if let Some(found) = read_visible(&items, step)? {
-                            observations.push(found);
-                            break;
-                        }
-                        if Instant::now() >= until {
-                            return Err(ProgramStepError::code(if ms > 0 {
-                                "element_timeout"
-                            } else {
-                                "element_missing"
-                            }));
-                        }
-                        let rem = until.saturating_duration_since(Instant::now()).as_millis() as u64;
-                        sleep_cancel(rem.min(80), cancel)?;
-                    }
-                } else {
-                    let ms = step["ms"].as_u64().unwrap_or(3000);
-                    let stable_ms = step["stableMs"].as_u64().unwrap_or_else(|| {
-                        if sop == "check" {
-                            (ms / 4).min(240)
-                        } else {
-                            0
-                        }
-                    });
-                    let mut settled = Stability::new(stable_ms);
-                    let waiting = sop == "wait" || step.get("ms").is_some() || stable_ms > 0;
-                    let until = Instant::now() + Duration::from_millis(ms);
-                    let mut matched: Option<Value>;
-                    let mut dispatched = false;
-                    let mut pending_out: Option<ActionOutcome> = None;
-
-                    loop {
-                        let items = io.elements(cancel)?;
-                        let cur = if sop == "wait" && step.get("contains").is_some() {
-                            let role = step["role"].as_str().unwrap_or("");
-                            let sub = step["contains"].as_str().unwrap_or("");
-                            items
-                                .iter()
-                                .find(|x| {
-                                    x["role"].as_str() == Some(role)
-                                        && x["name"].as_str().is_some_and(|n| n.contains(sub))
-                                        && satisfies(x, step)
-                                })
-                                .cloned()
-                        } else {
-                            unique_match(&items, step, caps).inspect_err(|err| {
-                                if let Some(matches) = &err.matches {
-                                    candidates = same_label_refs(&items, matches, step, caps);
-                                }
-                            })?.cloned()
-                        };
-                        if cancel.load(Ordering::Relaxed) {
-                            return Err(ProgramStepError::code("aborted"));
-                        }
-                        let ready = settled.check(cur.as_ref());
-                        matched = cur;
-                        if matched.is_none() && (!waiting || Instant::now() >= until) {
-                            candidates = nearby_controls(&items, step, caps);
-                        }
-                        if sop == "reveal" && matched.is_none() && !dispatched {
-                            let r = io.reveal(step, cancel)?;
-                            pending_partial = Some(r.raw.clone());
-                            pending_out = Some(r);
-                            dispatched = true;
-                        } else if ready && sop == "check" && matched.is_some() && !dispatched {
-                            let m = matched.as_ref().unwrap();
-                            let Some(cur_checked) = m.get("checked").and_then(Value::as_bool)
-                            else {
-                                return Err(ProgramStepError::code("unknown_checkbox_state"));
-                            };
-                            if cur_checked == step["checked"].as_bool().unwrap_or(false) {
-                                break;
-                            }
-                            if stable_ms > 0 && Instant::now() >= until {
-                                return Err(ProgramStepError::code("element_timeout"));
-                            }
-                            let r = io.press(m, cancel)?;
-                            pending_partial = Some(r.raw.clone());
-                            pending_out = Some(r);
-                            dispatched = true;
-                        } else if (ready && matched.as_ref().is_some_and(|m| satisfies(m, step)))
-                            || (!waiting && !dispatched)
-                        {
-                            if let Some(m) = matched.as_ref().filter(|m| m["ref"].as_str().is_none_or(str::is_empty)) {
-                                candidates = same_label_refs(&items, std::slice::from_ref(m), step, caps);
-                            }
-                            break;
-                        }
-                        if Instant::now() >= until {
-                            return Err(ProgramStepError::code("element_timeout"));
-                        }
-                        let rem = until.saturating_duration_since(Instant::now()).as_millis() as u64;
-                        sleep_cancel(rem.min(80), cancel)?;
-                    }
+        for (step_index, step) in steps.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ProgramStepError::code("aborted"));
+            }
+            let more = step_index + 1 < steps.len();
+            io.begin_step(
+                step_index + 1,
+                step["op"].as_str().unwrap_or(""),
+                more,
+                cancel,
+            )?;
+            candidates.clear();
+            let sop = step["op"].as_str().unwrap_or("");
+            if sop == "read" {
+                let ms = step["ms"].as_u64().unwrap_or(0);
+                let until = Instant::now() + Duration::from_millis(ms);
+                loop {
+                    let items = io.elements(cancel)?;
                     if cancel.load(Ordering::Relaxed) {
                         return Err(ProgramStepError::code("aborted"));
                     }
-                    let Some(m) = matched else {
-                        return Err(ProgramStepError::code("element_missing"));
-                    };
-                    if let Some(as_key) = step["as"].as_str() {
-                        let mut obs = Map::new();
-                        obs.insert("as".into(), json!(as_key));
-                        obs.insert("role".into(), m["role"].clone());
-                        obs.insert("name".into(), m["name"].clone());
-                        if let Some(c) = m.get("checked").filter(|v| !v.is_null()) {
-                            obs.insert("checked".into(), c.clone());
-                        }
-                        if let Some(s) = m.get("selected").filter(|v| !v.is_null()) {
-                            obs.insert("selected".into(), s.clone());
-                        }
-                        observations.push(Value::Object(obs));
+                    if let Some(found) = read_visible(&items, step)? {
+                        observations.push(found);
+                        break;
                     }
-                    if (sop == "check" || sop == "reveal") && !dispatched {
-                        skipped += 1;
-                        continue;
+                    if Instant::now() >= until {
+                        return Err(ProgramStepError::code(if ms > 0 {
+                            "element_timeout"
+                        } else {
+                            "element_missing"
+                        }));
                     }
-                    if sop == "press" {
-                        pending_out = Some(io.press(&m, cancel)?);
-                    } else if sop == "center" {
-                        pending_out = Some(io.center(&m, cancel)?);
-                    } else if sop == "set" {
-                        let txt = step["text"].as_str().unwrap_or("");
-                        let mut outcome = io.set(&m, txt, cancel)?;
-                        if outcome.raw["valueMatched"] == false {
-                            outcome.raw["actionID"] = json!(outcome.action_id);
-                            outcome.raw["sent"] = json!(true);
-                            outcome.raw["ok"] = json!(false);
-                            outcome.raw["error"] = json!("value_mismatch");
-                            return Err(ProgramStepError {
-                                code: "value_mismatch".into(), matches: None, partial: Some(outcome.raw),
-                            });
-                        }
-                        pending_out = Some(outcome);
-                    }
-                    if let Some(p) = pending_out {
-                        foreground_changed |= p.raw["foregroundChanged"] == true;
-                        if p.action_id.is_some() {
-                            last_action_id = p.action_id;
-                        }
-                        if steps.len() == 1 && repeat == 1 {
-                            single_receipt = Some(p.raw);
-                        }
-                    }
-                    pending_partial = None;
+                    let rem = until.saturating_duration_since(Instant::now()).as_millis() as u64;
+                    sleep_cancel(rem.min(80), cancel)?;
                 }
-                done += 1;
+            } else {
+                let ms = step["ms"].as_u64().unwrap_or(3000);
+                let stable_ms = step["stableMs"].as_u64().unwrap_or_else(|| {
+                    if sop == "check" {
+                        (ms / 4).min(240)
+                    } else {
+                        0
+                    }
+                });
+                let mut settled = Stability::new(stable_ms);
+                let waiting = sop == "wait" || step.get("ms").is_some() || stable_ms > 0;
+                let until = Instant::now() + Duration::from_millis(ms);
+                let mut matched: Option<Value>;
+                let mut dispatched = false;
+                let mut pending_out: Option<ActionOutcome> = None;
+
+                loop {
+                    if let Some(id) = step.get("ref") {
+                        matched = Some(json!({"ref":id}));
+                        break;
+                    }
+                    let items = io.elements(cancel)?;
+                    let cur = if sop == "wait" && step.get("contains").is_some() {
+                        let role = step["role"].as_str().unwrap_or("");
+                        let sub = step["contains"].as_str().unwrap_or("");
+                        items
+                            .iter()
+                            .find(|x| {
+                                x["role"].as_str() == Some(role)
+                                    && x["name"].as_str().is_some_and(|n| n.contains(sub))
+                                    && satisfies(x, step)
+                            })
+                            .cloned()
+                    } else {
+                        unique_match(&items, step, caps).inspect_err(|err| {
+                            if let Some(matches) = &err.matches {
+                                candidates = same_label_refs(&items, matches, step, caps);
+                            }
+                        })?.cloned()
+                    };
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ProgramStepError::code("aborted"));
+                    }
+                    let ready = settled.check(cur.as_ref());
+                    matched = cur;
+                    if matched.is_none() && (!waiting || Instant::now() >= until) {
+                        candidates = nearby_controls(&items, step, caps);
+                    }
+                    if sop == "reveal" && matched.is_none() && !dispatched {
+                        let r = io.reveal(step, cancel)?;
+                        pending_partial = Some(r.raw.clone());
+                        pending_out = Some(r);
+                        dispatched = true;
+                    } else if ready && sop == "check" && matched.is_some() && !dispatched {
+                        let m = matched.as_ref().unwrap();
+                        let Some(cur_checked) = m.get("checked").and_then(Value::as_bool)
+                        else {
+                            return Err(ProgramStepError::code("unknown_checkbox_state"));
+                        };
+                        if cur_checked == step["checked"].as_bool().unwrap_or(false) {
+                            break;
+                        }
+                        if stable_ms > 0 && Instant::now() >= until {
+                            return Err(ProgramStepError::code("element_timeout"));
+                        }
+                        let r = io.press(m, cancel)?;
+                        pending_partial = Some(r.raw.clone());
+                        pending_out = Some(r);
+                        dispatched = true;
+                    } else if (ready && matched.as_ref().is_some_and(|m| satisfies(m, step)))
+                        || (!waiting && !dispatched)
+                    {
+                        if let Some(m) = matched.as_ref().filter(|m| m["ref"].as_str().is_none_or(str::is_empty)) {
+                            candidates = same_label_refs(&items, std::slice::from_ref(m), step, caps);
+                        }
+                        break;
+                    }
+                    if Instant::now() >= until {
+                        return Err(ProgramStepError::code("element_timeout"));
+                    }
+                    let rem = until.saturating_duration_since(Instant::now()).as_millis() as u64;
+                    sleep_cancel(rem.min(80), cancel)?;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(ProgramStepError::code("aborted"));
+                }
+                let Some(m) = matched else {
+                    return Err(ProgramStepError::code("element_missing"));
+                };
+                if let Some(as_key) = step["as"].as_str() {
+                    let mut obs = Map::new();
+                    obs.insert("as".into(), json!(as_key));
+                    obs.insert("role".into(), m["role"].clone());
+                    obs.insert("name".into(), m["name"].clone());
+                    if let Some(c) = m.get("checked").filter(|v| !v.is_null()) {
+                        obs.insert("checked".into(), c.clone());
+                    }
+                    if let Some(s) = m.get("selected").filter(|v| !v.is_null()) {
+                        obs.insert("selected".into(), s.clone());
+                    }
+                    observations.push(Value::Object(obs));
+                }
+                if (sop == "check" || sop == "reveal") && !dispatched {
+                    skipped += 1;
+                    receipts.push(json!({"step":step_index+1, "op":sop, "result":"skipped"}));
+                    io.finish_step(step_index + 1, None)?;
+                    continue;
+                }
+                if sop == "press" {
+                    pending_out = Some(io.press(&m, cancel)?);
+                } else if sop == "center" {
+                    pending_out = Some(io.center(&m, cancel)?);
+                } else if sop == "set" {
+                    let txt = step["text"].as_str().unwrap_or("");
+                    let mut outcome = io.set(&m, txt, cancel)?;
+                    if outcome.raw["valueMatched"] == false {
+                        outcome.raw["actionID"] = json!(outcome.action_id);
+                        outcome.raw["sent"] = json!(true);
+                        outcome.raw["ok"] = json!(false);
+                        outcome.raw["error"] = json!("value_mismatch");
+                        return Err(ProgramStepError {
+                            code: "value_mismatch".into(), matches: None, partial: Some(outcome.raw),
+                        });
+                    }
+                    pending_out = Some(outcome);
+                }
+                if let Some(p) = pending_out.as_ref() {
+                    foreground_changed |= p.raw["foregroundChanged"] == true;
+                    if p.action_id.is_some() {
+                        last_action_id = p.action_id.clone();
+                    }
+                    if steps.len() == 1 {
+                        single_receipt = Some(p.raw.clone());
+                    } else {
+                        let mut receipt = json!({"step":step_index+1, "op":sop, "actionID":p.action_id});
+                        for key in ["result", "via", "observation", "valueMatched", "foregroundChanged"] {
+                            if let Some(value) = p.raw.get(key) { receipt[key] = value.clone(); }
+                        }
+                        receipts.push(receipt);
+                    }
+                }
+                io.finish_step(
+                    step_index + 1,
+                    pending_out.as_ref().map(|p| &p.raw),
+                )?;
+                pending_partial = None;
             }
+            done += 1;
         }
         Ok(())
     })();
@@ -809,7 +851,8 @@ pub fn execute_program(
         Ok(()) => {
             let mut out = json!({ "ok": true, "done": done, "skipped": skipped });
             if foreground_changed { out["foregroundChanged"] = json!(true); }
-            // An action receipt describes one dispatch, never a batch or repeat.
+            if !receipts.is_empty() { out["receipts"] = Value::Array(receipts); }
+            // An action receipt describes one dispatch, never a batch.
             if let Some(receipt) = single_receipt {
                 for key in ["result", "observation", "via", "documentScroll", "valueMatched"] {
                     if let Some(value) = receipt.get(key) {
@@ -856,6 +899,7 @@ pub fn execute_program(
             if !observations.is_empty() {
                 out["observations"] = Value::Array(observations);
             }
+            if !receipts.is_empty() { out["receipts"] = Value::Array(receipts); }
             if let Some(aid) = last_action_id {
                 out["lastActionID"] = json!(aid);
             }

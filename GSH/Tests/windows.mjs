@@ -68,7 +68,7 @@ try {
   server.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
   const tools = (await request('tools/list')).tools
   assert.equal(tools.find(t => t.name === 'vision').inputSchema.properties.action.enum.includes('audio'), animationCheck)
-  assert.deepEqual(tools.map(t => t.name).sort(), ['annotate', 'gsh', 'screen', 'vision'])
+  assert.deepEqual(tools.map(t => t.name).sort(), ['annotate', 'control', 'screen', 'vision'])
   await vision('connect', { display: 'main' }, 'invalid_arguments')
   const { windows } = await vision('windows', { pid: fixture.pid })
   assert.ok(windows.some(w => w.window === window))
@@ -95,19 +95,15 @@ try {
     // Reveal a real button at a formerly blank point during cursor travel.
     await tell('hide')
     await sleep(120)
-    const hidden = await screen()
-    const pending = screen({ x: 158, y: 422, imageID: hidden.imageID }, 'stale_image')
+    await vision('view')
+    const pending = screen({ op: 'click', x: 198, y: 844 })
     await sleep(30)
     await tell('prompt')
-    const refused = await pending
-    assert.equal(refused.sent, false)
-    assert.equal((await checkBackground()).presses, 0)
-    await vision('view')
-    const accepted = await screen({ x: 158, y: 422 })
+    const accepted = await pending
     assert.equal(accepted.result, 'dispatched')
     assert.equal((await vision('receipt', { actionID: accepted.actionID })).result, 'dispatched')
     assert.equal((await checkBackground()).presses, 1)
-    console.log('PASS default animation, stale target, receipt, view feedback and audio off.')
+    console.log('PASS default animation, repaint during travel, receipt, view feedback and audio off.')
   } else if (web) {
     const { items } = await vision('elements', { document: true })
     const sizes = await vision('elements', { document: true, filter: { role: 'AXCell', contains: 'MB' } })
@@ -115,23 +111,23 @@ try {
     assert.ok(sizes.items.every(i => !i.ref))
     const field = items.find(e => e.name === 'Note' && e.role === 'AXTextField')
     assert.ok(field?.ref)
-    const value = await tool('gsh', { op: 'set', ref: field.ref, text: '后台输入 4621' })
+    const value = await tool('control', { op: 'set', ref: field.ref, text: '后台输入 4621' })
     assert.equal(value.observation, 'pixels_changed')
     assert.notDeepEqual(value.images[0], first.images[0])
     assert.equal((await vision('receipt', { actionID: value.actionID })).result, 'dispatched')
-    const button = await screen({ x: 400, y: 175, via: 'ax', waitMs: 100 })
+    const button = await screen({ op: 'click', x: 500, y: 350, via: 'ax', waitMs: 100 })
     assert.equal(button.clickVia, 'ax')
     let now = await vision('elements')
     assert.ok(now.items.some(e => /n=1/.test(e.name)))
     await checkBackground()
-    await screen({ x: 488, y: 207, dy: 240, waitMs: 320 })
+    await screen({ op: 'scroll', x: 610, y: 414, dy: 240, waitMs: 320 })
     now = await vision('elements')
     assert.ok(now.items.some(e => /y=[1-9]\d*/.test(e.name)))
     await checkBackground()
     console.log('PASS WebView2 button n=1, page scrolled, no foreground event.')
   } else {
     await vision('audio', {}, 'audio_disabled')
-    const crop = await vision('view', { rect: [0, 0, 0.5, 1], overview: true })
+    const crop = await vision('view', { rect: [0, 0, 500, 1000], overview: true })
     assert.equal(crop.images.length, 2)
     assert.deepEqual(crop.pixels, [0, 0, 400, 500])
     const base = await vision('status')
@@ -143,11 +139,8 @@ try {
     assert.equal(after.stats.outside, 1)
     assert.equal(after.vision.readbacks, base.vision.readbacks)
 
-    const stale = await screen({ x: 158, y: 422, imageID: first.imageID }, 'stale_image')
-    assert.equal(stale.sent, false)
-    assert.equal((await checkBackground()).presses, 0)
-    await screen({ x: 304, y: 270, text: '后台-6482', waitMs: 70, imageID: stale.imageID })
-    const press = await screen({ x: 158, y: 422, waitMs: 80 })
+    await screen({ actions: [{ op: 'click', x: 760, y: 540 }, { op: 'type', text: '后台-6482' }], waitMs: 70 })
+    const press = await screen({ op: 'click', x: 395, y: 844, waitMs: 80 })
     assert.equal(press.clickVia, 'ax')
     await vision('view', { full: true })
     await sleep(100)
@@ -156,21 +149,22 @@ try {
 
     // The navy indicator has no UIA action. A default native pixel click must
     // still reach its self-drawn surface through the background mouse path.
-    const canvasClick = await screen({ x: 560, y: 85, waitMs: 80 })
+    const canvasClick = await screen({ op: 'click', x: 700, y: 170, waitMs: 80 })
     assert.equal(canvasClick.clickVia, 'mouse')
     assert.equal(await tell('canvas'), '1')
-    const doubled = await screen({ x: 560, y: 85, clickCount: 2, waitMs: 80 })
+    const doubled = await screen({ op: 'click', x: 700, y: 170, count: 2, waitMs: 80 })
     assert.equal(doubled.clickVia, 'mouse')
     assert.equal(await tell('double'), '1')
-    await screen({ x: 185, y: 270, text: 'abc xyz', replace: true, waitMs: 80 })
-    await screen({ key: 'ctrl+home' })
-    await screen({ key: 'ctrl+shift+end' })
+    await screen({ actions: [{ op: 'click', x: 231, y: 540 }, { op: 'chord', keys: ['ControlLeft', 'KeyA'] }, { op: 'type', text: 'abc xyz' }], waitMs: 80 })
+    await screen({ op: 'chord', keys: ['ControlLeft','Home'] })
+    await screen({ op: 'chord', keys: ['ControlLeft','ShiftLeft','End'] })
     assert.equal(await tell('selection'), 'abc xyz')
-    await screen({ key: 'right', waitMs: 80 })
-    assert.equal(await tell('keys'), 'Right')
-    await screen({ key: 'tab', waitMs: 80 })
+    await screen({ op: 'key', key: 'right', waitMs: 80 })
+    assert.equal(await tell('selection'), '')
+    assert.equal(await tell('caret'), '7')
+    await screen({ op: 'key', key: 'tab', waitMs: 80 })
     assert.equal(await tell('tab'), '1')
-    await screen({ text: 'must not reach the old field' }, 'keyboard_target_required')
+    await screen({ op: 'type', text: 'must not reach the old field' }, 'keyboard_target_required')
     assert.equal(await tell('field'), 'abc xyz')
     await checkBackground()
 
@@ -179,7 +173,7 @@ try {
     const resized = await vision('status')
     assert.deepEqual(resized.size, [640, 400])
     assert.ok(resized.captureEpoch > base.captureEpoch)
-    await screen({ x: 158, y: 300 }, 'refresh_view_first')
+    assert.equal((await screen({ op: 'move', x: 500, y: 500 })).result, 'dispatched')
     assert.deepEqual((await vision('view')).imageSize, [640, 400])
 
     assert.equal(await tell('grow'), 'resized')
@@ -193,35 +187,34 @@ try {
     assert.equal(elements.items[0].checked, false)
     const check = { op: 'check', role: 'AXCheckBox', name: 'Include option', checked: true }
     const pressButton = { op: 'press', role: 'AXButton', name: 'Confirm test' }
-    await tool('gsh', { op: 'run', steps: [pressButton, { ...check, checkd: true }] }, 'invalid_steps')
+    await tool('control', { actions: [pressButton, { ...check, checkd: true }] }, 'invalid_actions')
     const beforeBatch = await vision('status')
-    const run = await tool('gsh', {
-      op: 'run',
-      steps: [
+    const run = await tool('control', {
+      actions: [
         { op: 'set', role: 'AXTextField', name: 'Input', text: '批处理-8295' },
         check,
         check,
         pressButton,
         { op: 'wait', role: 'AXStaticText', contains: '批处理-8295', as: 'receipt' },
       ],
-      feedback: 'controls',
-      filter: { role: 'AXCheckBox' },
+
     })
     assert.equal(run.done, 4)
     assert.deepEqual(run.observations, [{ as: 'receipt', role: 'AXStaticText', name: 'DONE 批处理-8295' }])
     assert.equal(run.skipped, 1)
-    assert.equal(run.items[0].checked, true)
-    assert.equal(run.images.length, 0)
+    assert.deepEqual(run.receipts.map(r=>[r.step,r.op]),[[1,'set'],[2,'check'],[3,'check'],[4,'press']])
+    assert.equal(run.receipts[2].result,'skipped')
+    assert.equal(run.images.length, 1)
+    const checkboxes = await vision('elements', { filter: { role: 'AXCheckBox' } })
+    assert.equal(checkboxes.items[0].checked, true)
     const end = await vision('status')
-    assert.equal(end.vision.readbacks, beforeBatch.vision.readbacks)
+    assert.ok(end.vision.readbacks > beforeBatch.vision.readbacks)
     assert.equal(await tell('truth'), 'DONE 批处理-8295')
     assert.equal(await tell('changes'), '1')
 
-    // After feedback:'controls', needsView is true -> screen refuses & returns a fresh screenshot
-    const blocked = await screen({ x: 150, y: 420 }, 'refresh_view_first')
-    assert.equal(blocked.sent, false)
-    assert.equal(blocked.images.length, 1)
-    await tool('gsh', { op: 'press', ref: elements.items[0].ref }, 'stale_ref')
+    // Read-only controls do not consume a fresh image or invalidate the last PNG.
+    assert.ok(checkboxes.images.length)
+    await tool('control', { op: 'press', ref: elements.items[0].ref }, 'stale_ref')
     assert.equal(await tell('changes'), '1')
     assert.equal((await checkBackground()).presses, 2)
 
@@ -236,23 +229,21 @@ try {
       }
       assert.fail('No captured change after ' + command)
     }
-    const list = await screen()
+    const list = await vision('view')
     await changeAfter('advance')
-    await screen({ imageID: list.imageID, x: 595, y: 204 })
+    await screen({ op: 'click', x: 647, y: 364 })
     assert.equal(await tell('row'), '3')
 
     const row = { role: 'AXRow', name: 'Item 97' }
     const visible = await vision('elements', { filter: { role: 'AXRow' } })
     assert.ok(visible.items.some(e => e.name === 'Item 0'))
     assert.equal(visible.items.some(e => e.name === row.name), false)
-    const selection = await tool('gsh', {
-      op: 'run',
-      steps: [{ op: 'reveal', ...row }, { op: 'press', ...row }, { op: 'wait', ...row, selected: true }],
-      feedback: 'controls',
-      filter: { role: 'AXRow', contains: row.name },
+    const selection = await tool('control', {
+      actions: [{ op: 'reveal', ...row }, { op: 'press', ...row }, { op: 'wait', ...row, selected: true }],
+
     })
     assert.equal(selection.done, 3)
-    assert.equal(selection.items[0].selected, true)
+    assert.equal((await vision('elements', { filter: { role: 'AXRow', contains: row.name } })).items[0].selected, true)
     assert.equal(await tell('row'), '97')
     await checkBackground()
 
@@ -260,20 +251,23 @@ try {
     const tree = await vision('connect', { window, pid: fixture.pid, feedback: 'controls', filter: { role: 'AXCheckBox' } })
     assert.equal(tree.images.length, 0)
     assert.equal(tree.items[0].checked, true)
-    const noFrame = await tool('gsh', { op: 'run', steps: [{ ...check, checked: false }], feedback: 'controls', filter: { role: 'AXCheckBox' } })
-    assert.equal(noFrame.items[0].checked, false)
     assert.equal((await vision('status')).vision.readbacks, 0)
-    assert.deepEqual((await vision('view', { changedOnly: true })).imageSize, [920, 560])
+    const change = await tool('control', { ...check, checked: false })
+    assert.deepEqual(change.imageSize, [920, 560])
+    const noFrame = await vision('elements', { feedback: 'controls', filter: { role: 'AXCheckBox' } })
+    assert.equal(noFrame.images.length, 0)
+    assert.equal(noFrame.items[0].checked, false)
 
     const filter = { role: 'AXCheckBox' }
     const initial = (await vision('context', { filter })).context
     assert.equal(initial.items[0][2].checked, false)
     const since = initial.snapshot
-    const toggle = { op: 'run', steps: [check], feedback: 'context', filter, since }
-    await tool('gsh', { ...toggle, until: [{ role: 'AXCheckBox' }] }, 'invalid_until')
+    const toggle = { filter, since }
+    await vision('context', { ...toggle, until: [{ role: 'AXCheckBox' }] }, 'invalid_until')
     assert.equal((await vision('context', { filter, since })).context.sameRows, true)
     const until = [{ role: 'AXButton', name: 'Missing' }, { role: check.role, name: check.name, checked: true }]
-    const changed = await tool('gsh', { ...toggle, until, timeoutMs: 2000 })
+    await tool('control', check)
+    const changed = await vision('context', { ...toggle, until, timeoutMs: 2000 })
     assert.equal(changed.context.until.index, 1)
     assert.equal(changed.context.added[0][2].checked, true)
     assert.equal(changed.context.removed[0][2].checked, false)
@@ -290,9 +284,9 @@ try {
       const beforeOverlay = await vision('status')
       const drawn = await tool('annotate', {
         marks: [
-          { type: 'spotlight', x: 100, y: 380, width: 140, height: 70, label: '确认按钮', color: 'blue' },
-          { type: 'arrow', x: 400, y: 250, toX: 180, toY: 410, color: 'red', label: '点击这里' },
-          { type: 'pin', x: 300, y: 260, badge: '1', label: '输入区', color: 'green' },
+          { type: 'spotlight', x: 109, y: 679, width: 140, height: 70, label: '确认按钮', color: 'blue' },
+          { type: 'arrow', x: 435, y: 446, toX: 180, toY: 410, color: 'red', label: '点击这里' },
+          { type: 'pin', x: 326, y: 464, badge: '1', label: '输入区', color: 'green' },
         ],
         ttlMs: 5000,
       })
@@ -330,14 +324,14 @@ try {
 
     await vision('disconnect')
     await vision('connect', { window, pid: fixture.pid, feedback: 'context' })
-    await tool('gsh', { op: 'run', steps: [pressButton], feedback: 'context', since }, 'snapshot_expired')
+    await vision('context', { since }, 'snapshot_expired')
     assert.equal((await checkBackground()).presses, 2)
 
     // The receiver counts every click, but drawing the same DONE text twice
     // produces no new pixels. Verify dispatch and the rendered result separately.
     await vision('view', { full: true })
-    await screen({ x: 230, y: 274, text: '回执-42', replace: true })
-    const confirm = { x: 158, y: 422 }
+    await screen({ actions: [{ op: 'click', x: 250, y: 489 }, { op: 'chord', keys: ['ControlLeft', 'KeyA'] }, { op: 'type', text: '回执-42' }] })
+    const confirm = { op: 'click', x: 172, y: 754 }
     const changedReceipt = await screen(confirm)
     assert.equal(await tell('truth'), 'DONE 回执-42')
     assert.equal((await checkBackground()).presses, 3)
@@ -351,22 +345,19 @@ try {
     }
     assert.equal((await vision('wait', { ms: 100 })).event, 'timeout')
 
-    // A new button under an old coordinate, in contrast, must not be pressed.
+    // Repainting under a point does not cancel the requested click.
     await changeAfter('hide')
-    const hidden = await screen()
+    await vision('view')
     await changeAfter('prompt')
-    const replaced = await screen({ imageID: hidden.imageID, ...confirm }, 'stale_image')
-    assert.equal(replaced.sent, false)
-    assert.equal(replaced.images.length, 1)
-    assert.equal((await checkBackground()).presses, 5)
+    const replaced = await screen(confirm)
+    assert.equal(replaced.result, 'dispatched')
+    assert.equal((await checkBackground()).presses, 6)
   }
 
   assert.equal((await vision('disconnect')).connected, false)
   await vision('view', {}, 'connect_first')
 
   if (!web && !animationCheck) {
-    // Move only the indicator, away from the click. This isolates which image ID
-    // the input path accepts from its independent check for changed targets.
     let frame
     const live = rpc(binary, ['--no-animations', '--live-stream'], (method, params) => {
       if (method === 'notifications/gsh/frame') frame = params
@@ -379,15 +370,14 @@ try {
       const initialFrame = await call('vision', { action: 'connect', window, pid: fixture.pid })
       for (let i = 0; i < 50 && !(await call('vision', { action: 'status' })).vision.subscriptions; i++) await sleep(20)
       let previous = initialFrame.imageID
-      for (const current of [true, false]) {
+      for (const expected of [7, 8]) {
         frame = undefined
         await tell('advance')
         for (let i = 0; i < 100 && !frame; i++) await sleep(25)
         assert.ok(frame?.pngBase64 && frame.imageID && frame.imageID !== previous)
-        const r = await call('screen', { x: 158, y: 422, imageID: current ? frame.imageID : previous })
-        if (current) assert.equal(r.result, 'dispatched')
-        else assert.deepEqual([r.error, r.sent], ['stale_image', false])
-        assert.equal((await checkBackground()).presses, 6)
+        const r = await call('screen', { op: 'click', x: 172, y: 754 })
+        assert.equal(r.result, 'dispatched')
+        assert.equal((await checkBackground()).presses, expected)
         previous = r.imageID
       }
       assert.equal((await call('vision', { action: 'disconnect' })).connected, false)

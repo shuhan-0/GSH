@@ -13,8 +13,7 @@ struct Owner {
 pub struct WorkerSubmission {
     owner: Owner,
     sequence: u64,
-    image_id: Option<String>,
-    checkpoint: Option<Arc<TailState>>,
+    connection: Option<u64>,
 }
 
 pub struct WorkerSession {
@@ -32,6 +31,32 @@ pub(super) struct ActiveWorker {
 }
 
 impl Connection {
+    pub(super) fn begin_progress(
+        &self,
+        step: usize,
+        op: &str,
+        more: bool,
+    ) -> Result<(), CoreError> {
+        let mut st = self.sync.0.lock().unwrap();
+        st.check_input()?;
+        if st.worker.is_some() {
+            st.progress = Some(json!({"step":step,"op":op,"more":more}));
+        }
+        Ok(())
+    }
+
+    pub(super) fn complete_progress(&self, step: usize, result: Option<&Value>) {
+        let mut st = self.sync.0.lock().unwrap();
+        let Some(progress) = st.progress.as_mut().filter(|p| p["step"] == step) else {
+            return;
+        };
+        if let Some(result) = result {
+            progress["lastActionID"] = result["actionID"].clone();
+            progress["lastResult"] = result["result"].clone();
+            progress["error"] = result["error"].clone();
+        }
+    }
+
     pub(super) fn admit_input(&self) -> Result<(), CoreError> {
         self.sync.0.lock().unwrap().check_input()
     }
@@ -49,13 +74,11 @@ impl Connection {
         let mut st = self.sync.0.lock().unwrap();
         st.check_input()?;
         if st.worker.is_some() {
-            st.progress = more.then(|| {
-                json!({
-                    "step":step, "op":op, "input":state.snapshot(),
-                    "lastActionID":last.and_then(|r| r.get("actionID")),
-                    "lastResult":last.and_then(|r| r.get("result")),
-                })
-            });
+            st.progress = Some(json!({
+                "step":step, "op":op, "more":more, "input":state.snapshot(),
+                "lastActionID":last.and_then(|r| r.get("actionID")),
+                "lastResult":last.and_then(|r| r.get("result")),
+            }));
         }
         Ok(())
     }
@@ -77,7 +100,10 @@ impl Connection {
 }
 
 impl SyncState {
-    fn check_input(&self) -> Result<(), CoreError> {
+    pub(super) fn check_input(&self) -> Result<(), CoreError> {
+        if self.input_stop.load(Ordering::Acquire) {
+            return Err(CoreError::new("aborted"));
+        }
         if self
             .steering
             .as_ref()
@@ -142,7 +168,7 @@ impl GshClient {
         result: &Result<CallOutput, CoreError>,
     ) {
         let mut receipt = json!({"owner":s.owner.slot, "generation":s.owner.generation,
-            "sequence":s.sequence,"connection": self.current_conn().map(|c| c.id)});
+            "sequence":s.sequence,"connection":s.connection});
         match result {
             Ok(out) => {
                 for key in [
@@ -172,6 +198,8 @@ impl GshClient {
                     || receipt["result"] == "pending"
                     || receipt["result"] == "unknown")
             {
+                let action_id = receipt["actionID"].clone();
+                active.unresolved.retain(|old| old["actionID"] != action_id);
                 active.unresolved.push(receipt.clone());
             }
             active.last_input = Some(receipt);
@@ -180,68 +208,8 @@ impl GshClient {
 }
 
 impl WorkerSubmission {
-    pub(super) fn image_id(&self) -> Option<&str> {
-        self.image_id.as_deref()
-    }
-
-    // Revalidate only a single, explicitly located pointer action. An
-    // unrelated repaint cannot establish that a key, ref or gesture is safe.
-    fn point<'a>(
-        &self,
-        tool: &str,
-        args: &'a Map<String, Value>,
-    ) -> Option<&'a Map<String, Value>> {
-        if tool != "screen" || args.contains_key("imageID") || self.checkpoint.is_none() {
-            return None;
-        }
-        if let Some(events) = args.get("actions") {
-            let [movement, click] = events.as_array()?.as_slice() else {
-                return None;
-            };
-            return (movement["op"] == "move" && click["op"] == "click")
-                .then(|| movement.as_object())
-                .flatten();
-        }
-        (args.contains_key("x")
-            && args.contains_key("y")
-            && !["toX", "toY", "dy", "text", "key", "replace"]
-                .iter()
-                .any(|k| args.contains_key(*k)))
-        .then_some(args)
-    }
-
-    pub fn can_recheck(&self, tool: &str, args: &Map<String, Value>) -> bool {
-        self.point(tool, args).is_some()
-    }
-
-    pub(super) fn recheck(
-        &self,
-        c: &Connection,
-        tool: &str,
-        args: &Value,
-        current: &CapturedFrame,
-        cancel: &AtomicBool,
-    ) -> Option<String> {
-        let point = self.point(tool, args.as_object()?)?;
-        let original = self.checkpoint.as_ref()?;
-        let frame = original.raw.as_ref()?;
-        if current.capture_epoch != frame.capture_epoch
-            || current.size != frame.size
-            || current.pixels != frame.pixels
-            || current.image_size != frame.image_size
-        {
-            return None;
-        }
-        let (x, y) = crate::screen::pixel_to_source(
-            point["x"].as_i64()?,
-            point["y"].as_i64()?,
-            Some(&frame.meta()),
-        )
-        .ok()?;
-        original
-            .points_current(&c.channel, &c.session, &[[x, y]], cancel)
-            .ok()?;
-        Some(current.image_id.clone())
+    pub(super) fn matches_source(&self, connection: Option<&Connection>) -> bool {
+        self.connection == connection.map(|c| c.id)
     }
 }
 
@@ -270,7 +238,17 @@ impl WorkerWatch {
         if !self.active(&c.sync.0.lock().unwrap()) || c.abort.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let sample = self.tail.sample(&c.channel, &c.session, false, cancel)?;
+        let (input_stop, steering) = {
+            let st = c.sync.0.lock().unwrap();
+            (Arc::clone(&st.input_stop), st.steering.clone())
+        };
+        let mut stops: Vec<&AtomicBool> = vec![c.abort.as_ref(), input_stop.as_ref()];
+        if let Some(flag) = steering.as_deref() {
+            stops.push(flag);
+        }
+        let sample = self
+            .tail
+            .sample_with_stops(&c.channel, &c.session, false, cancel, &stops)?;
         let Some(png) = sample.png else {
             return Ok(None);
         };
@@ -304,6 +282,9 @@ impl WorkerSession {
             return None;
         }
         let connection = self.client.current_conn()?;
+        if !ticket.matches_source(Some(&connection)) {
+            return None;
+        }
         let tail = {
             let current = connection.tail.lock().unwrap();
             current.point_checkpoint(&current.raw.as_ref()?.image_id)?
@@ -316,22 +297,13 @@ impl WorkerSession {
         })
     }
 
-    pub fn proposal(&mut self, image_id: Option<String>) -> WorkerSubmission {
+    pub fn proposal(&mut self) -> WorkerSubmission {
         self.sequence += 1;
-        let checkpoint = image_id.as_deref().and_then(|id| {
-            self.client
-                .current_conn()?
-                .tail
-                .lock()
-                .unwrap()
-                .point_checkpoint(id)
-                .map(Arc::new)
-        });
+        let connection = self.client.current_conn();
         WorkerSubmission {
             owner: self.owner,
             sequence: self.sequence,
-            image_id,
-            checkpoint,
+            connection: connection.map(|c| c.id),
         }
     }
 
@@ -351,8 +323,17 @@ impl WorkerSession {
         active.owner = self.owner;
         active.yielded = false;
         st.retiring = st.busy;
+        let deadline = Instant::now() + Duration::from_secs(20);
         while st.busy {
-            st = cv.wait(st).unwrap();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(CoreError::new("handover_timeout"));
+            }
+            let (next, timed_out) = cv.wait_timeout(st, left).unwrap();
+            st = next;
+            if timed_out.timed_out() && st.busy {
+                return Err(CoreError::new("handover_timeout"));
+            }
         }
         drop(st);
         self.reconcile()
@@ -380,6 +361,10 @@ impl WorkerSession {
             state["input"] = actions::reconcile(&c);
             for receipt in &mut unresolved {
                 if receipt["connection"] != c.id {
+                    // The action belongs to a retired connection. Its helper
+                    // can no longer be queried, so preserve the uncertainty
+                    // instead of silently dropping it during reconciliation.
+                    receipt["nativeResult"] = json!("unknown");
                     continue;
                 }
                 let q = json!({"op":"receipt","action_id":receipt["actionID"]});
@@ -387,6 +372,23 @@ impl WorkerSession {
                     .read(q, &AtomicBool::new(false))
                     .map(|r| r["result"].clone())
                     .unwrap_or(json!("unknown"));
+            }
+        } else {
+            for receipt in &mut unresolved {
+                receipt["nativeResult"] = json!("unknown");
+            }
+        }
+        let keep: std::collections::HashSet<String> = unresolved
+            .iter()
+            .filter(|receipt| matches!(receipt["nativeResult"].as_str(), Some("unknown" | "pending")))
+            .filter_map(|receipt| receipt["actionID"].as_str().map(str::to_owned))
+            .collect();
+        {
+            let mut st = self.client.sync.0.lock().unwrap();
+            if let Some(active) = st.worker.as_mut().filter(|w| w.owner == self.owner) {
+                active.unresolved.retain(|receipt| {
+                    receipt["actionID"].as_str().is_some_and(|id| keep.contains(id))
+                });
             }
         }
         state["lastInput"] = last;
@@ -412,7 +414,7 @@ mod tests {
     fn handover_drains_accepted_work_and_attributes_the_receipt_to_the_old_owner() {
         let client = Arc::new(GshClient::new(ClientConfig::default()));
         let mut worker = client.start_worker(1).unwrap();
-        let old = worker.proposal(None);
+        let old = worker.proposal();
         {
             let mut st = client.sync.0.lock().unwrap();
             st.admit(Some(&old)).unwrap();
@@ -453,14 +455,30 @@ mod tests {
     }
 
     #[test]
+    fn reject_retired_connection_even_without_an_image() {
+        let client = Arc::new(GshClient::new(ClientConfig::default()));
+        let mut worker = client.start_worker(1).unwrap();
+        let mut delayed = worker.proposal();
+        delayed.connection = Some(17);
+        let submit = || client.call_with_worker(
+            "screen", json!({"op":"key","key":"Enter"}), &AtomicBool::new(false), Some(&delayed)
+        );
+        let rejected = submit().unwrap();
+        assert_eq!(rejected.data["error"], "stale_connection");
+        assert_eq!(rejected.data["sent"], false);
+        assert!(worker.reconcile().unwrap()["lastInput"].is_null());
+        assert_eq!(submit().unwrap_err().code, "duplicate_submission");
+    }
+
+    #[test]
     fn rejects_replays_queued_calls_and_reused_slots() {
         let client = Arc::new(GshClient::new(ClientConfig::default()));
         let mut worker = client.start_worker(1).unwrap();
-        let first = worker.proposal(None);
-        let queued = worker.proposal(None);
+        let first = worker.proposal();
+        let queued = worker.proposal();
         let call = |s: Option<&WorkerSubmission>| {
             client
-                .call_with_worker("screen", json!({"key":"enter"}), &AtomicBool::new(false), s)
+                .call_with_worker("screen", json!({"op":"key","key":"Enter"}), &AtomicBool::new(false), s)
                 .unwrap_err()
                 .code
         };
@@ -473,7 +491,7 @@ mod tests {
         assert_eq!(status["owner"], 4);
         worker.handover(1).unwrap();
         assert_eq!(call(Some(&queued)), "stale_owner");
-        assert_eq!(call(Some(&worker.proposal(None))), "connect_first");
+        assert_eq!(call(Some(&worker.proposal())), "connect_first");
         drop(worker);
         assert_eq!(call(None), "connect_first");
         let _next = client.start_worker(1).unwrap();

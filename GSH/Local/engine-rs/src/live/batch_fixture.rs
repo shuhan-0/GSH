@@ -39,7 +39,8 @@ impl TurnSink for Fixture<'_> {
     ) -> Result<ToolFeedback, String> {
         let mut args = Value::Object(args);
         println!("proposal {tool} {args}");
-        if (tool == "vision" && args["action"] == "view") || (tool == "screen" && args == json!({}))
+        if (tool == "vision" && args["action"] == "view")
+            || (tool == "screen" && !sends_input(tool, args.as_object().unwrap()) && args.get("actions").is_none())
         {
             self.reads += 1;
             assert!(
@@ -64,7 +65,10 @@ impl TurnSink for Fixture<'_> {
             self.cancel.store(true, Ordering::Release);
             return Err("test ended before additional input".into());
         }
-        if tool == "gsh" && args.get("actions").is_some() && args.get("op").is_none() {
+        // Let the model see real validation errors and correct its own call.
+        // Keep the exact action assertion below for anything executable.
+        if tools(false, true, true).iter().any(|def| def["name"] == tool
+            && gsh_core::mcp::validate_schema(&args, &def["inputSchema"], "arguments").is_err()) {
             let out = execute_worker_tool_call(
                 &self.client,
                 &tools(false, true, true),
@@ -128,7 +132,7 @@ impl TurnSink for Fixture<'_> {
 }
 
 #[test]
-#[ignore = "requires Gemma 4 E2B, protocol 3 decoder and WindowsFixture"]
+#[ignore = "requires Gemma 4, protocol 3 decoder and WindowsFixture"]
 fn real_visual_batch_takeover() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../build")
@@ -137,8 +141,10 @@ fn real_visual_batch_takeover() {
     let exe = env::var_os("GSH_TEST_LIVE")
         .map(PathBuf::from)
         .unwrap_or_else(|| dir.join("llama-b13368/gsh-live.exe"));
-    let engine = LiveModel::spawn(&exe, "gemma4", &dir.join("models"), None).unwrap();
+    let mut engine = real_test_model(&exe, &dir);
     assert!(engine.capabilities.twin_protocol >= 3);
+    // This fixture exercises the legacy in-batch listener explicitly.
+    engine.capabilities.twin_protocol = 3;
     engine.set_tool_defs(&tools(false, true, true));
     engine.prime(true, true, HELP_WORKER).unwrap();
     let mut results = Vec::new();

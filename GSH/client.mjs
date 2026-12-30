@@ -54,26 +54,14 @@ async function dispatch(c,step,signal,captureEpoch){
 
 export async function perform(c,tool,args,signal){
   const frame=c.binding.raw()
-  if(args.imageID&&(c.needsView||args.imageID!==frame?.imageID))throw Error('stale_image')
   if(tool==='screen'){
-    const steps=screenSteps(args,c.needsView?null:frame)
+    const steps=screenSteps(args,frame)
     if(!steps.length)return {ok:true}
     c.needsView=true
-    if(args.imageID){
-      const first=steps[0]
-      if(first.imageID)first.strict=true
-      else{
-        // Motion cannot take imageID. Validate before down, without locking
-        // the frame during the drag (which itself causes a repaint).
-        const status=await c.read({op:'status'},signal)
-        if(!status.active||!frame.version||status.vision?.version!==frame.version||
-           !Number.isInteger(frame.captureEpoch)||status.captureEpoch!==frame.captureEpoch)throw Error('stale_image')
-      }
-    }
     let done=0,last
     try{
       for(const step of steps){
-        last=await dispatch(c,step,signal,frame.captureEpoch)
+        last=await dispatch(c,step,signal,frame?.captureEpoch)
         done++
       }
       return {...last,done}

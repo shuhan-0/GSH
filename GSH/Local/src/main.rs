@@ -68,7 +68,7 @@ fn available_models(v: &View) -> Vec<String> {
                 .collect::<Vec<_>>()
         })
         .filter(|list| !list.is_empty())
-        .unwrap_or_else(|| vec!["gemma4".to_owned()])
+        .unwrap_or_else(|| gsh_local_engine::live::PROFILE_KEYS.iter().map(|k| k.to_string()).collect())
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -212,14 +212,12 @@ impl Window {
     unsafe fn sync_edit_hint(&self) {
         let next = if self.view.recording {
             "正在录音，再点麦克风或按 Enter 发送…"
+        } else if self.view.accepts_updates() {
+            "输入内容并按 Enter 实时插话…"
+        } else if self.view.can_stop() {
+            "可以先写下一条消息…"
         } else if !self.view.control {
             "输入消息…"
-        } else if self.view.running() {
-            if self.view.live {
-                "输入内容并按 Enter 实时插话…"
-            } else {
-                "可以先写下一条消息…"
-            }
         } else {
             "发消息，或让我帮你操作电脑…"
         };
@@ -245,7 +243,7 @@ impl Window {
             DeleteObject(old);
         }
         self.selecting = None;
-        self.view.selection = None;
+        self.view.invalidate_layout();
         self.edit_rect = Rect::default();
         self.layout();
     }
@@ -325,7 +323,9 @@ impl Window {
             match e {
                 Event::State(msg) => {
                     if msg["error"].is_string() {
+                        KillTimer(self.hwnd, NOTICE);
                         self.submitted = None;
+                        self.view.steering = false;
                     }
                     if self.view.patch(msg)
                         && self.submitted.take().as_deref() == Some(self.text().as_str())
@@ -333,10 +333,11 @@ impl Window {
                         SetWindowTextW(self.edit, w!(""));
                     }
                 }
-                Event::Exit(e) => {
-                    self.view.state["phase"] = json!("offline");
-                    self.view.error = e;
-                    self.view.waiting = false;
+                Event::Steered(text) => {
+                    self.view.steering = false;
+                    if self.text() == text {
+                        SetWindowTextW(self.edit, w!(""));
+                    }
                 }
                 Event::Image(number, image) => {
                     if self.view.preview.as_ref().map(|p| p.0) == Some(number) {
@@ -373,6 +374,14 @@ impl Window {
         }
     }
 
+    fn stop_task(&mut self) {
+        if self.view.state["voiceStatus"].is_string() {
+            self.submitted = None;
+            self.view.waiting = false;
+        }
+        self.send(json!({"type":"stop","id":self.view.state["id"]}));
+    }
+
     unsafe fn stop_recording(&mut self, send_audio: bool) {
         let Some(rec) = self.recorder.take() else {
             return;
@@ -385,45 +394,22 @@ impl Window {
         let stream_id = self.view.state["id"].clone();
         let rec_err = rec.take_error();
         let pcm = rec.finish();
-        if let Some(err) = rec_err {
+        let rejected = if let Some(err) = rec_err.as_deref() {
+            Some(err)
+        } else if !send_audio {
+            Some("已取消录音")
+        } else if !self.view.can_mic() {
+            Some("当前状态无法发送语音，请稍后重试")
+        } else if pcm.len() < (mic::SAMPLE_RATE as usize) / 2 {
+            Some("录音过短，请多说几个字再发送")
+        } else {
+            None
+        };
+        if let Some(reason) = rejected {
             if stream_enabled {
-                self.send(json!({
-                    "type": "voice_lab_stream_cancel",
-                    "id": stream_id
-                }));
+                self.send(json!({"type":"voice_lab_stream_cancel","id":stream_id}));
             }
-            self.notice(&err);
-            return;
-        }
-        if !send_audio {
-            if stream_enabled {
-                self.send(json!({
-                    "type": "voice_lab_stream_cancel",
-                    "id": stream_id
-                }));
-            }
-            self.notice("已取消录音");
-            return;
-        }
-        if !self.view.can_mic() {
-            if stream_enabled {
-                self.send(json!({
-                    "type": "voice_lab_stream_cancel",
-                    "id": stream_id
-                }));
-            }
-            self.notice("当前状态无法发送语音，请稍后重试");
-            return;
-        }
-        // Minimum ~250 ms at 16 kHz mono 16-bit PCM (8,000 bytes).
-        if pcm.len() < (mic::SAMPLE_RATE as usize) / 2 {
-            if stream_enabled {
-                self.send(json!({
-                    "type": "voice_lab_stream_cancel",
-                    "id": stream_id
-                }));
-            }
-            self.notice("录音过短，请多说几个字再发送");
+            self.notice(reason);
             return;
         }
         let id = self.view.state["id"].clone();
@@ -494,24 +480,28 @@ impl Window {
                             self.send(json!({"type":"listening","id":id,"active":true}));
                             SetTimer(self.hwnd, MIC_TIMER, 80, None);
                         }
-                        Err(msg) => self.notice(&msg),
+                        Err(msg) => {
+                            if voice_lab_stream_configured() {
+                                self.send(json!({"type":"voice_lab_stream_cancel","id":id}));
+                            }
+                            self.notice(&msg);
+                        }
                     }
                 }
             }
             ClearAnnotations => {
                 self.send(json!({"type":"clear_annotations","id":id}));
             }
+            Submit if self.recorder.is_some() => self.stop_recording(true),
             Submit if self.view.can_steer() => {
                 let text = self.text();
                 if !text.trim().is_empty() {
                     self.view.error.clear();
+                    self.view.steering = true;
                     self.send(json!({"type":"steer","id":id,"text":text}));
-                    SetWindowTextW(self.edit, w!(""));
                 }
             }
-            Submit if self.view.running() => {
-                self.send(json!({"type":"stop","id":id}));
-            }
+            Submit if self.view.can_stop() => self.stop_task(),
             Submit if self.view.can_send() => {
                 let text = self.text();
                 if !text.trim().is_empty() {
@@ -548,7 +538,7 @@ impl Window {
                 }
             }
             Copy(i) => {
-                let text = self.view.turns[i]["finalReply"].as_str().unwrap_or("");
+                let text = self.view.turns.get(i).and_then(|t| t["finalReply"].as_str()).unwrap_or("");
                 self.notice(if text.is_empty() {
                     "本轮还没有最终回复"
                 } else if clipboard(self.hwnd, text) {
@@ -603,19 +593,20 @@ impl Window {
         if stats {
             info(&format!("{}   ·   {}", model_name(&v.model), v.status()));
             let runtime = &v.state["runtime"];
-            let slots = v.state["capabilities"]["slots"].as_u64().unwrap_or(4);
-            info(&format!(
-                "{}   /   {} 槽位 KV",
-                runtime["engine"].as_str().unwrap_or("llama.cpp live-v3"),
-                slots
-            ));
+            let caps = &v.state["capabilities"];
+            if let Some(slots) = caps["slots"].as_u64() {
+                info(&format!("{}   /   {slots} 槽位 KV",
+                    runtime["engine"].as_str().unwrap_or("llama.cpp live-v3")));
+            }
             if v.state["warmMs"].is_number() {
                 info(&format!("预热用时     {}", seconds(&v.state["warmMs"])));
             }
-            let audio_mode = if v.state["capabilities"]["audio"] == true
-                || (!v.state["capabilities"].is_object() && v.model == "gemma4")
-            {
+            let audio_mode = if env_flag("GSH_VOICE_LAB") {
+                "语音实验链路"
+            } else if caps["audio"] == true {
                 "原生多模态语音"
+            } else if !caps.is_object() {
+                "等待模型加载"
             } else {
                 "本机语音识别"
             };
@@ -631,11 +622,20 @@ impl Window {
             };
             info(&format!("语音通道     {audio_mode}"));
             info(&stream_desc);
-            if v.hive {
-                let after = gsh_local_engine::live::escalation_after();
-                info(&format!("多步蜂后     超过 {after} 次操作时接管"));
+            if v.hive && !v.control {
+                info("蜂群协作     仅对话模式下暂停");
+            } else if v.hive && caps["slots"].as_u64().is_some_and(|n| n < 4) {
+                info("蜂群协作     当前运行时槽位不足");
+            } else if v.hive {
+                info("蜂群协作     电脑任务均由蜂后接管");
+                info(match caps["twinsEnabled"].as_bool() {
+                    Some(true) if caps["twinProtocol"].as_u64().unwrap_or(0) >= 4 => "工蜂推理     新画面验证",
+                    Some(true) => "工蜂推理     旧版双子工蜂",
+                    Some(false) => "工蜂推理     单工蜂",
+                    None => "工蜂推理     等待模型加载",
+                });
             } else {
-                info("多步蜂后     已关闭");
+                info("蜂群协作     已关闭");
             }
             info(&format!(
                 "操作动画     {}",
@@ -654,7 +654,9 @@ impl Window {
                     }
                 }
                 if t["escalated"] == true {
-                    info("协作模式     思考蜂后 + 快工蜂");
+                    let delegated = t["delegations"].as_u64().unwrap_or(0);
+                    let workers = t["workerGshCalls"].as_u64().unwrap_or(0);
+                    info(&format!("本轮蜂群     委派 {delegated} 次，工蜂调用工具 {workers} 次"));
                 }
                 if let Some(pruned) = t["prunedImages"].as_u64().filter(|&n| n > 0) {
                     let freed = t["prunedTokens"].as_u64().unwrap_or(0);
@@ -668,13 +670,8 @@ impl Window {
                     }
                 }
                 if let Some(n) = t["requests"].as_u64() {
-                    let steps = t["flow"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|p| p["label"].is_string())
-                        .count();
-                    info(&format!("本轮解码 {n} 段    ·    GSH 操作 {steps} 次"));
+                    let steps = t["toolCalls"].as_u64().unwrap_or(0);
+                    info(&format!("本轮解码 {n} 段    ·    GSH 调用 {steps} 次"));
                 }
             }
             line();
@@ -688,7 +685,7 @@ impl Window {
             line();
         }
         item(20, "快速模式", v.fast, v.adjustable());
-        item(21, "多步蜂后接管", v.hive, v.idle());
+        item(21, "蜂群协作", v.hive, v.idle());
         item(22, "实时感知（流式预填充）", v.stream, v.idle());
         item(25, "操作动画与屏幕卡片", v.animations, v.idle());
         item(23, "电脑操作", v.control, v.adjustable());
@@ -772,10 +769,7 @@ impl Window {
                 self.stop_recording(false);
                 self.layout();
             }
-            VK_ESCAPE if self.view.running() => {
-                let id = self.view.state["id"].clone();
-                self.send(json!({"type":"stop","id":id}));
-            }
+            VK_ESCAPE if self.view.can_stop() => self.stop_task(),
             VK_ESCAPE if self.view.clear_selection() => {
                 SetFocus(self.edit);
                 self.redraw();

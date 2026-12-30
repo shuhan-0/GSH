@@ -1,6 +1,6 @@
 # GSH · 图形 Shell
 
-GSH 让模型观察指定窗口、发送键鼠操作并读取结果。本地 MCP 可独立于 DSH 运行。两个平台都提供 `vision`、`screen` 和 `gsh`，Windows 还提供第四个工具 `annotate`。macOS 使用 ScreenCaptureKit 和 Metal，Windows 使用纯 Rust 原生程序（Windows Graphics Capture、D3D11、UI Automation）。
+GSH 让模型观察指定窗口、发送键鼠操作并读取结果。本地 MCP 可独立于 DSH 运行。两个平台都提供 `vision`、`screen` 和 `control`，Windows 还提供第四个工具 `annotate`。macOS 使用 ScreenCaptureKit 和 Metal，Windows 使用纯 Rust 原生程序（Windows Graphics Capture、D3D11、UI Automation）。
 
 开发者可参阅 [GSH 架构原则与设计决策](GSH/Docs/Architecture.zh-CN.md)，了解当前实现、目标设计和待验证的问题。
 
@@ -12,12 +12,12 @@ GSH 让模型观察指定窗口、发送键鼠操作并读取结果。本地 MCP
 
 | 我想让模型做什么 | 入口 |
 | --- | --- |
-| 列出窗口、连接目标或临时浏览器、看图、读取控件与紧凑上下文 | `vision`（`windows`、`connect`、`browser`、`view`、`elements`、`context`、`wait`、`recall`、`disconnect`） |
-| 按截图像素点击、拖动、输入、按键或滚动 | `screen`（`{}` 看图，`x,y` 为截图像素，`dy > 0` 向下滚动，`text`/`replace`/`key`/`toX,toY`） |
-| 按控件引用或唯一名称操作、批量执行与读取表格 | `gsh`（`press`、`set`、`check`、`reveal`、`center`、`wait`、`read`、`run`） |
+| 列出窗口、连接目标或临时浏览器、看图、读取控件与紧凑上下文 | `vision`（`windows`、`connect`、`browser`、`view`、`elements`、`read`、`context`、`wait`、`recall`、`disconnect`） |
+| 按当前图 0–1000 千分坐标点击、拖动、输入、按键或滚动 | `screen`，例如 `{"op":"click","x":320,"y":240}`、`{"op":"scroll","dy":400}` |
+| 按控件引用或名称操作 | `control`，例如 `{"op":"set","name":"Query","text":"Oslo"}`、`{"op":"press","name":"Search"}` |
 | 在 Windows 目标窗口上标注位置或显示提示卡 | `annotate`（`marks` 绘制，`clear:true` 清除） |
 
-普通 MCP 客户端可以用 `feedback:"context"` 获取精简控件，用 `until` 在本机等到多个条件之一成立。完整观察暂存在当前连接（保留最近 64 个快照），需要时用 `vision recall` 取回。可通过 MCP 初始化返回的 `serverInfo.version` 核对实际版本。
+`screen` 和 `control` 接受单个操作或 `{"actions":[... ]}`，列表内沿用完全相同的操作格式。操作返回派发信息和当前画面，模型据此判断结果。`vision` 的 `read` 可读取文本或表格。通过 `vision` 可以用 `feedback:"context"` 获取精简控件，用 `until` 在本机等到多个条件之一成立。完整观察暂存在当前连接（保留最近 64 个快照），需要时用 `vision recall` 取回。可通过 MCP 初始化返回的 `serverInfo.version` 核对实际版本。
 
 操作窗口会把窗口内容交给当前模型。Windows 默认关闭系统音频，只有用户以 `--allow-audio` 启动 MCP 后，模型才可请求采集整个系统的播放声音，包括其他应用。用完调用 `vision {"action":"disconnect"}`。`screen.actions` 省略 `via` 时由 Core 选路。支持系统输入的普通单窗处于前台时会使用真实键鼠，后台采用定向窗口事件。需要固定后台路径可指定 `via:"window"`。临时浏览器有网页通道时默认使用 `page`，隔离模式仍要求目标留在后台。
 

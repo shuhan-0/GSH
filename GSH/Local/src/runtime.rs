@@ -52,8 +52,7 @@ impl Picture {
 pub enum Event {
     State(Value),
     Image(usize, Option<Picture>),
-    #[allow(dead_code)]
-    Exit(String),
+    Steered(String),
 }
 
 pub struct Runtime {
@@ -115,7 +114,11 @@ impl Runtime {
                         Ok(())
                     }
                     "send" => app.send(&msg),
-                    "steer" => app.steer(&msg),
+                    // A task may finish between Enter and the engine receiving the update.
+                    // Only acknowledge an accepted update so rejected drafts stay editable.
+                    "steer" => app.steer(&msg).map(|()| {
+                        post_img(Event::Steered(msg["text"].as_str().unwrap_or_default().to_owned()));
+                    }),
                     "voice" => {
                         app.handle_voice(msg);
                         Ok(())
@@ -191,7 +194,9 @@ impl Runtime {
     }
 
     pub fn send(&self, msg: Value) {
-        let _ = self.input.send(msg);
+        if self.input.send(msg).is_err() {
+            self.assistant.emit_error("本地服务连接已断开，请重新打开应用。");
+        }
     }
 
     pub fn input_sender(&self) -> Sender<Value> {

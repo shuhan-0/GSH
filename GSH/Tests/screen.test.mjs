@@ -5,11 +5,11 @@ import {perform} from '../client.mjs'
 const frame={imageID:'image',captureEpoch:3,imageSize:[100,50],pixels:[10,5,200,100],size:[400,200]}
 const signal=new AbortController().signal
 
-test('click and wheel use Swift image mapping, motion uses cropped pixel centers',()=>{
-  assert.deepEqual(screenSteps({x:0,y:0,dy:60},frame),[{op:'scroll',imageID:'image',x:0,y:0,delta:-60}])
-  assert.deepEqual(screenSteps({x:0,y:0,toX:99,toY:49},frame)[0].steps,[
-    {op:'down',x:11/400,y:6/200},{op:'move',x:209/400,y:104/200,ms:420},{op:'up'}])
-  assert.throws(()=>screenSteps({x:100,y:0},frame),/outside/)
+test('click, wheel and motion use the same 0..1000 crop',()=>{
+  assert.deepEqual(screenSteps({x:0,y:0,dy:60},frame),[{op:'scroll',x:10/400,y:5/200,delta:-60}])
+  assert.deepEqual(screenSteps({x:0,y:0,toX:1000,toY:1000},frame)[0].steps,[
+    {op:'down',x:10/400,y:5/200},{op:'move',x:209.5/400,y:104.5/200,ms:420},{op:'up'}])
+  assert.throws(()=>screenSteps({x:1001,y:0},frame),/outside/)
   assert.throws(()=>screenSteps({x:0,y:0,toX:3},frame),/point_required/)
   assert.throws(()=>screenSteps({x:1,y:2,key:'enter\nclick 1 2'},frame),/invalid_key/)
   assert.deepEqual(screenSteps({}),[])
@@ -25,11 +25,11 @@ test('replacement stays literal and a failed dispatch stops the sequence',async(
   assert.equal(r.done,2)
   assert.equal(r.partial.actionID,calls[2].action_id)
   assert.deepEqual(calls.map(q=>q.op),['click','key','type'])
-  assert.equal(calls[0].imageID,'image')
+  assert.equal(calls[0].imageID,undefined)
   assert.equal(calls[1].key,'cmd+a')
   assert.equal(calls[2].text,text)
   assert.ok(calls.every(q=>q.captureEpoch===3))
-  await assert.rejects(perform(c,'screen',{x:1,y:2},signal),/refresh_view_first/)
+  assert.equal((await perform(c,'screen',{x:1,y:2},signal)).done,1)
 })
 test('batch resolves each fresh ref and refuses a nonunique or incomplete tree',async()=>{
   const items=[{role:'AXTextField',name:'Query',ref:'a'},{role:'AXButton',name:'Search',ref:'b'}]
@@ -48,26 +48,12 @@ test('batch resolves each fresh ref and refuses a nonunique or incomplete tree',
   assert.equal((await perform(c,'gsh',{op:'press',name:'Search'},signal)).error,'incomplete_ax')
   assert.deepEqual(sent,['a','b'])
 })
-test('explicit image guards click and scroll natively and preflights drag',async()=>{
+test('a repaint does not veto click, scroll or drag',async()=>{
   const calls=[]
-  const c={binding:{raw:()=>({...frame,version:'current'})},async read(q){
-    calls.push(q)
-    if(q.op==='status')return {active:true,vision:{version:c.version},captureEpoch:3}
-    return {result:'dispatched'}
-  }}
-  function act(args){
-    c.needsView=false
-    return perform(c,'screen',{imageID:'image',...args},signal)
+  const c={binding:{raw:()=>frame},async read(q){calls.push(q);return {result:'dispatched'}}}
+  for(const args of [{x:850,y:920},{dy:60},{x:0,y:0,toX:900,toY:800}]){
+    await perform(c,'screen',args,signal)
   }
-  await act({x:1,y:2})
-  await act({dy:10})
-  assert.ok(calls.length===2&&calls.every(q=>q.strict===true))
-  const drag={x:1,y:2,toX:3,toY:4}
-  await assert.rejects(act(drag),/stale_image/)
-  c.version='old'
-  await assert.rejects(act(drag),/stale_image/)
-  c.version='current'
-  await act(drag)
-  assert.deepEqual(calls.slice(2).map(q=>q.op),['status','status','status','flow'])
-  assert.equal(calls.at(-1).revision,undefined)
+  assert.deepEqual(calls.map(q=>q.op),['click','scroll','flow'])
+  assert.ok(calls.every(q=>q.imageID===undefined && q.strict===undefined))
 })

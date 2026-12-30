@@ -22,6 +22,7 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RPC_TIMEOUT: Duration = Duration::from_secs(18);
 
 pub fn helper_path(explicit_home: Option<&Path>) -> PathBuf {
     let helper = if cfg!(target_os = "macos") {
@@ -112,7 +113,11 @@ pub fn catalog(
                 }
                 thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => return Err(CoreError::new("catalog_unavailable")),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CoreError::new("catalog_unavailable"));
+            }
         }
     };
     let out = reader.join().unwrap_or_default();
@@ -289,11 +294,94 @@ pub struct NativeChannel {
     closed: Arc<AtomicBool>,
     #[cfg(not(target_os="macos"))]
     pending: Arc<Mutex<HashMap<u64, PendingNative>>>,
-    stdin: Mutex<Option<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Mutex<Option<Child>>,
 }
 
 impl NativeChannel {
+    fn stopped(cancel: &AtomicBool, stops: &[&AtomicBool]) -> bool {
+        cancel.load(Ordering::Acquire)
+            || stops.iter().any(|stop| stop.load(Ordering::Acquire))
+    }
+
+    #[cfg(not(target_os="macos"))]
+    fn write_request(
+        &self,
+        line: &[u8],
+        cancel: &AtomicBool,
+        stops: &[&AtomicBool],
+        deadline: Instant,
+    ) -> Result<(), CoreError> {
+        // The pipe itself is the exclusive write slot. Never queue behind a
+        // blocking write on an uninterruptible second mutex.
+        let data = line.to_vec();
+        let pipe = loop {
+            let mut slot = self.stdin.lock().unwrap();
+            if self.is_closed() {
+                return Err(CoreError::new("source_unavailable"));
+            }
+            if Self::stopped(cancel, stops) {
+                return Err(CoreError::new("aborted"));
+            }
+            if Instant::now() >= deadline {
+                // This request has not written anything. Leave the active
+                // writer and the connection intact.
+                return Err(CoreError::new("timeout"));
+            }
+            if let Some(pipe) = slot.take() {
+                break pipe;
+            }
+            drop(slot);
+            thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(5)));
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let stdin = Arc::clone(&self.stdin);
+        let closed = Arc::clone(&self.closed);
+        thread::spawn(move || {
+            let mut pipe = pipe;
+            let result = pipe.write_all(&data).and_then(|_| pipe.flush());
+            // Return the pipe before publishing the result. If the caller
+            // stops while the write is completing, dropping `rx` must not
+            // drop a successfully queued `ChildStdin` and strand the next
+            // request without a transport.
+            if result.is_ok() {
+                let mut slot = stdin.lock().unwrap();
+                if !closed.load(Ordering::Acquire) {
+                    *slot = Some(pipe);
+                }
+            }
+            let _ = tx.send(result);
+        });
+        loop {
+            if let Ok(result) = rx.try_recv() {
+                if self.is_closed() {
+                    return Err(CoreError::new("source_unavailable"));
+                }
+                return result.map_err(|_| CoreError::new("source_unavailable"));
+            }
+            if Self::stopped(cancel, stops) {
+                return Err(CoreError::new("aborted"));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.close();
+                return Err(CoreError::new("timeout"));
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(20))) {
+                Ok(result) => {
+                    if self.is_closed() {
+                        return Err(CoreError::new("source_unavailable"));
+                    }
+                    return result.map_err(|_| CoreError::new("source_unavailable"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(CoreError::new("source_unavailable"));
+                }
+            }
+        }
+    }
+
     pub fn launch(
         helper: &Path,
         token: &str,
@@ -343,14 +431,16 @@ impl NativeChannel {
 
         let mut child = cmd.spawn().map_err(|_| CoreError::new("helper_unavailable"))?;
         crate::job::assign_opt(job, &child);
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| CoreError::new("helper_unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| CoreError::new("helper_unavailable"))?;
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CoreError::new("helper_unavailable"));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CoreError::new("helper_unavailable"));
+        };
 
         if stdin
             .write_all(format!("{token}\n").as_bytes())
@@ -520,7 +610,7 @@ impl NativeChannel {
             closed,
             #[cfg(not(target_os="macos"))]
             pending,
-            stdin: Mutex::new(Some(stdin)),
+            stdin: Arc::new(Mutex::new(Some(stdin))),
             child: Mutex::new(Some(child)),
         }))
     }
@@ -530,19 +620,33 @@ impl NativeChannel {
     }
 
     #[cfg(target_os="macos")]
-    pub fn call(&self, mut params: Value, cancel: &AtomicBool) -> Result<NativeReply, CoreError> {
+    pub fn call(&self, params: Value, cancel: &AtomicBool) -> Result<NativeReply, CoreError> {
+        self.call_with_stops(params, cancel, &[])
+    }
+
+    #[cfg(target_os="macos")]
+    pub fn call_with_stops(
+        &self,
+        mut params: Value,
+        cancel: &AtomicBool,
+        stops: &[&AtomicBool],
+    ) -> Result<NativeReply, CoreError> {
+        self.call_with_stops_timeout(params, cancel, stops, RPC_TIMEOUT)
+    }
+
+    #[cfg(target_os="macos")]
+    pub fn call_with_stops_timeout(
+        &self,
+        mut params: Value,
+        cancel: &AtomicBool,
+        stops: &[&AtomicBool],
+        timeout: Duration,
+    ) -> Result<NativeReply, CoreError> {
         use std::os::unix::net::UnixStream;
-        if cancel.load(Ordering::Relaxed) { return Err(CoreError::new("aborted")); }
+        if Self::stopped(cancel, stops) { return Err(CoreError::new("aborted")); }
         if self.is_closed() { return Err(CoreError::new("source_unavailable")); }
         let image = params["op"] == "image";
         let status = params["op"] == "status";
-        if let Some(expected) = params.get("expectedVersion") {
-            let frame = self.frame.lock().unwrap();
-            if frame.0 == 0 || expected.as_u64() != Some(frame.0) {
-                return Err(CoreError::new("stale_image"));
-            }
-            params["expectedVersion"] = json!(frame.1);
-        }
         // Swift uses an opaque UUID for the current content, including when
         // the geometry changes without a new revision. Never coerce it to 0.
         let requested = if image {
@@ -560,14 +664,17 @@ impl NativeChannel {
         let mut socket = UnixStream::connect(&self.socket).map_err(unavailable)?;
         socket.set_write_timeout(Some(Duration::from_secs(4))).map_err(unavailable)?;
         socket.set_read_timeout(Some(Duration::from_millis(50))).map_err(unavailable)?;
-        if cancel.load(Ordering::Relaxed) { return Err(CoreError::new("aborted")); }
+        if Self::stopped(cancel, stops) { return Err(CoreError::new("aborted")); }
         socket.write_all(&line).map_err(unavailable)?;
-        let deadline = Instant::now() + Duration::from_secs(18);
+        let deadline = Instant::now() + timeout;
         let mut data = Vec::new();
         let mut buf = [0u8; 16384];
         loop {
-            if cancel.load(Ordering::Relaxed) { return Err(CoreError::new("aborted")); }
-            if Instant::now() >= deadline { return Err(CoreError::new("timeout")); }
+            if Self::stopped(cancel, stops) { return Err(CoreError::new("aborted")); }
+            if Instant::now() >= deadline {
+                self.close();
+                return Err(CoreError::new("timeout"));
+            }
             match socket.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => data.extend_from_slice(&buf[..n]),
@@ -605,7 +712,28 @@ impl NativeChannel {
 
     #[cfg(not(target_os="macos"))]
     pub fn call(&self, params: Value, cancel: &AtomicBool) -> Result<NativeReply, CoreError> {
-        if cancel.load(Ordering::Relaxed) {
+        self.call_with_stops(params, cancel, &[])
+    }
+
+    #[cfg(not(target_os="macos"))]
+    pub fn call_with_stops(
+        &self,
+        params: Value,
+        cancel: &AtomicBool,
+        stops: &[&AtomicBool],
+    ) -> Result<NativeReply, CoreError> {
+        self.call_with_stops_timeout(params, cancel, stops, RPC_TIMEOUT)
+    }
+
+    #[cfg(not(target_os="macos"))]
+    pub fn call_with_stops_timeout(
+        &self,
+        params: Value,
+        cancel: &AtomicBool,
+        stops: &[&AtomicBool],
+        timeout: Duration,
+    ) -> Result<NativeReply, CoreError> {
+        if Self::stopped(cancel, stops) {
             return Err(CoreError::new("aborted"));
         }
         if self.is_closed() {
@@ -621,29 +749,26 @@ impl NativeChannel {
                 expect_image,
             },
         );
-        let line = serde_json::to_string(&json!({ "id": id, "params": params }))
-            .map_err(|_| CoreError::new("invalid_json"))?;
-        let write_ok = {
-            let mut guard = self.stdin.lock().unwrap();
-            if cancel.load(Ordering::Relaxed) {
-                drop(guard);
+        let line = match serde_json::to_string(&json!({ "id": id, "params": params })) {
+            Ok(line) => line,
+            Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
-                return Err(CoreError::new("aborted"));
-            }
-            match guard.as_mut() {
-                Some(pipe) => pipe
-                    .write_all(line.as_bytes())
-                    .and_then(|_| pipe.write_all(b"\n"))
-                    .and_then(|_| pipe.flush()),
-                None => Err(std::io::Error::other("source_unavailable")),
+                return Err(CoreError::new("invalid_json"));
             }
         };
-        if write_ok.is_err() {
+        let write_deadline = Instant::now() + timeout;
+        if let Err(error) = self.write_request(
+            format!("{line}\n").as_bytes(),
+            cancel,
+            stops,
+            write_deadline,
+        ) {
             self.pending.lock().unwrap().remove(&id);
-            return Err(CoreError::new("source_unavailable"));
+            return Err(error);
         }
+        let deadline = write_deadline;
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if Self::stopped(cancel, stops) {
                 // A completed reply wins over cancellation while waiting for the pipe.
                 if let Ok(reply) = rx.try_recv() { return reply; }
                 self.pending.lock().unwrap().remove(&id);
@@ -652,6 +777,11 @@ impl NativeChannel {
             if self.closed.load(Ordering::SeqCst) {
                 self.pending.lock().unwrap().remove(&id);
                 return Err(CoreError::new("source_unavailable"));
+            }
+            if Instant::now() >= deadline {
+                self.pending.lock().unwrap().remove(&id);
+                self.close();
+                return Err(CoreError::new("timeout"));
             }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(res) => return res,
@@ -893,35 +1023,6 @@ impl TailState {
         })
     }
 
-    /// WGC may have captured more changes since the observation, even
-    /// without live notifications.
-    pub(crate) fn points_current(
-        &self, channel: &NativeChannel, session: &str, points: &[[f64; 2]], cancel: &AtomicBool,
-    ) -> Result<u64, CoreError> {
-        let (Some(frame), Some(since)) = (self.raw.as_ref(), self.cursor) else {
-            return Err(CoreError::new("stale_image"));
-        };
-        let state = channel.call(json!({"op":"status","session":session}), cancel)?.json;
-        if state["captureEpoch"].as_u64() != Some(frame.capture_epoch)
-            || state["suspended"] == true {
-            return Err(CoreError::new("stale_image"));
-        }
-        const STALE: &str = "stale_image";
-        let version = state["vision"]["version"].as_u64().ok_or_else(|| CoreError::new(STALE))?;
-        if Some(version) == self.last_version {
-            return Ok(version);
-        }
-        let batch = channel.call(json!({"op":"events","session":session,"since":since}), cancel)?.json;
-        // Check a small neighbourhood in screenshot pixels, not just a
-        // background-coloured pixel inside a button. No image readback.
-        let rx = 12.0 * frame.pixels[2] / f64::from(frame.image_size[0].max(1));
-        let ry = 12.0 * frame.pixels[3] / f64::from(frame.image_size[1].max(1));
-        points.iter().all(|[x, y]| {
-            let region = [x * frame.size[0] - rx, y * frame.size[1] - ry, 2.0 * rx, 2.0 * ry];
-            changes_outside(&batch, since, &state, frame, region)
-        }).then_some(version).ok_or_else(|| CoreError::new(STALE))
-    }
-
     pub fn status_json(&self) -> Value {
         json!({
             "live": self.live,
@@ -940,7 +1041,7 @@ impl TailState {
     }
 
     pub fn set_level(&mut self, value: u8) -> Result<(), CoreError> {
-        if value > 3 {
+        if !(1..=3).contains(&value) {
             return Err(CoreError::new("invalid_level"));
         }
         if self.level != value {
@@ -988,11 +1089,26 @@ impl TailState {
         refresh: bool,
         cancel: &AtomicBool,
     ) -> Result<SampleOutput, CoreError> {
+        self.sample_with_stops(channel, session, refresh, cancel, &[])
+    }
+
+    pub fn sample_with_stops(
+        &mut self,
+        channel: &NativeChannel,
+        session: &str,
+        refresh: bool,
+        cancel: &AtomicBool,
+        stops: &[&AtomicBool],
+    ) -> Result<SampleOutput, CoreError> {
         if !self.live {
             return Err(CoreError::new("binding_changed"));
         }
         self.checks += 1;
-        let st_reply = channel.call(json!({ "op": "status", "session": session }), cancel)?;
+        let st_reply = channel.call_with_stops(
+            json!({ "op": "status", "session": session }),
+            cancel,
+            stops,
+        )?;
         let state = &st_reply.json;
         if state["session"].as_str() == Some(session) && state["suspended"].as_bool() == Some(true)
         {
@@ -1036,9 +1152,10 @@ impl TailState {
             if let (Some(cur), Some(sseq), Some(raw_ref)) = (self.cursor, state_seq, self.raw.as_ref())
             {
                 if sseq > cur && sseq - cur <= 256 {
-                    if let Ok(batch) = channel.call(
+                    if let Ok(batch) = channel.call_with_stops(
                         json!({ "op": "events", "session": session, "since": cur }),
                         cancel,
+                        stops,
                     ) {
                         if outside_crop(&batch.json, cur, state, raw_ref) {
                             self.last_version = Some(version);
@@ -1071,7 +1188,7 @@ impl TailState {
         if let Some(r) = self.rect {
             req.insert("rect".into(), json!(r));
         }
-        let img = channel.call(Value::Object(req), cancel)?;
+        let img = channel.call_with_stops(Value::Object(req), cancel, stops)?;
         let fjson = &img.json;
         if fjson["session"].as_str() != Some(session)
             || fjson["version"].as_u64() != Some(version)
@@ -1083,9 +1200,10 @@ impl TailState {
 
         let mut overview = None;
         if overview_wanted {
-            if let Ok(wide) = channel.call(
+            if let Ok(wide) = channel.call_with_stops(
                 json!({ "op": "image", "session": session, "version": version, "maxEdge": 512, "delivery": "binary" }),
                 cancel,
+                stops,
             ) {
                 if wide.json["session"].as_str() == Some(session)
                     && wide.json["version"].as_u64() == Some(version)
@@ -1099,7 +1217,22 @@ impl TailState {
         let size = parse_f64_2(&fjson["size"]).unwrap_or([0.0, 0.0]);
         let pixels = parse_f64_4(&fjson["pixels"]).unwrap_or([0.0, 0.0, size[0], size[1]]);
         let image_size = parse_u32_2(&fjson["imageSize"]).unwrap_or([0, 0]);
-        let image_id = fjson["imageID"].as_str().unwrap_or("").to_string();
+        // A forced read after an input action can return the same PNG with a
+        // fresh backend UUID. Keep the observation identity stable when the
+        // pixels and geometry are identical; otherwise the model sees a
+        // change that exists only in metadata.
+        let image_id = self
+            .raw
+            .as_ref()
+            .filter(|prev| {
+                prev.capture_epoch == epoch
+                    && prev.size == size
+                    && prev.pixels == pixels
+                    && prev.image_size == image_size
+                    && prev.png == png
+            })
+            .map(|prev| prev.image_id.clone())
+            .unwrap_or_else(|| fjson["imageID"].as_str().unwrap_or("").to_string());
 
         if comparable {
             if let Some(prev) = self.raw.as_ref() {
@@ -1129,7 +1262,9 @@ impl TailState {
         let identical_to = self
             .raw
             .as_ref()
-            .filter(|prev| prev.capture_epoch == epoch && prev.png == png)
+            .filter(|prev| {
+                prev.capture_epoch == epoch && prev.png == png && prev.image_id != image_id
+            })
             .map(|prev| prev.image_id.clone());
 
         let captured = CapturedFrame {

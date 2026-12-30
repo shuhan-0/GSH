@@ -667,9 +667,6 @@ final class Session: ObservableObject {
     let source = destination
     let expectedFrame = routedFrame
     func validate() throws {
-      if let expected = q["expectedVersion"] as? String, dispatchAt == nil {
-        try ensure(expected == self.eye.current?.id, "stale_image")
-      }
       try ensure(
         self.token == key && self.revoke == epoch && self.m.running
           && CACurrentMediaTime() < deadline, "已撤销、超时或来源失效")
@@ -1099,9 +1096,6 @@ final class Session: ObservableObject {
             paired(writer), let target = inputTarget else { throw Problem("control_required") }
       guard let body = q["event"] as? Object, let id = q["action_id"] as? String,
             (1...96).contains(id.utf8.count), receipts[id] == nil else { throw Problem("invalid_action_id") }
-      if let expected = q["expectedVersion"] as? String {
-        try ensure(expected == eye.current?.id, "stale_image")
-      }
       let release = body["op"] as? String == "releaseAll"
       try ensure(!performing || release, "input_busy")
       if windowInput?.target != target {

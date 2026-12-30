@@ -1,12 +1,12 @@
 # GSH · AI 窗口工具
 
-GSH 通过本地 stdio MCP 提供三个跨平台窗口工具。`vision` 看窗口与读控件，`screen` 按截图像素点击、输入、滚动和拖动，`gsh` 按控件引用或唯一名称操作与批处理。Windows 另有 `annotate`，共四个工具。推理由你选择的模型完成。压缩包包含原生程序和共享库，使用时无需 DSH、Python、.NET、模型权重或额外 API 密钥。
+GSH 通过本地 stdio MCP 提供三个跨平台窗口工具。`vision` 看窗口与读控件，`screen` 按图像千分坐标点击、输入、滚动和拖动，`control` 按控件引用或唯一名称操作与批处理。Windows 另有 `annotate`，共四个工具。推理由你选择的模型完成。压缩包包含原生程序和共享库，使用时无需 DSH、Python、.NET、模型权重或额外 API 密钥。
 
 ## 让 AI 安装
 
 可以把以下要求连同本文件交给拥有本机权限的 AI。
 
-> 安装 GSH 作为当前客户端的本地 stdio MCP 服务。核对系统和架构，从官方发布页或本机构建选择对应的工具 ZIP，保留目录结构并解压到长期使用的位置。Windows 版直接用绝对路径启动解压目录下的 `gsh-mcp.exe`（无需 Node.js）。macOS 版直接运行解压目录中的 `gsh-mcp`，无需 Node.js。将服务名设为 `gsh`。已有同名服务时先核对原有配置，不要改动其他服务。确认 `tools/list` 包含 `vision`、`screen`、`gsh`（Windows 还含 `annotate`）。安装检查到此为止，无需操作任何窗口。
+> 安装 GSH 作为当前客户端的本地 stdio MCP 服务。核对系统和架构，从官方发布页或本机构建选择对应的工具 ZIP，保留目录结构并解压到长期使用的位置。Windows 版直接用绝对路径启动解压目录下的 `gsh-mcp.exe`（无需 Node.js）。macOS 版直接运行解压目录中的 `gsh-mcp`，无需 Node.js。将服务名设为 `gsh`。已有同名服务时先核对原有配置，不要改动其他服务。确认 `tools/list` 包含 `vision`、`screen`、`control`（Windows 还含 `annotate`）。安装检查到此为止，无需操作任何窗口。
 
 ## 选包并启动
 
@@ -19,7 +19,7 @@ GSH 通过本地 stdio MCP 提供三个跨平台窗口工具。`vision` 看窗�
 
 **输入方式**
 
-`screen.actions` 默认自动选路。支持系统事件的普通单窗处于前台时可能移动真实鼠标、发送系统键盘事件。需要定向投递时指定 `via:"window"`。临时浏览器支持 `page` 时默认使用网页通道。连接回执的 `inputRoutes` 给出可用路径，动作回执的 `via` 给出实际路径。
+`screen` 默认自动选路。支持系统事件的普通单窗处于前台时可能移动真实鼠标、发送系统键盘事件。需要定向投递时指定 `via:"window"`。临时浏览器支持 `page` 时默认使用网页通道。连接回执的 `inputRoutes` 给出可用路径，动作回执的 `via` 给出实际路径。
 
 **macOS**
 
@@ -49,12 +49,13 @@ Windows 上其他支持本地 stdio MCP 的客户端可参考下面的配置：
    - `vision {"action":"connect","window":12345,"feedback":"both"}` 连接已授权窗口。
    - Windows 上访问公开网站用 `vision {"action":"browser","url":"https://example.org/"}`，后续 `browser` 调用默认在同一后台标签继续导航，传 `fresh:true` 可新建临时配置。
    - 精简控件列表与本机等待见 [Context.md](Context.md)（`feedback:"context"`、`since`、`until`、`recall`）。
-2. **截图像素交互（`screen`）**：
-   - 坐标 `x, y` 与 `toX, toY` 始终使用**最近一张截图的 PNG 像素坐标**；滚动 `dy` **正数向下、负数向上**。
-   - `screen {}` 取最新截图；`screen {"x":320,"y":216,"replace":true,"text":"example","key":"enter"}` 点击输入框、全选替换并回车；`screen {"dy":400}` 向下滚动；`screen {"key":"back"}` 在临时浏览器返回上一页。
-3. **控件名与批处理（`gsh`）**：
-   - `gsh {"op":"press","name":"Search"}` 或传 `contains` 唯一子串 / `role` / `ref`。
-   - `gsh {"op":"run","steps":[...],"feedback":"context","until":[...]}` 一次执行多个控件步骤并本机等待结果。
+2. **截图坐标交互（`screen`）**：
+   - 坐标 `x, y` 与 `toX, toY` 按当前图的宽和高分别取 **0–1000**，中心为 (500,500)。滚动 `dy` **正数向下、负数向上**。
+   - `vision {"action":"view"}` 取图。`screen {"op":"click","x":320,"y":216}` 点击。`screen {"op":"scroll","dy":400}` 向下滚动。`screen {"op":"key","key":"BrowserBack"}` 在临时浏览器返回上一页。
+   - `screen {"actions":[{"op":"type","text":"example"},{"op":"key","key":"Enter"}]}` 向焦点处输入文字并按回车。
+3. **控件操作（`control`）**
+   - `control {"op":"press","name":"Search"}` 操作唯一同名控件。`control {"op":"set","name":"Query","text":"Oslo"}` 替换字段内容。
+   - 两个输入工具都可以用 `actions` 顺序执行同类操作。查看实际回执和操作后的截图。用 `vision {"action":"elements","query":"Search"}` 查找标签，用 `vision {"action":"read","mode":"rows"}` 读表格。
 4. **Windows 标注（`annotate`）** 可用 `{"marks":[{"type":"circle","x":320,"y":216}]}` 圈出截图位置，用 `{"clear":true}` 清除。
 5. **结束断开**：用完调用 `vision {"action":"disconnect"}` 释放原生进程并关闭临时浏览器。
 

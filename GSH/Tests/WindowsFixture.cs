@@ -191,6 +191,10 @@ class Receiver : Form {
                     case "truth": Console.WriteLine(result.Text);break;
                     case "changes": Console.WriteLine(changes);break;
                     case "field": Console.WriteLine(field.Text);break;
+                    case "interruptText":
+                        field.Clear();
+                        field.TextChanged+=(s,e)=>field.Enabled=false;
+                        Console.WriteLine("ready");break;
                     case "selection": Console.WriteLine(field.SelectedText);break;
                     case "double": Console.WriteLine(doubles);break;
                     case "tab": Console.WriteLine(tabs);break;

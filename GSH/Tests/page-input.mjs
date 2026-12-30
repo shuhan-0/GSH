@@ -81,7 +81,11 @@ try{
   assert.equal(two.reused,true)
   assert.equal(one.pid,two.pid)
   assert.equal(one.window,two.window)
-  const back=await call('screen',{key:'back',waitMs:700})
+  const invalid=await client.request('tools/call',{name:'screen',arguments:{
+    actions:[{op:'click',text:'Search'}]
+  }})
+  assert.equal(JSON.parse(invalid.content[0].text).error,'invalid_action_fields')
+  const back=await call('screen',{op:'key',key:'BrowserBack',waitMs:700})
   imageOnly(back)
   assert.equal(back.result,'dispatched')
   const page=await call('vision',{action:'context',document:true,feedback:'image'})
@@ -93,26 +97,31 @@ try{
   assert.ok(view.imageID&&view.items[0].ref)
   const inputs=await call('vision',{action:'elements',document:true,feedback:'image',filter:{role:'AXTextField'}})
   assert.ok(inputs.imageID&&inputs.items[0].ref)
-  const edit=await call('gsh',{op:'set',name:'Search',text:'Δ 42',feedback:'image'})
+  const read=await call('vision',{action:'read',role:'textfield',contains:'Search'})
+  assert.equal(read.observations[0].items[0].name,'Search')
+  const edit=await call('control',{op:'set',name:'Search',text:'Δ 42'})
   assert.equal(edit.result,'dispatched')
   assert.equal(edit.valueMatched,true)
   assert.equal((await call('vision',{action:'receipt',actionID:edit.actionID})).valueMatched,true)
-  const long=await call('gsh',{op:'set',name:'Search',text:'x'.repeat(70000),feedback:'context'})
+  const long=await call('control',{op:'set',name:'Search',text:'x'.repeat(70000)})
   assert.equal(long.result,'dispatched')
   await call('vision',{action:'view'})
   const [w,h]=back.imageSize
-  await call('screen',{x:Math.floor(w/2),y:Math.floor(h/2),clickCount:2})
+  await call('screen',{op:'click',x:500,y:500,count:2})
   assert.deepEqual(doubleClicks,['/double/2/70000'])
-  const sent=await call('screen',{x:Math.floor(w/2),y:Math.floor(h/2),text:'22 419',replace:true,key:'enter',waitMs:700})
-  assert.deepEqual(sent.lastClickPixel,[Math.floor(w/2),Math.floor(h/2)])
+  const sent=await call('screen',{actions:[
+    {op:'click',x:500,y:500},
+    {op:'chord',keys:['ControlLeft','KeyA']},{op:'type',text:'22 419'},{op:'key',key:'Enter'}
+  ],waitMs:700})
+  assert.deepEqual(sent.lastClickPoint,[500,500])
   imageOnly(sent)
   assert.equal(sent.result,'dispatched')
   assert.deepEqual(submissions,['/ok?q=22+419'])
   await call('vision',{action:'browser',url:url+'/limited'})
-  const mismatch=await client.request('tools/call',{name:'gsh',arguments:{op:'run',steps:[
+  const mismatch=await client.request('tools/call',{name:'control',arguments:{actions:[
     {op:'set',role:'AXTextField',name:'Short code',text:'67890'},
     {op:'press',role:'AXButton',name:'Submit code'}
-  ],feedback:'controls'}})
+  ]}})
   const failed=JSON.parse(mismatch.content[0].text)
   assert.equal(failed.error,'value_mismatch',JSON.stringify(failed).slice(0,600))
   assert.equal(failed.sent,true)
@@ -131,48 +140,53 @@ try{
   assert.equal(last.name,'Cell 539')
   assert.ok(last.ref)
   assert.equal((await getButtons()).items.at(-1).ref,last.ref)
-  const found=await call('vision',{action:'find',query:'cELL 53',filter:{role:'button',limit:3},feedback:'both'})
+  const found=await call('vision',{action:'elements',query:'cELL 53',filter:{role:'button',limit:3},feedback:'both'})
   assert.equal(found.matched,11)
   assert.equal(found.omitted,8)
   assert.equal(found.items.length,3)
   assert.ok(found.items.every(item=>item.ref && item.imageBounds?.length===4))
   const alias=await call('vision',{action:'elements',query:'Cell 539',filter:{role:'button'}})
   assert.equal(alias.items[0].ref,last.ref)
-  const ambiguous=await client.request('tools/call',{name:'gsh',arguments:{op:'press',contains:'Cell 53'}})
+  const ambiguous=await client.request('tools/call',{name:'control',arguments:{op:'press',contains:'Cell 53'}})
   const rejected=JSON.parse(ambiguous.content[0].text)
   assert.equal(rejected.error,'ambiguous_element')
   assert.equal(rejected.done,0)
   assert.equal(rejected.matches.length,11)
   assert.equal(rejected.matches.at(-1).ref,last.ref)
   assert.equal(rejected.matches.at(-1).imageBounds.length,4)
-  await call('gsh',{op:'press',ref:last.ref})
-  const named=await call('gsh',{op:'press',role:'button',contains:'ell 539'})
+  await call('control',{op:'press',ref:last.ref})
+  const named=await call('control',{op:'press',role:'button',contains:'ell 539'})
   assert.equal(named.result,'dispatched')
   assert.equal(named.via,'ax')
   assert.ok(named.actionID && named.observation)
-  const clicked=await call('screen',{x:Math.floor(w*.22),y:Math.floor(h*.808),waitMs:0})
-  assert.deepEqual(clicked.lastClickPixel,[Math.floor(w*.22),Math.floor(h*.808)])
+  const clicked=await call('screen',{op:'click',x:220,y:808,waitMs:0})
+  assert.deepEqual(clicked.lastClickPoint,[220,808])
   const inputPage=await call('vision',{action:'browser',url:url+'/input'})
   const [iw,ih]=inputPage.imageSize
+  const drag=await call('screen',{op:'drag',x:400,y:400,
+    toX:600,toY:600,durationMs:80})
+  assert.equal(drag.done,1)
+  assert.deepEqual(drag.receipts.map(e=>e.op),['move','down','move','up'])
+  assert.deepEqual(drag.buttons,[])
   const start=await call('screen',{actions:[
-    {op:'move',x:Math.floor(iw/2),y:Math.floor(ih/2)},
+    {op:'move',x:500,y:500},
     {op:'click'},{op:'key',key:'KeyA'},{op:'chord',keys:['ShiftRight','KeyB']},
     {op:'keyDown',key:'ShiftLeft'},{op:'down',button:'left'},
     {op:'moveBy',dx:24,dy:10,durationMs:65}
-  ],feedback:'controls'})
+  ]})
   assert.equal(start.via,'page')
   assert.deepEqual(start.buttons,[1])
   assert.deepEqual(start.heldKeys,['ShiftLeft'])
   assert.equal(start.done,7)
-  const held=await call('screen',{actions:[{op:'state'}],feedback:'controls'})
+  const held=await call('screen',{actions:[{op:'state'}]})
   assert.deepEqual(held.buttons,[1])
   const released=await call('screen',{actions:[
     {op:'up',button:1},{op:'keyUp',key:'ShiftLeft'},
     {op:'chord',keys:['ControlLeft','ShiftLeft','KeyK']},
-    {op:'scroll',dx:20,dy:120},{op:'hover',ms:100},
+    {op:'scroll',dx:20,dy:120},{op:'wait',ms:100},
     {op:'down',button:'right'},{op:'wait',ms:90},{op:'up',button:'right'},
     {op:'key',key:'F9'},{op:'state'}
-  ],feedback:'controls'})
+  ]})
   assert.deepEqual(released.buttons,[])
   assert.deepEqual(released.heldKeys,[])
   for(let n=0;n<60&&!events.length;n++)await new Promise(resolve=>setTimeout(resolve,50))
@@ -180,6 +194,9 @@ try{
   for(const [code,key,location] of [['KeyA','a',0],['KeyB','B',0],['ShiftLeft','Shift',1],['ShiftRight','Shift',2]]){
     assert.ok(events.some(e=>e[0]==='keydown'&&e[1]===code&&e[8]===key&&e[9]===location),JSON.stringify(events))
   }
+  const dragStart=events.findIndex(([type])=>type==='mousedown')
+  const dragEnd=events.findIndex(([type])=>type==='mouseup')
+  assert.ok(dragStart>=0&&dragEnd>dragStart&&events.slice(dragStart,dragEnd).some(([type,,buttons])=>type==='mousemove'&&buttons===1))
   const rightDown=events.find(e=>e[0]==='mousedown'&&e[7]===2&&e[2]===2)
   const rightUp=events.find(e=>e[0]==='mouseup'&&e[7]===2&&e[2]===0)
   assert.ok(rightDown&&rightUp&&rightUp[11]-rightDown[11]>=75,JSON.stringify(events))

@@ -71,8 +71,8 @@ fn transfer_during_drag_and_steer_during_chord() {
         .data
     };
     let mut worker = client.start_worker(1).unwrap();
-    let first = worker.proposal(None);
-    let delayed = worker.proposal(None);
+    let first = worker.proposal();
+    let delayed = worker.proposal();
     assert_eq!(tell("trace"), "ready");
     let mut wait_event = |msg: u64| {
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -90,8 +90,8 @@ fn transfer_during_drag_and_steer_during_chord() {
             send(
                 &first,
                 json!([
-                    {"op":"move","x":70,"y":120},{"op":"down"},{"op":"wait","ms":3500},
-                    {"op":"move","x":250,"y":90},{"op":"up"}
+                    {"op":"move","x":88,"y":240},{"op":"down"},{"op":"wait","ms":3500},
+                    {"op":"move","x":313,"y":180},{"op":"up"}
                 ]),
             )
         });
@@ -106,8 +106,8 @@ fn transfer_during_drag_and_steer_during_chord() {
         assert_eq!(state["lastInput"]["owner"], 1);
         assert_eq!(send(&delayed, json!([{"op":"up"}]))["error"], "stale_owner");
         let finish = send(
-            &worker.proposal(None),
-            json!([{"op":"move","x":155,"y":90},{"op":"up"}]),
+            &worker.proposal(),
+            json!([{"op":"move","x":194,"y":180},{"op":"up"}]),
         );
         assert_eq!(finish["ok"], true, "{finish}");
         let events = wait_event(0x202);
@@ -116,7 +116,7 @@ fn transfer_during_drag_and_steer_during_chord() {
         assert!(events.iter().any(|e| e[0] == 0x202 && e[3] == 155));
         assert!(!events.iter().any(|e| e[0] == 0x200 && e[3] == 250));
 
-        let ticket = worker.proposal(None);
+        let ticket = worker.proposal();
         let held = scope.spawn(move || {
             send(
                 &ticket,
@@ -136,8 +136,8 @@ fn transfer_during_drag_and_steer_during_chord() {
         assert!(!events.iter().any(|e| e[0] == 0x100 && e[1] == 90));
     });
     steer.store(false, Ordering::Release);
-    let ticket = worker.proposal(None);
-    let queued = worker.proposal(None);
+    let ticket = worker.proposal();
+    let queued = worker.proposal();
     let mut watch = worker.watch(&ticket).unwrap();
     assert!(!watch.request_handover());
     assert_eq!(tell("trace"), "ready");
@@ -184,7 +184,7 @@ fn transfer_during_drag_and_steer_during_chord() {
         assert_eq!(state["generation"], 2);
         assert_eq!(state["lastInput"]["nextStep"], 2);
         assert_eq!(
-            send(&worker.proposal(None), json!([{"op":"key","key":"KeyC"}]))["ok"],
+            send(&worker.proposal(), json!([{"op":"key","key":"KeyC"}]))["ok"],
             true
         );
         assert!(!watch.request_handover());
@@ -192,8 +192,7 @@ fn transfer_during_drag_and_steer_during_chord() {
         assert!(trace.iter().any(|e| e[0] == 0x101 && e[1] == 67));
         assert!(!trace.iter().any(|e| e[0] == 0x100 && e[1] == 66));
     });
-    // The primary stream is disabled. Both native changes, including the
-    // second change after refresh, must still invalidate a keyboard proposal.
+    // A repaint during reasoning must not veto the next input.
     let read = |ticket: &WorkerSubmission, action: &str| {
         execute_worker_tool_call(
             &client,
@@ -205,34 +204,21 @@ fn transfer_during_drag_and_steer_during_chord() {
         )
         .0
     };
-    let view = read(&worker.proposal(None), "view");
-    let mut image = view.data["imageID"].as_str().unwrap().to_owned();
-    for _ in 0..2 {
-        let version = read(&worker.proposal(None), "status").data["vision"]["version"]
-            .as_u64()
-            .unwrap();
-        assert_eq!(tell("advance"), "next");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while read(&worker.proposal(None), "status").data["vision"]["version"] == version {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(15));
-        }
-        let result = send(
-            &worker.proposal(Some(image.clone())),
-            json!([{"op":"key","key":"KeyD"}]),
-        );
-        assert_eq!(result["error"], "stale_image", "{result}");
-        assert_eq!(result["sent"], false);
-        let next = result["imageID"].as_str().unwrap().to_owned();
-        assert_ne!(image, next);
-        image = next;
+    let version = read(&worker.proposal(), "status").data["vision"]["version"].clone();
+    assert_eq!(tell("advance"), "next");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while read(&worker.proposal(), "status").data["vision"]["version"] == version {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(15));
     }
+    let result = send(&worker.proposal(), json!([{"op":"key","key":"KeyD"}]));
+    assert_eq!(result["done"], 1, "{result}");
     let events: Vec<Value> = serde_json::from_str(&tell("events")).unwrap();
-    assert!(!events.iter().any(|e| e[0] == 0x100 && e[1] == 68));
+    assert!(events.iter().any(|e| e[0] == 0x100 && e[1] == 68));
     // A stop between two tools must also release keys, without disconnect.
     assert_eq!(
         send(
-            &worker.proposal(None),
+            &worker.proposal(),
             json!([{"op":"keyDown","key":"ShiftLeft"}])
         )["ok"],
         true

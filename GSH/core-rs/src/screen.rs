@@ -1,5 +1,5 @@
-//! Unified screenshot-pixel interaction compiler and click-through annotation compiler
-//! (1:1 parity with GSH/screen.mjs).
+//! Unified normalized screenshot interaction compiler and click-through annotation compiler
+//! Stateful single-window events are compiled in client/actions.rs.
 use serde_json::{json, Map, Value};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,144 +42,59 @@ pub struct FrameMeta {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScreenPlan {
-    pub view_only: bool,
+    pub action_count: usize,
     pub steps: Vec<Value>,
-    pub last_click_pixel: Option<[i64; 2]>,
+    pub last_click_point: Option<[i64; 2]>,
+}
+
+/// Single actions and array entries always share the same vocabulary.
+/// Route and frame guards apply to the whole request, never just one event.
+pub(crate) fn action_tool(name: &str, description: &str, action: Value, options: Value) -> Value {
+    let mut props = action.as_object().unwrap().clone();
+    props.extend(options.as_object().unwrap().clone());
+    props.insert("actions".into(), json!({
+        "type":"array","minItems":1,"maxItems":256,
+        "description":"Ordered operations instead of a single op. Stops at the first error.",
+        "items":{"type":"object","properties":action,"required":["op"],"additionalProperties":false}
+    }));
+    json!({"name":name,"description":description,"inputSchema":{
+        "type":"object","properties":props,"additionalProperties":false,
+        "oneOf":[{"required":["op"]},{"required":["actions"]}]
+    }})
 }
 
 pub fn make_screen_tool(page_input: bool, windows: bool) -> Value {
-    let pixel = json!({ "type": "integer", "minimum": 0 });
-    let mut props = Map::new();
-    props.insert(
-        "imageID".into(),
-        json!({ "type": "string", "description": "Optional ID of the PNG used for this action. A stale ID returns a new image without input." }),
-    );
-    props.insert("x".into(), pixel.clone());
-    props.insert("y".into(), pixel.clone());
-    if windows || page_input {
-        props.insert(
-            "clickCount".into(),
-            json!({ "type": "integer", "enum": [1, 2], "description": "Use 2 with x,y alone, without via, text or key. Native Windows supports Edit word selection and window classes with double-click support. Page input supports webpage double-clicks." }),
-        );
-    }
-    props.insert("toX".into(), pixel.clone());
-    props.insert("toY".into(), pixel.clone());
-    props.insert(
-        "durationMs".into(),
-        json!({ "type": "integer", "minimum": 1, "description": "Drag duration in ms (default 420)." }),
-    );
-    props.insert(
-        "dy".into(),
-        json!({ "type": "integer", "description": "Vertical scroll amount. Positive scrolls DOWN, negative scrolls UP." }),
-    );
-    props.insert(
-        "text".into(),
-        json!({ "type": "string", "description": "Literal characters to insert." }),
-    );
-    props.insert(
-        "replace".into(),
-        json!({ "type": "boolean", "description": "With x, y, text: select existing text (Ctrl+A or Cmd+A) before typing." }),
-    );
-    props.insert(
-        "key".into(),
-        json!({ "type": "string", "description": "Named key (enter, tab, escape, arrows, home, end, etc.) or shortcut. Windows Edit/RichEdit: ctrl/cmd+a or z, home/end with ctrl/cmd and/or shift. Temporary page input: ctrl+a, ctrl+home/end, back/forward or alt+left/right. Use text for literal input." }),
-    );
-    props.insert(
-        "waitMs".into(),
-        json!({ "type": "integer", "minimum": 0, "description": "Override automatic wait in ms. 0 skips waiting." }),
-    );
-    props.insert(
-        "feedback".into(),
-        json!({ "type": "string", "enum": ["image", "controls", "both", "context"], "description": "Default image. context returns compact rows and can wait with until; controls returns refs; both returns PNG and refs." }),
-    );
-    props.insert(
-        "since".into(),
-        json!({ "type": "string", "description": "In context mode, diff rows against this same-window snapshot ID." }),
-    );
-    props.insert(
-        "until".into(),
-        json!({
-            "type": "array",
-            "minItems": 1,
-            "description": "After input, wait locally for ANY matching control. Timeout does not undo input.",
-            "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["role"],
-                "properties": {
-                    "role": { "type": "string" },
-                    "name": { "type": "string" },
-                    "contains": { "type": "string" },
-                    "enabled": { "type": "boolean" },
-                    "checked": { "type": "boolean" },
-                    "selected": { "type": "boolean" }
-                }
-            }
-        }),
-    );
-    props.insert("timeoutMs".into(), json!({ "type": "integer", "minimum": 1, "description": "Timeout for until (default 10000)." }));
-    props.insert(
-        "filter".into(),
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "role": { "type": "string" },
-                "contains": { "type": "string" },
-                "limit": { "type": "integer", "minimum": 1 }
-            }
-        }),
-    );
-    if windows {
-        props.insert(
-            "document".into(),
-            json!({ "type": "boolean", "description": "Read the webpage subtree for controls/context feedback." }),
-        );
-    }
+    let pixel = json!({"type":"integer","minimum":0,"maximum":1000});
     let mut via = vec!["window"];
     if page_input { via.push("page"); }
     if windows || cfg!(target_os = "macos") { via.push("system"); }
     if windows { via.extend(["ax", "mouse"]); }
-    props.insert("via".into(), json!({"type":"string","enum":via,
-        "description":"Omit via for actions. Temporary browser uses page. Supported native windows use the real system mouse and keyboard on the exact foreground window, otherwise window events. Held input keeps its route. Legacy x,y accepts ax or mouse on Windows."}));
-    props.insert("actions".into(), json!({
-        "type":"array","minItems":1,"maxItems":256,
-        "description":"Ordered events only. Only move takes x,y. click uses the current position and optional button/count. moveBy uses signed deltas. scroll positive right/down. op key takes key, op text takes text, chord takes keys. wait/hover use ms. Held keys/buttons persist until up, releaseAll or disconnect. state reports capabilities. Omit top-level input fields.",
-        "items":{"type":"object","additionalProperties":false,"required":["op"],"properties":{
-            "op":{"type":"string","enum":["move","moveBy","down","up","click","scroll","keyDown","keyUp","key","text","releaseAll","state","wait","hover","chord"]},
-            "x":pixel,"y":pixel,"dx":{"type":"integer"},"dy":{"type":"integer"},
+    action_tool("screen",
+        r#"Mouse and keyboard. Supply one op or an actions array. Click a visible target with {"op":"click","x":250,"y":750} for 25% across and 75% down. Absolute x,y are 0..1000 per axis on the current image. Only drag(x,y,toX,toY) uses a destination. To focus and type use separate actions [click, type]. At focus use {"op":"type","text":"hello"}. To submit by keyboard use {"op":"key","key":"Enter"}. chord takes keys. moveBy uses relative dx,dy in device units. scroll(dy) positive down. Optional x,y for click/down/up/scroll move first, otherwise use current position. Scroll defaults to viewport center if unset. Held input persists until released. Check the returned PNG and receipts."#,
+        json!({
+            "op":{"type":"string","enum":["move","moveBy","down","up","click","drag","scroll","keyDown","keyUp","key","type","releaseAll","state","wait","chord"]},
+            "x":pixel,"y":pixel,
+            "toX":{"type":"integer","minimum":0,"maximum":1000,"description":"Drag end only."},
+            "toY":{"type":"integer","minimum":0,"maximum":1000,"description":"Drag end only."},
+            "dx":{"type":"integer"},"dy":{"type":"integer"},
             "ms":{"type":"integer","minimum":0},"durationMs":{"type":"integer","minimum":0},
-            "button":{"anyOf":[{"type":"integer","minimum":1},{"type":"string","enum":["left","middle","right","back","forward"]}]},
+            "button":{"description":"Mouse button: left, middle, right, back, forward or a button number.","anyOf":[{"type":"integer","minimum":1},{"type":"string","enum":["left","middle","right","back","forward"]}]},
             "count":{"type":"integer","enum":[1,2]},
-            "key":{"type":"string","description":"Physical code e.g. KeyA, ShiftLeft, Digit1, Numpad0, F12 or supported scan:0xNN/vk:0xNN."},
-            "keys":{"type":"array","minItems":1,"items":{"type":"string"}},"text":{"type":"string"}
-        }}
-    }));
-    let mut description = String::from(
-        "{} refreshes the screenshot. Single click uses top-level x,y in latest PNG pixels, no op or actions. \
-         In actions use op move with x,y then op click without coordinates. Drag x,y to toX,toY. \
-         Scroll dy (positive down, optional x,y). x,y,text fills a field, replace:true overwrites. \
-         text alone types at current focus. key runs after text. Returns PNG and imageID by default. dispatched means input sent.",
-    );
-    if page_input {
-        description.push_str(" Temporary browser uses page events. Press a single letter, digit or named key with top-level key. Use back/forward for history.");
-    }
-    json!({
-        "name": "screen",
-        "description": description,
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": Value::Object(props),
-        }
-    })
+            "key":{"type":"string","description":"Enter, KeyA, ShiftLeft, F12 or supported scan:0xNN/vk:0xNN."},
+            "keys":{"type":"array","minItems":1,"items":{"type":"string"}},"text":{"type":"string","description":"Only for type at the current focus."}
+        }),
+        json!({
+            "via":{"type":"string","enum":via,"description":"Default: page for temporary browsers, system on supported foreground windows, window in background. System uses real keyboard and mouse. ax forces accessibility click; mouse forces the native window mouse route."},
+
+            "waitMs":{"type":"integer","minimum":0,"description":"Pause after dispatch before sampling."}
+        }))
 }
 
 pub fn make_annotate_tool() -> Value {
-    let pixel = json!({ "type": "integer", "minimum": 0 });
+    let pixel = json!({"type":"integer","minimum":0,"maximum":1000});
     json!({
         "name": "annotate",
-        "description": "Draw or clear non-activating, click-through visual annotations and Skydive-style reply/question cards on top of the connected window to communicate visually with the user (especially alongside voice input, without stealing focus). Spatial marks (box, circle, arrow, pin, callout, spotlight, pulse) use PNG pixels of the latest screenshot; reply and question cards can optionally anchor to x,y or dock cleanly at top/bottom with numbered options.",
+        "description": "Draw or clear non-activating, click-through visual annotations and Skydive-style reply/question cards on top of the connected window to communicate visually with the user (especially alongside voice input, without stealing focus). Spatial marks (box, circle, arrow, pin, callout, spotlight, pulse) use 0..1000 per axis on the current image; reply and question cards can optionally anchor to x,y or dock cleanly at top/bottom with numbered options.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -200,11 +115,11 @@ pub fn make_annotate_tool() -> Value {
                             "type": { "type": "string", "enum": ["box", "circle", "arrow", "pin", "callout", "spotlight", "pulse", "reply", "question"] },
                             "x": pixel,
                             "y": pixel,
-                            "width": { "type": "integer", "minimum": 1, "description": "For box/spotlight: width in screenshot PNG pixels." },
-                            "height": { "type": "integer", "minimum": 1, "description": "For box/spotlight: height in screenshot PNG pixels." },
+                            "width": { "type": "integer", "minimum": 1, "description": "For box/spotlight: width in thousandths of the current image." },
+                            "height": { "type": "integer", "minimum": 1, "description": "For box/spotlight: height in thousandths of the current image." },
                             "toX": pixel,
                             "toY": pixel,
-                            "radius": { "type": "integer", "minimum": 4, "description": "For circle: radius in screenshot PNG pixels." },
+                            "radius": { "type": "integer", "minimum": 4, "description": "For circle: radius in thousandths of the shorter image side." },
                             "title": { "type": "string", "description": "For reply/question cards: short header title." },
                             "label": { "type": "string", "description": "Short caption for marks, or full reply/question message text for reply/question cards." },
                             "text": { "type": "string", "description": "Alias for label." },
@@ -257,25 +172,18 @@ fn exact_i64(v: &Value) -> Option<i64> {
     }
 }
 
-pub fn pixel_to_source(x: i64, y: i64, frame: Option<&FrameMeta>) -> Result<(f64, f64), CoreError> {
+pub fn point_to_source(x: i64, y: i64, frame: Option<&FrameMeta>) -> Result<(f64, f64), CoreError> {
     let f = frame.ok_or_else(|| CoreError::new("refresh_view_first"))?;
-    let iw = f.image_size[0] as i64;
-    let ih = f.image_size[1] as i64;
-    if iw <= 0 || ih <= 0 || x < 0 || y < 0 || x >= iw || y >= ih {
-        return Err(CoreError::with_hint(
-            "point_outside_image",
-            format!(
-                "imageSize is {iw}x{ih}; pass integer x in 0..{} and y in 0..{}.",
-                iw - 1,
-                ih - 1
-            ),
-        ));
+
+    if !(0..=1000).contains(&x) || !(0..=1000).contains(&y) {
+        return Err(CoreError::new("point_outside_image"));
     }
-    let [vl, vt, vw, vh] = viewport(f);
-    Ok((
-        vl + vw * ((x as f64 + 0.5) / iw as f64),
-        vt + vh * ((y as f64 + 0.5) / ih as f64),
-    ))
+    let [l, t, w, h] = viewport(f);
+    // At the inclusive endpoint stay inside the final source pixel of the crop.
+    let axis = |n: i64, extent: f64| {
+        if n == 1000 { 1.0 - 0.5 / extent.max(1.0) } else { n as f64 / 1000.0 }
+    };
+    Ok((l + w * axis(x, f.pixels[2]), t + h * axis(y, f.pixels[3])))
 }
 
 pub fn annotations_need_frame(args: &Value) -> bool {
@@ -308,41 +216,10 @@ pub fn compile_annotations(args: &Value, frame: Option<&FrameMeta>) -> Result<Va
         frame
     };
 
-    let check_point = |f: &FrameMeta, x: Option<i64>, y: Option<i64>| -> Result<(i64, i64), CoreError> {
-        let iw = f.image_size[0] as i64;
-        let ih = f.image_size[1] as i64;
-        let (Some(xv), Some(yv)) = (x, y) else {
-            return Err(CoreError::with_hint(
-                "point_outside_image",
-                format!(
-                    "imageSize is {iw}x{ih}; pass integer x in 0..{} and y in 0..{}.",
-                    iw - 1,
-                    ih - 1
-                ),
-            ));
-        };
-        if xv < 0 || yv < 0 || xv >= iw || yv >= ih {
-            return Err(CoreError::with_hint(
-                "point_outside_image",
-                format!(
-                    "imageSize is {iw}x{ih}; pass integer x in 0..{} and y in 0..{}.",
-                    iw - 1,
-                    ih - 1
-                ),
-            ));
-        }
-        Ok((xv, yv))
-    };
 
-    let map_point = |f: &FrameMeta, x: Option<i64>, y: Option<i64>| -> Result<(f64, f64), CoreError> {
-        let iw = f.image_size[0] as i64;
-        let ih = f.image_size[1] as i64;
-        let [vl, vt, vw, vh] = viewport(f);
-        let (xv, yv) = check_point(f, x, y)?;
-        Ok((
-            vl + vw * ((xv as f64 + 0.5) / iw as f64),
-            vt + vh * ((yv as f64 + 0.5) / ih as f64),
-        ))
+    let map_point = |f: &FrameMeta, x: Option<i64>, y: Option<i64>| {
+        point_to_source(x.ok_or_else(|| CoreError::new("point_required"))?,
+            y.ok_or_else(|| CoreError::new("point_required"))?, Some(f))
     };
 
     let mut compiled = Vec::with_capacity(marks_in.len());
@@ -389,8 +266,7 @@ pub fn compile_annotations(args: &Value, frame: Option<&FrameMeta>) -> Result<Va
         }
 
         let f = frame_ref.ok_or_else(|| CoreError::new("refresh_view_first"))?;
-        let iw = f.image_size[0] as i64;
-        let ih = f.image_size[1] as i64;
+        let (iw, ih) = (1000i64, 1000i64);
         let [vl, vt, vw, vh] = viewport(f);
         if kind == "box" || kind == "spotlight" {
             let mw = m.get("width").and_then(exact_i64);
@@ -401,9 +277,10 @@ pub fn compile_annotations(args: &Value, frame: Option<&FrameMeta>) -> Result<Va
             if w < 1 || h < 1 {
                 return Err(CoreError::new("invalid_mark_size"));
             }
-            let (xv, yv) = check_point(f, mx, my)?;
-            let x1 = iw.min(xv + w);
-            let y1 = ih.min(yv + h);
+            let (Some(xv), Some(yv)) = (mx, my) else { return Err(CoreError::new("point_required")); };
+            if !(0..1000).contains(&xv) || !(0..1000).contains(&yv) { return Err(CoreError::new("point_outside_image")); }
+            let x1 = iw.min(xv.saturating_add(w));
+            let y1 = ih.min(yv.saturating_add(h));
             obj.insert("x".into(), json!(vl + vw * (xv as f64 / iw as f64)));
             obj.insert("y".into(), json!(vt + vh * (yv as f64 / ih as f64)));
             obj.insert("width".into(), json!(vw * ((x1 - xv) as f64 / iw as f64)));
@@ -427,21 +304,10 @@ pub fn compile_annotations(args: &Value, frame: Option<&FrameMeta>) -> Result<Va
             obj.insert("x".into(), json!(px));
             obj.insert("y".into(), json!(py));
             if kind == "circle" {
-                let r_px = m
-                    .get("radius")
-                    .and_then(Value::as_f64)
-                    .unwrap_or_else(|| ((iw.min(ih) as f64) * 0.04).round());
-                let px_scale = if f.pixels[2] > 0.0 {
-                    f.pixels[2] / iw as f64
-                } else {
-                    1.0
-                };
-                let src_min = if f.size[0] > 0.0 && f.size[1] > 0.0 {
-                    f.size[0].min(f.size[1])
-                } else {
-                    iw.min(ih) as f64
-                };
-                obj.insert("radius".into(), json!((r_px * px_scale) / src_min));
+
+                let radius = m.get("radius").and_then(Value::as_f64).unwrap_or(40.);
+                let scale = f.pixels[2].min(f.pixels[3]) / f.size[0].min(f.size[1]).max(1.);
+                obj.insert("radius".into(), json!(radius * scale / 1000.));
             }
         }
         compiled.push(Value::Object(obj));
@@ -477,155 +343,80 @@ pub(crate) fn native_key_supported(key: &str) -> bool {
         )
 }
 
+// Translate physical codes for native helpers with a fixed shortcut vocabulary.
+fn native_key_name(code: &str) -> String {
+    let name = code.to_ascii_lowercase();
+    match name.as_str() {
+        "controlleft" | "controlright" => "ctrl".into(),
+        "shiftleft" | "shiftright" => "shift".into(),
+        "metaleft" | "metaright" => "cmd".into(),
+        "altleft" | "altright" => "alt".into(),
+        s if s.starts_with("key") && s.len() == 4 => s[3..].into(),
+        s if s.starts_with("digit") && s.len() == 6 => s[5..].into(),
+        _ => name,
+    }
+}
+
+/// The restricted native display/isolated route has no persistent input
+/// session. Compile explicit operations against the same PNG as raw events.
 pub fn screen_steps(args: &Value, frame: Option<&FrameMeta>) -> Result<ScreenPlan, CoreError> {
-    if let Some(img_id) = args.get("imageID").filter(|v| !v.is_null()) {
-        if img_id.as_str() != frame.map(|f| f.image_id.as_str()) {
-            return Err(CoreError::new("stale_image"));
-        }
-    }
-    let has_x = args.get("x").is_some_and(|v| !v.is_null());
-    let has_y = args.get("y").is_some_and(|v| !v.is_null());
-    if has_x != has_y {
-        return Err(CoreError::new("point_required"));
-    }
-    let has_to_x = args.get("toX").is_some_and(|v| !v.is_null());
-    let has_to_y = args.get("toY").is_some_and(|v| !v.is_null());
-    if has_to_x != has_to_y {
-        return Err(CoreError::new("invalid_drag"));
-    }
-    let point = has_x;
-    let drag = has_to_x;
-    let has_dy = args.get("dy").is_some_and(|v| !v.is_null());
-    let has_text = args.get("text").is_some_and(|v| !v.is_null());
-    let has_key = args.get("key").is_some_and(|v| !v.is_null());
-    let replace = args.get("replace").and_then(Value::as_bool) == Some(true);
-    let has_via = args.get("via").is_some_and(|v| !v.is_null());
-    let has_dur = args.get("durationMs").is_some_and(|v| !v.is_null());
-    let has_wait = args.get("waitMs").is_some_and(|v| !v.is_null());
-    if let Some(count) = args.get("clickCount") {
-        if !matches!(exact_i64(count), Some(1 | 2)) || !point || drag || has_dy || has_via || has_key || has_text || replace {
-            return Err(CoreError::new("invalid_click_count"));
-        }
-    }
-
-    if drag && (!point || has_dy || has_text || has_key || replace || has_via) {
-        return Err(CoreError::new("invalid_drag"));
-    }
-    if has_dur && (!drag || args.get("durationMs").and_then(exact_i64).is_none_or(|ms| ms <= 0)) {
-        return Err(CoreError::new("invalid_drag"));
-    }
-    if has_via && (!point || has_dy || drag || !matches!(args["via"].as_str(), Some("ax" | "mouse"))) {
-        return Err(CoreError::new("invalid_via"));
-    }
-    if args.get("replace").is_some_and(|v| !v.is_boolean())
-        || (replace && (!point || args.get("text").and_then(Value::as_str).is_none() || has_dy))
-    {
-        return Err(CoreError::new("replace_requires_field_and_text"));
-    }
-    if has_dy {
-        let dy = args.get("dy").and_then(exact_i64);
-        if dy.is_none_or(|v| v == 0 || v == i64::MIN) || has_key || has_text {
-            return Err(CoreError::new("invalid_scroll"));
-        }
-    }
-    if has_text {
-        let Some(t) = args.get("text").and_then(Value::as_str) else {
-            return Err(CoreError::new("invalid_text"));
-        };
-        if !replace && t.is_empty() {
-            return Err(CoreError::new("invalid_text"));
-        }
-    }
-    if has_key {
-        let Some(k) = args.get("key").and_then(Value::as_str) else {
-            return Err(CoreError::new("invalid_key"));
-        };
-        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+') {
-            return Err(CoreError::new("invalid_key"));
-        }
-    }
-    if !point && !drag && !has_dy && !has_text && !has_key && !has_wait {
-        return Ok(ScreenPlan {
-            view_only: true,
-            steps: Vec::new(),
-            last_click_pixel: None,
-        });
-    }
-    let Some(f) = frame.filter(|fr| !fr.image_id.is_empty()) else {
-        return Err(CoreError::new("refresh_view_first"));
-    };
-
+    let actions = args["actions"].as_array().filter(|v| !v.is_empty())
+        .ok_or_else(|| CoreError::new("action_required"))?;
     let mut steps = Vec::new();
-    let mut last_click_pixel = None;
-    if drag {
-        let x = args.get("x").and_then(exact_i64).ok_or_else(|| CoreError::new("point_outside_image"))?;
-        let y = args.get("y").and_then(exact_i64).ok_or_else(|| CoreError::new("point_outside_image"))?;
-        let tx = args.get("toX").and_then(exact_i64).ok_or_else(|| CoreError::new("point_outside_image"))?;
-        let ty = args.get("toY").and_then(exact_i64).ok_or_else(|| CoreError::new("point_outside_image"))?;
-        let (ax, ay) = pixel_to_source(x, y, Some(f))?;
-        let (bx, by) = pixel_to_source(tx, ty, Some(f))?;
-        let dur = args.get("durationMs").and_then(exact_i64).unwrap_or(420);
-        steps.push(json!({ "op": "drag", "x": ax, "y": ay, "toX": bx, "toY": by, "durationMs": dur }));
-    } else if has_dy {
-        let dy = args.get("dy").and_then(exact_i64).unwrap();
-        let (ax, ay) = if point {
-            let x = args.get("x").and_then(exact_i64).ok_or_else(|| CoreError::new("point_outside_image"))?;
-            let y = args.get("y").and_then(exact_i64).ok_or_else(|| CoreError::new("point_outside_image"))?;
-            pixel_to_source(x, y, Some(f))?
-        } else {
-            let [vl, vt, vw, vh] = viewport(f);
-            (vl + vw * 0.5, vt + vh * 0.5)
+    let mut last_click_point = None;
+    for a in actions {
+        let op = a["op"].as_str().ok_or_else(|| CoreError::new("invalid_input_op"))?;
+        let int = |key: &str| a.get(key).and_then(exact_i64).ok_or_else(|| CoreError::new("invalid_input_number"));
+        let point = || point_to_source(int("x")?, int("y")?, frame);
+        if args.get("via").is_some() && op != "click" {
+            return Err(CoreError::new("invalid_via"));
+        }
+        let event = match op {
+            "click" => {
+                let (x,y) = point()?;
+                last_click_point = Some([int("x")?,int("y")?]);
+                let mut e = json!({"op":"click","x":x,"y":y});
+                if let Some(v) = args.get("via") { e["via"] = v.clone(); }
+                if let Some(v) = a.get("count") { e["clickCount"] = v.clone(); }
+                e
+            }
+            "drag" => {
+                let (x,y) = point()?;
+                let (tx,ty) = point_to_source(int("toX")?,int("toY")?,frame)?;
+                json!({"op":"drag","x":x,"y":y,"toX":tx,"toY":ty,"durationMs":a["durationMs"].as_u64().unwrap_or(420)})
+            }
+            "scroll" => {
+                let dy = int("dy")?;
+                if dy==0 || dy==i64::MIN || cfg!(windows) && dy.unsigned_abs()>32767 ||
+                    a.get("dx").is_some_and(|v| v != 0) { return Err(CoreError::new("invalid_scroll")); }
+                let (x,y) = if a.get("x").is_some() || a.get("y").is_some() { point()? } else {
+                    let [l,t,w,h] = viewport(frame.ok_or_else(|| CoreError::new("refresh_view_first"))?);
+                    (l+w/2.,t+h/2.)
+                };
+                json!({"op":"scroll","x":x,"y":y,"delta":-dy})
+            }
+            "key" | "chord" => {
+                let key = if op=="key" { native_key_name(a["key"].as_str().unwrap_or("")) } else {
+                    a["keys"].as_array().ok_or_else(|| CoreError::new("keys_required"))?
+                        .iter().map(|k| native_key_name(k.as_str().unwrap_or(""))).collect::<Vec<_>>().join("+")
+                };
+                if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'+')
+                    || (cfg!(windows) && !native_key_supported(&key)) { return Err(CoreError::new("unsupported_key")); }
+                json!({"op":"key","key":key})
+            }
+            "type" => json!({"op":"type","text":a["text"].as_str().filter(|s|!s.is_empty()).ok_or_else(||CoreError::new("text_required"))?}),
+            "wait" => json!({"op":"wait","ms":int("ms")?}),
+            _ => return Err(CoreError::new("invalid_via")),
         };
-        steps.push(json!({ "op": "scroll", "x": ax, "y": ay, "delta": -dy }));
-    } else if point {
-        let x = args.get("x").and_then(exact_i64).ok_or_else(|| CoreError::new("point_outside_image"))?;
-        let y = args.get("y").and_then(exact_i64).ok_or_else(|| CoreError::new("point_outside_image"))?;
-        let (px, py) = pixel_to_source(x, y, Some(f))?;
-        last_click_pixel = Some([x, y]);
-        let mut click = json!({ "op": "click", "x": px, "y": py });
-        if let Some(count) = args.get("clickCount") {
-            click["clickCount"] = count.clone();
+        if a.get("button").is_some_and(|b| b!="left" && b!=1) {
+            return Err(CoreError::new("unsupported_button"));
         }
-        if let Some(via) = args.get("via").and_then(Value::as_str) {
-            click["via"] = json!(via);
-        }
-        steps.push(click);
+        steps.push(event);
     }
-
-    if let Some(t) = args.get("text").and_then(Value::as_str) {
-        if replace {
-            steps.push(json!({ "op": "key", "key": if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" } }));
-        }
-        if !t.is_empty() {
-            steps.push(json!({ "op": "type", "text": t }));
-        } else {
-            steps.push(json!({ "op": "key", "key": "backspace" }));
-        }
+    if let Some(ms) = args.get("waitMs") {
+        steps.push(json!({"op":"wait","ms":ms}));
+    } else if steps.last().is_some_and(|e| e["op"]!="wait") {
+        steps.push(json!({"op":"wait","ms":550,"adaptive":true}));
     }
-    if let Some(k) = args.get("key").and_then(Value::as_str) {
-        steps.push(json!({ "op": "key", "key": k.to_ascii_lowercase() }));
-    }
-
-    let adaptive = !has_wait && !steps.is_empty();
-    let pause = if has_wait {
-        args.get("waitMs")
-            .and_then(exact_i64)
-            .filter(|&v| v >= 0)
-            .ok_or_else(|| CoreError::new("invalid_wait"))?
-    } else {
-        550
-    };
-    if pause > 0 || steps.is_empty() {
-        if adaptive {
-            steps.push(json!({ "op": "wait", "ms": pause, "adaptive": true }));
-        } else {
-            steps.push(json!({ "op": "wait", "ms": pause }));
-        }
-    }
-
-    Ok(ScreenPlan {
-        view_only: false,
-        steps,
-        last_click_pixel,
-    })
+    Ok(ScreenPlan { action_count: actions.len(), steps, last_click_point })
 }

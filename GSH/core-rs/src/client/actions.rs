@@ -5,8 +5,16 @@ pub(super) struct Batch {
     via: String,
     automatic: bool,
     steps: Vec<Vec<Value>>,
-    points: Vec<[f64; 2]>,
-    wait: u64,
+    last_click: Option<(usize, [i64; 2])>,
+    wait: Option<u64>,
+}
+
+// Native pointer state uses full-source fractions. Report it on the same
+// grid as the action, including positions outside a cropped viewport.
+pub(super) fn project_position(receipt: &mut Value, frame: Option<&FrameMeta>) {
+    let Some([x, y]) = parse_f64_2(&receipt["position"]) else { return };
+    let [l, t, w, h] = frame.map(crate::screen::viewport).unwrap_or([0., 0., 1., 1.]);
+    receipt["position"] = json!([((x-l)*1000./w).round() as i64, ((y-t)*1000./h).round() as i64]);
 }
 
 fn number(v: &Value) -> Result<i64, CoreError> {
@@ -155,6 +163,39 @@ const NAMED: &[(&str, u32)] = &[
     ("MediaPlayPause", 179),
 ];
 
+pub(super) fn check_fields(action: &Value, index: usize) -> Result<(), CoreError> {
+    let Some(action_obj) = action.as_object() else {
+        return Err(CoreError::new("invalid_action"));
+    };
+    let op = action["op"].as_str().unwrap_or("");
+    let allowed: &[&str] = match op {
+        "move" => &["x", "y", "durationMs"],
+        "moveBy" => &["dx", "dy", "durationMs"],
+        "scroll" => &["x", "y", "dx", "dy"],
+        "drag" => &["x", "y", "toX", "toY", "durationMs", "button"],
+        "down" | "up" => &["x", "y", "button"],
+        "click" => &["x", "y", "button", "count"],
+        "key" | "keyDown" | "keyUp" => &["key"],
+        "type" => &["text"],
+        "wait" => &["ms"],
+        "chord" => &["keys"],
+        "state" | "releaseAll" => &[],
+        _ => return Err(CoreError::new("invalid_input_op")),
+    };
+    if let Some(field) = action_obj
+        .keys()
+        .find(|k| k.as_str() != "op" && !allowed.contains(&k.as_str()))
+    {
+        let mut hint = format!(
+            "No events sent. actions[{}] {op} does not accept {field}. Allowed fields: op",
+            index
+        );
+        for key in allowed { hint.push_str(", "); hint.push_str(key); }
+        return Err(CoreError::with_hint("invalid_action_fields", hint));
+    }
+    Ok(())
+}
+
 pub(super) fn compile(
     input: &Value,
     frame: Option<&FrameMeta>,
@@ -165,7 +206,7 @@ pub(super) fn compile(
     };
     if input_obj
         .keys()
-        .any(|k| !matches!(k.as_str(), "actions" | "via" | "waitMs" | "imageID"))
+        .any(|k| !matches!(k.as_str(), "actions" | "via" | "waitMs"))
     {
         return Err(CoreError::new("mixed_screen_actions"));
     }
@@ -179,7 +220,7 @@ pub(super) fn compile(
         }
         Some(v) => v.as_str().ok_or_else(|| CoreError::new("invalid_via"))?,
     };
-    if !matches!(via, "page" | "window" | "system") || (via == "page" && !page) {
+    if !matches!(via, "page" | "window" | "mouse" | "system") || (via == "page" && !page) {
         return Err(CoreError::new("invalid_via"));
     }
     if via == "system" && !cfg!(any(windows, target_os = "macos")) {
@@ -189,54 +230,32 @@ pub(super) fn compile(
         via: via.into(),
         automatic: input.get("via").is_none(),
         steps: vec![],
-        points: vec![],
-        wait: time(input.get("waitMs"))?,
+        last_click: None,
+        wait: input.get("waitMs").map(|v| time(Some(v))).transpose()?,
     };
     let actions = input["actions"]
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= 256)
         .ok_or_else(|| CoreError::new("invalid_actions"))?;
     for action in actions {
-        let Some(action_obj) = action.as_object() else {
-            return Err(CoreError::new("invalid_action"));
-        };
         let op = action["op"].as_str().unwrap_or("");
-        let allowed: &[&str] = match op {
-            "move" => &["x", "y", "durationMs"],
-            "moveBy" => &["dx", "dy", "durationMs"],
-            "scroll" => &["dx", "dy"],
-            "down" | "up" => &["button"],
-            "click" => &["button", "count"],
-            "key" | "keyDown" | "keyUp" => &["key"],
-            "text" => &["text"],
-            "wait" | "hover" => &["ms"],
-            "chord" => &["keys"],
-            "state" | "releaseAll" => &[],
-            _ => return Err(CoreError::new("invalid_input_op")),
-        };
-        if let Some(field) = action_obj
-            .keys()
-            .find(|k| k.as_str() != "op" && !allowed.contains(&k.as_str()))
-        {
-            let mut hint = format!(
-                "No events sent. actions[{}] {op} does not accept {field}. Allowed fields: op",
-                batch.steps.len()
-            );
-            for key in allowed { hint.push_str(", "); hint.push_str(key); }
+        let mut group = vec![];
+        if action.get("x").is_some() != action.get("y").is_some() {
+            return Err(CoreError::new("point_required"));
+        }
+        if op != "move" && (action.get("x").is_some() || op == "drag") {
+            let (x,y) = point_to_source(number(&action["x"])?, number(&action["y"])?, frame)?;
             if op == "click" {
-                hint.push_str(". For a single click use screen with top-level x,y. In a batch use move with x,y then click.");
+                batch.last_click = Some((batch.steps.len(), [number(&action["x"])?, number(&action["y"])?]));
             }
-            return Err(CoreError::with_hint("invalid_action_fields", hint));
+            group.push(json!({"op":"move","x":x,"y":y}));
         }
         let mut event = json!({"op":op});
         match op {
             "move" => {
-                let (x, y) = pixel_to_source(number(&action["x"])?, number(&action["y"])?, frame)?;
+                let (x, y) = point_to_source(number(&action["x"])?, number(&action["y"])?, frame)?;
                 event["x"] = json!(x);
                 event["y"] = json!(y);
-                if input.get("imageID").is_some() {
-                    batch.points.push([x, y]);
-                }
             }
             "moveBy" | "scroll" => {
                 if action.get("dx").is_none() && action.get("dy").is_none() {
@@ -250,7 +269,7 @@ pub(super) fn compile(
                     event[k] = json!(delta);
                 }
             }
-            "down" | "up" | "click" => {
+            "down" | "up" | "click" | "drag" => {
                 let button = match action.get("button") {
                     None => 1,
                     Some(v) => match v.as_str() {
@@ -265,6 +284,19 @@ pub(super) fn compile(
                 if button <= 0 {
                     return Err(CoreError::new("unsupported_button"));
                 }
+                if op == "drag" {
+                    let (x,y) = point_to_source(number(&action["toX"])?, number(&action["toY"])?, frame)?;
+                    let duration = if action.get("durationMs").is_some() { time(action.get("durationMs"))? } else {420};
+                    if cfg!(target_os = "macos") && duration > 15000 {
+                        return Err(CoreError::new("invalid_duration"));
+                    }
+
+                    group.push(json!({"op":"down","button":button}));
+                    group.push(json!({"op":"move","x":x,"y":y,"durationMs":duration}));
+                    group.push(json!({"op":"up","button":button}));
+                    batch.steps.push(group);
+                    continue;
+                }
                 event["button"] = json!(button);
                 if let Some(count) = action.get("count") {
                     let count = number(count)?;
@@ -275,13 +307,14 @@ pub(super) fn compile(
                 }
             }
             "key" | "keyDown" | "keyUp" => event["key"] = json!(canonical(&action["key"])?),
-            "text" => {
+            "type" => {
+                event["op"] = json!("text");
                 event["text"] = json!(action["text"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| CoreError::new("text_required"))?)
             }
-            "wait" | "hover" => event["ms"] = json!(time(Some(&action["ms"]))?),
+            "wait" => event["ms"] = json!(time(Some(&action["ms"]))?),
             "chord" => {
                 let keys = action["keys"]
                     .as_array()
@@ -305,7 +338,8 @@ pub(super) fn compile(
             }
             event["durationMs"] = json!(ms)
         }
-        batch.steps.push(vec![event]);
+        group.push(event);
+        batch.steps.push(group);
     }
     Ok(batch)
 }
@@ -453,6 +487,27 @@ fn cdp(
     v: Value,
     cancel: Option<&AtomicBool>,
 ) -> Result<Value, CoreError> {
+    cdp_mode(c, method, v, cancel, false)
+}
+
+fn cdp_mode(
+    c: &Connection,
+    method: &str,
+    v: Value,
+    cancel: Option<&AtomicBool>,
+    recovery: bool,
+) -> Result<Value, CoreError> {
+    cdp_mode_until(c, method, v, cancel, recovery, None)
+}
+
+fn cdp_mode_until(
+    c: &Connection,
+    method: &str,
+    v: Value,
+    cancel: Option<&AtomicBool>,
+    recovery: bool,
+    deadline: Option<Instant>,
+) -> Result<Value, CoreError> {
     let b = c
         .browser
         .lock()
@@ -465,7 +520,36 @@ fn cdp(
         .unwrap()
         .clone()
         .ok_or_else(|| CoreError::new("page_changed"))?;
-    b.call(method, v, Some(&p.session_id), cancel)
+    let call = |stops: &[&AtomicBool]| -> Result<Value, CoreError> {
+        if let Some(deadline) = deadline {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                return Err(CoreError::new("timeout"));
+            }
+            b.call_with_stops_timeout(
+                method,
+                v.clone(),
+                Some(&p.session_id),
+                cancel,
+                stops,
+                timeout,
+            )
+        } else {
+            b.call_with_stops(method, v.clone(), Some(&p.session_id), cancel, stops)
+        }
+    };
+    if recovery {
+        return call(&[]);
+    }
+    let (input_stop, steering) = {
+        let st = c.sync.0.lock().unwrap();
+        (Arc::clone(&st.input_stop), st.steering.clone())
+    };
+    let mut stops: Vec<&AtomicBool> = vec![c.abort.as_ref(), input_stop.as_ref()];
+    if let Some(flag) = steering.as_deref() {
+        stops.push(flag);
+    }
+    call(&stops)
 }
 fn button(n: u64) -> (&'static str, u32) {
     match n {
@@ -596,6 +680,8 @@ impl State {
         down: bool,
         count: u64,
         cancel: &AtomicBool,
+        recovery: bool,
+        deadline: Option<Instant>,
     ) -> Result<(), CoreError> {
         let mut next = self.clone();
         let (method, payload) = if let Some(b) = e["button"].as_u64() {
@@ -631,19 +717,22 @@ impl State {
         if down {
             *self = next.clone()
         }
-        cdp(c, method, payload, down.then_some(cancel))?;
+        cdp_mode_until(c, method, payload, down.then_some(cancel), recovery, deadline)?;
         *self = next;
         Ok(())
     }
-    fn release_page(&mut self, c: &Connection) -> Result<(), CoreError> {
+    fn release_page(&mut self, c: &Connection, deadline: Instant) -> Result<(), CoreError> {
+        // Cleanup must still release page input after Connection::close has
+        // raised its abort flag. The release itself is the recovery action.
+        let never = AtomicBool::new(false);
         let mut error = None;
         for b in self.buttons.clone().into_iter().rev() {
-            if let Err(e) = self.toggle(c, &json!({"button":b}), false, 1, &c.abort) {
+            if let Err(e) = self.toggle(c, &json!({"button":b}), false, 1, &never, true, Some(deadline)) {
                 error = Some(e)
             }
         }
         for key in self.keys.clone().into_iter().rev() {
-            if let Err(e) = self.toggle(c, &json!({"key":key}), false, 1, &c.abort) {
+            if let Err(e) = self.toggle(c, &json!({"key":key}), false, 1, &never, true, Some(deadline)) {
                 error = Some(e)
             }
         }
@@ -669,7 +758,7 @@ impl State {
         }
         match op {
             "state" => {}
-            "releaseAll" => self.release_page(c)?,
+            "releaseAll" => self.release_page(c, Instant::now() + Duration::from_secs(2))?,
             "move" | "moveBy" => {
                 let g = geo.unwrap();
                 let target = g.target(self.pos, e)?;
@@ -711,12 +800,15 @@ impl State {
                 wheel["deltaY"] = e["dy"].clone();
                 cdp(c, "Input.dispatchMouseEvent", wheel, Some(cancel))?;
             }
-            "down" | "keyDown" => self.toggle(c, e, true, 1, cancel)?,
-            "up" | "keyUp" => self.toggle(c, e, false, 1, cancel)?,
+            "down" | "keyDown" => self.toggle(c, e, true, 1, cancel, false, None)?,
+            "up" | "keyUp" => self.toggle(c, e, false, 1, cancel, false, None)?,
+            "key" if matches!(e["key"].as_str(), Some("BrowserBack" | "BrowserForward")) => {
+                page_history(|m, p| cdp(c, m, p, Some(cancel)), e["key"] == "BrowserForward")?;
+            }
             "key" | "click" => {
                 for n in 1..=e["count"].as_u64().unwrap_or(1) {
-                    self.toggle(c, e, true, n, cancel)?;
-                    self.toggle(c, e, false, n, cancel)?;
+                    self.toggle(c, e, true, n, cancel, false, None)?;
+                    self.toggle(c, e, false, n, cancel, false, None)?;
                 }
             }
             "text" => {
@@ -739,8 +831,16 @@ fn request(c: &Connection, s: &State, event: &Value, id: &str) -> Value {
 }
 
 fn release(c: &Connection, s: &mut State) -> Result<(), CoreError> {
+    release_with_deadline(c, s, Instant::now() + Duration::from_secs(2))
+}
+
+fn release_with_deadline(
+    c: &Connection,
+    s: &mut State,
+    deadline: Instant,
+) -> Result<(), CoreError> {
     if s.route == "page" {
-        return s.release_page(c);
+        return s.release_page(c, deadline);
     }
     if s.route.is_empty() {
         return Ok(());
@@ -749,10 +849,16 @@ fn release(c: &Connection, s: &mut State) -> Result<(), CoreError> {
         return Err(CoreError::new("source_unavailable"));
     }
     let never = AtomicBool::new(false);
-    let started = Instant::now();
     loop {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err(CoreError::new("timeout"));
+        }
         let q = request(c, s, &json!({"op":"releaseAll"}), &new_uuid());
-        match c.channel.call(q, &never) {
+        match c
+            .channel
+            .call_with_stops_timeout(q, &never, &[], timeout)
+        {
             Ok(r) => {
                 if !matches!(r.json["result"].as_str(), Some("dispatched" | "verified")) {
                     return Err(CoreError::new("release_failed"));
@@ -763,13 +869,18 @@ fn release(c: &Connection, s: &mut State) -> Result<(), CoreError> {
                 }
                 return Ok(());
             }
-            Err(e) if e.code == "hand_busy" && started.elapsed() < Duration::from_secs(2) => {
+            Err(e) if e.code == "hand_busy" && Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(15))
             }
-            Err(e) if e.code == "capture_changed" && started.elapsed() < Duration::from_secs(2) => {
+            Err(e) if e.code == "capture_changed" && Instant::now() < deadline => {
                 s.epoch = c
                     .channel
-                    .call(json!({"op":"status","session":c.session}), &never)?
+                    .call_with_stops_timeout(
+                        json!({"op":"status","session":c.session}),
+                        &never,
+                        &[],
+                        deadline.saturating_duration_since(Instant::now()),
+                    )?
                     .json["captureEpoch"]
                     .as_u64()
                     .ok_or(e)?;
@@ -781,6 +892,22 @@ fn release(c: &Connection, s: &mut State) -> Result<(), CoreError> {
 
 pub(super) fn cleanup(c: &Connection) {
     let _ = release_held(c);
+}
+
+pub(super) fn cleanup_bounded(c: &Connection, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match c.input.try_lock() {
+            Ok(mut state) => {
+                let _ = release_held_state(c, &mut state, deadline);
+                return;
+            }
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 // Native helpers may have released a held gesture on focus loss while
@@ -799,10 +926,32 @@ pub(super) fn reconcile(c: &Connection) -> Value {
 
 pub(super) fn release_held(c: &Connection) -> Result<bool, CoreError> {
     let mut s = c.input.lock().unwrap();
+    release_held_state(c, &mut s, Instant::now() + Duration::from_secs(2))
+}
+
+pub(super) fn release_held_bounded(c: &Connection, timeout: Duration) -> Result<bool, CoreError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match c.input.try_lock() {
+            Ok(mut state) => return release_held_state(c, &mut state, deadline),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(CoreError::new("input_release_timeout"));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(CoreError::new("input_state_poisoned"));
+            }
+        }
+    }
+}
+
+fn release_held_state(c: &Connection, s: &mut State, deadline: Instant) -> Result<bool, CoreError> {
     if !s.held() {
         return Ok(false);
     }
-    release(c, &mut s)?;
+    release_with_deadline(c, s, deadline)?;
     Ok(true)
 }
 
@@ -813,6 +962,9 @@ pub(super) fn routes(c: &Connection) -> Value {
     }
     if !c.desktop && !c.isolated.load(Ordering::Relaxed) {
         routes.push("window");
+        if WINDOWS {
+            routes.push("mouse");
+        }
         if c.system_input && !c.background_only {
             routes.push("system")
         }
@@ -820,7 +972,9 @@ pub(super) fn routes(c: &Connection) -> Value {
     json!(routes)
 }
 
-fn uncertain_dispatch(code: &str) -> bool {
+/// Errors that may follow a native or page input whose reply was lost.
+/// An explicit sent=false from preflight takes precedence.
+pub fn uncertain_dispatch(code: &str) -> bool {
     code.starts_with("Input.")
         || code.ends_with(" browser_closed")
         || matches!(
@@ -854,7 +1008,27 @@ impl Batch {
     }
 }
 
-pub(super) fn run(c: &Connection, mut batch: Batch, cancel: &AtomicBool) -> CallOutput {
+pub(super) fn run(c: &Connection, batch: Batch, animations: bool, cancel: &AtomicBool)
+    -> Result<(CallOutput, Option<[f64; 4]>), CoreError>
+{
+    // Observe completed gestures without adding delays between held events.
+    let observe = batch.wait != Some(0) && batch.steps.last().and_then(|g| g.last())
+        .is_some_and(|e| matches!(e["op"].as_str(), Some("click" | "scroll" | "key" | "text" | "up")));
+    if !observe {
+        let wait = batch.wait.unwrap_or_default();
+        return Ok((dispatch(c, batch, animations, wait, cancel), None));
+    }
+    let opts = match batch.wait {
+        Some(ms) => ObserveOpts { exact_wait_ms: ms, ..Default::default() },
+        None => ObserveOpts { settle_max_ms: 320, ..Default::default() },
+    };
+    let (mut data, observation, change) = observe_dispatch(c, cancel,
+        || Ok(dispatch(c, batch, animations, 0, cancel).data), opts)?;
+    if data["sent"] == true { data["observation"] = json!(observation); }
+    Ok((CallOutput::from_value(data), change))
+}
+
+fn dispatch(c: &Connection, mut batch: Batch, animations: bool, wait: u64, cancel: &AtomicBool) -> CallOutput {
     let mut state = c.input.lock().unwrap();
     let s = &mut *state;
     let mut receipts = vec![];
@@ -863,11 +1037,14 @@ pub(super) fn run(c: &Connection, mut batch: Batch, cancel: &AtomicBool) -> Call
     let mut sent = false;
     let mut attempted = false;
     let mut step = 1;
+    let mut scroll = None;
+    let mut page_bounds = None;
     let result = (|| -> Result<(), CoreError> {
         if c.desktop {
             return Err(CoreError::new("single_window_required"));
         }
         let status = c.read(json!({"op":"visual-check","token":c.token}), cancel)?;
+        if status["suspended"] == true { return Err(CoreError::new("suspended")); }
         if status["granted"] != true || !c.control.load(Ordering::Relaxed) {
             return Err(CoreError::new("control_required"));
         }
@@ -894,7 +1071,7 @@ pub(super) fn run(c: &Connection, mut batch: Batch, cancel: &AtomicBool) -> Call
         }
         if s.epoch != epoch && page {
             if s.held() {
-                s.release_page(c)?
+                s.release_page(c, Instant::now() + Duration::from_secs(2))?
             }
             s.pos = None;
             s.css = None;
@@ -912,6 +1089,20 @@ pub(super) fn run(c: &Connection, mut batch: Batch, cancel: &AtomicBool) -> Call
             s.sync(&r);
             r
         };
+        // Resolve an unpositioned wheel only after syncing the actual route.
+        // Keep the move and wheel in one logical step and expose both receipts.
+        if s.pos.is_none() && s.route != "system" {
+            if let Some(group) = batch.steps.iter_mut().find(|g| g.iter().any(|e|
+                matches!(e["op"].as_str(), Some("move" | "moveBy" | "scroll")))) {
+                if group[0]["op"] == "scroll" {
+                    let tail = c.tail.lock().unwrap();
+                    let frame = tail.raw.as_ref().ok_or_else(|| CoreError::new("refresh_view_first"))?;
+                    let [x,y,w,h] = crate::screen::viewport(&frame.meta());
+                    group.insert(0,json!({"op":"move","x":x+w*0.5,"y":y+h*0.5}));
+                }
+            }
+        }
+        let events = || batch.steps.iter().flatten();
         let moves = events().any(|e| {
             matches!(
                 e["op"].as_str(),
@@ -923,7 +1114,9 @@ pub(super) fn run(c: &Connection, mut batch: Batch, cancel: &AtomicBool) -> Call
         } else {
             None
         };
-        let relative_size = if batch.via == "window" && events().any(|e| e["op"] == "moveBy") {
+        page_bounds = geometry.as_ref().map(|g| g.bounds);
+        let relative_size = if matches!(batch.via.as_str(), "window" | "mouse")
+            && events().any(|e| e["op"] == "moveBy") {
             let info = c.read(json!({"op":"status"}), cancel)?;
             Some(
                 parse_f64_2(&info["size"])
@@ -962,30 +1155,20 @@ pub(super) fn run(c: &Connection, mut batch: Batch, cancel: &AtomicBool) -> Call
             }
         }
         step = 1;
-        if events().any(|e| e["op"] == "move")
-            && c.tail
-                .lock()
-                .unwrap()
-                .raw
-                .as_ref()
-                .is_none_or(|f| f.capture_epoch != epoch)
-        {
-            return Err(CoreError::new(if batch.points.is_empty() {
-                "refresh_view_first"
-            } else {
-                "stale_image"
-            }));
-        }
-        let mut check = !batch.points.is_empty();
         for (i, group) in batch.steps.iter().enumerate() {
             step = i + 1;
+            let point = group.first().filter(|e| e["op"] == "move" && group.len() > 1)
+                .map(|e| [e["x"].as_f64().unwrap(), e["y"].as_f64().unwrap()]);
+            if let Some(p) = point.filter(|_| animations && !s.held()) {
+                glide_to_target(c, true, p, None, None, cancel)?;
+            }
             for (event_index, e) in group.iter().enumerate() {
                 if cancelled(cancel, Some(&c.abort)) {
                     return Err(CoreError::new("aborted"));
                 }
                 let op = e["op"].as_str().unwrap();
                 let more = event_index + 1 < group.len() || i + 1 < batch.steps.len();
-                if matches!(op, "wait" | "hover") {
+                if op == "wait" {
                     c.begin_event(step, op, more, s, receipts.last())?;
                     c.wait_input(e["ms"].as_u64().unwrap(), cancel)?;
                     receipts.push(json!({"step":step,"op":op,"result":"completed"}));
@@ -993,19 +1176,8 @@ pub(super) fn run(c: &Connection, mut batch: Batch, cancel: &AtomicBool) -> Call
                 }
                 let actual = !matches!(op, "state" | "releaseAll");
                 if page && actual && !matches!(op, "keyUp" | "up") {
-                    check_page(c, cancel, None)?;
+                    check_page(c, cancel, Some(epoch))?;
                 }
-                let version = if check && actual {
-                    check = false;
-                    Some(c.tail.lock().unwrap().points_current(
-                        &c.channel,
-                        &c.session,
-                        &batch.points,
-                        cancel,
-                    )?)
-                } else {
-                    None
-                };
                 c.begin_event(step, op, more, s, receipts.last())?;
                 let releasing = op == "releaseAll" && s.held();
                 attempted = actual || releasing;
@@ -1014,8 +1186,8 @@ pub(super) fn run(c: &Connection, mut batch: Batch, cancel: &AtomicBool) -> Call
                 } else {
                     let id = new_uuid();
                     let mut q = request(c, s, e, &id);
-                    if let Some(v) = version {
-                        q["expectedVersion"] = json!(v)
+                    if WINDOWS && batch.automatic && batch.via == "window" && matches!(op, "click" | "scroll") {
+                        q["autoPointer"] = json!(true);
                     }
                     pending_id = Some(id.clone());
                     let mut r = c.read(q, cancel)?;
@@ -1029,19 +1201,51 @@ pub(super) fn run(c: &Connection, mut batch: Batch, cancel: &AtomicBool) -> Call
                 };
                 attempted = false;
                 sent |= actual || (op == "releaseAll" && releasing);
-                receipt["op"] = json!(op);
+                if animations && WINDOWS {
+                    let fx = match op {
+                        "click" => Some(json!({"kind":"click"})),
+                        "scroll" => Some(json!({"kind":"scroll","delta":e["dy"]})),
+                        "key" => Some(json!({"kind":"key","key":human_key_badge(e["key"].as_str().unwrap())})),
+                        "text" => Some(json!({"kind":"type","charCount":e["text"].as_str().unwrap().chars().count()})),
+                        "down" if group.len() == 4 && group[2]["op"] == "move" =>
+                            Some(json!({"kind":"drag","toX":group[2]["x"],"toY":group[2]["y"],"moveMs":group[2]["durationMs"]})),
+                        _ => None,
+                    };
+                    if let Some(mut fx) = fx {
+                        if let Some([x,y]) = s.pos {
+                            fx["x"] = json!(x);
+                            fx["y"] = json!(y);
+                        }
+                        emit_fx(c, true, fx);
+                    }
+                }
+                receipt["op"] = json!(if op == "text" { "type" } else { op });
                 receipt["step"] = json!(step);
                 receipts.push(receipt);
             }
             done += 1;
         }
-        if batch.wait > 0 {
-            c.wait_input(batch.wait, cancel)?;
+        let wheel = page && events().any(|e| e["op"] == "scroll");
+        let delay = if wheel && batch.wait.is_none() { 100 } else { wait };
+        if delay > 0 {
+            c.wait_input(delay, cancel)?;
+        }
+        if wheel {
+            // The receipt measures the document, not a nested scrolling panel.
+            if let (Some(g), Ok(after)) = (geometry, cdp(c, "Page.getLayoutMetrics", json!({}), Some(cancel))) {
+                scroll = document_scroll(&json!({"cssVisualViewport":g.vp}), &after);
+            }
         }
         Ok(())
     })();
     c.sync.0.lock().unwrap().progress = None;
     let mut out = json!({"ok":result.is_ok(),"via":batch.via,"done":done,"sent":sent});
+    let frame = c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta);
+    for receipt in &mut receipts { project_position(receipt, frame.as_ref()); }
+    if let Some((_, pixel)) = batch.last_click.filter(|(index, _)| *index < done) {
+        out["lastClickPoint"] = json!(pixel);
+    }
+    if let Some(measurement) = scroll { out["documentScroll"] = measurement; }
     if let Some(last) = receipts
         .iter()
         .rev()
@@ -1051,6 +1255,8 @@ pub(super) fn run(c: &Connection, mut batch: Batch, cancel: &AtomicBool) -> Call
         for k in [
             "result",
             "actionID",
+            "clickVia",
+            "scrollVia",
             "position",
             "buttons",
             "heldKeys",
@@ -1068,30 +1274,36 @@ pub(super) fn run(c: &Connection, mut batch: Batch, cancel: &AtomicBool) -> Call
         }
     }
     if let Err(err) = result {
-        out["error"] = json!(err.code);
-        out["step"] = json!(step);
-        if let Some(id) = pending_id.filter(|_| err.code != "stale_image") {
-            out["actionID"] = json!(id);
-            if err.code == "aborted" {
-                let _ = c.channel.call(
-                    json!({"op":"flow-stop","session":c.session,"action_id":id,"client":c.client}),
-                    &AtomicBool::new(false),
-                );
+        if err.code == "outside_webpage" {
+            let range = c.tail.lock().unwrap().raw.as_ref()
+                .and_then(|view| page_bounds.and_then(|bounds| page_point_range(&view.meta(), bounds)));
+            if let Some([l,t,r,b]) = range {
+                out["hint"] = json!(format!("Webpage coordinates (0..1000): x={l}..{r}, y={t}..{b}."));
             }
         }
-        if attempted && uncertain_dispatch(&err.code) {
+        out["error"] = json!(err.code);
+        out["step"] = json!(step);
+        // A native event can emit several packets (text, drag, double click).
+        if let Some(ref id) = pending_id {
+            out["actionID"] = json!(id);
+            if err.code == "aborted" {
+                c.stop_flow(id);
+            }
+        }
+        if attempted && (pending_id.is_some() || uncertain_dispatch(&err.code)) {
             out["sent"] = if sent || err.code == "foreground_changed_after_dispatch" {
                 json!(true)
             } else {
                 Value::Null
             };
+            out["hint"] = json!("Input may be incomplete. Check the target before repeating any action.");
         }
         // A handover transfers the same connection and its held gesture.
         // A user interruption, cancellation or delivery error still releases.
         if err.code == "handover" {
             out["inherited"] = json!(s.held());
             out["nextStep"] = json!(step);
-        } else if (attempted && err.code != "stale_image") || s.held() {
+        } else if attempted || s.held() {
             match release(c, s) {
                 Ok(()) => {
                     out["released"] = json!(true);
@@ -1122,7 +1334,6 @@ mod tests {
         ] {
             assert!(uncertain_dispatch(code));
         }
-        assert!(!uncertain_dispatch("stale_image"));
         assert!(!uncertain_dispatch("position_required"));
     }
     #[test]
@@ -1154,10 +1365,11 @@ mod tests {
             pixels: [100., 50., 400., 300.],
             image_size: [200, 150],
         };
-        let args = json!({"imageID":"id","actions":[{"op":"move","x":50,"y":20},{"op":"moveBy","dx":-63,"dy":29},{"op":"click","button":"right"}]});
+        let args = json!({"actions":[{"op":"move","x":50,"y":20},{"op":"moveBy","dx":-63,"dy":29},{"op":"click","button":"right"}]});
         let b = compile(&args, Some(&frame), true).unwrap();
         assert_eq!(b.via, "page");
-        assert_eq!(b.points, [[201. / 800., 91. / 600.]]);
+        assert_eq!(b.steps[0][0]["x"], 0.15);
+        assert!((b.steps[0][0]["y"].as_f64().unwrap() - 56. / 600.).abs() < 1e-12);
         assert_eq!(b.steps[1][0], json!({"op":"moveBy","dx":-63,"dy":29}));
         assert_eq!(b.steps[2][0]["button"], 3);
         assert_eq!(
@@ -1201,7 +1413,7 @@ mod tests {
         }
         let bad = json!({"actions":[{"op":"click"},{"op":"key","key":"A","button":2}]});
         assert_eq!(
-            compile(&bad, None, false).err().unwrap().code,
+            normalize_call("screen", &bad).unwrap_err().code,
             "invalid_action_fields"
         );
         assert!(compile(

@@ -772,16 +772,18 @@ impl Device {
         }
         Ok(())
     }
-    fn execute(&mut self, job: &Work) -> Result<Value> {
+    fn execute(&mut self, job: &Work, automation: Option<&Automation>) -> Result<Value> {
         let w = job.target;
         let q = &job.q;
         let event = &q["event"];
         let op = event["op"].as_str().context("invalid_input_op")?;
         let system = match q["via"].as_str() {
-            Some("window") => false,
+            Some("window" | "mouse") => false,
             Some("system") => true,
             _ => bail!("invalid_via"),
         };
+        let mut click_via = None;
+        let mut scroll_via = None;
         let check = || -> Result<()> {
             ensure!(!job.stop.load(Ordering::Acquire), "cancelled");
             ensure!(
@@ -802,9 +804,6 @@ impl Device {
         } else {
             check()?;
             if op != "state" {
-                if let Some((expected, version)) = &job.version {
-                    ensure!(version.load(Ordering::Acquire) == *expected, "stale_image");
-                }
                 ensure!(
                     !system || q["backgroundOnly"] != true,
                     "background_input_only"
@@ -836,7 +835,14 @@ impl Device {
                     } else {
                         None
                     };
+                    // Ordinary button mouse messages can activate a background
+                    // window. Use the exact hit's focus-free UIA action when
+                    // available. Explicit raw routes and held gestures stay raw.
+                    let invoke = !system && op == "click" && count == 1
+                        && event["button"] == 1 && q["autoPointer"] == true && !self.held()
+                        && field.is_none();
                     if let Some(h) = field {
+                        click_via = Some("caret");
                         let baseline = focus(w)?;
                         if rich_edit(h) || count == 2 {
                             Automation::new()?.place_caret(
@@ -862,7 +868,13 @@ impl Device {
                             baseline,
                             tab_pending: false,
                         });
+                    } else if invoke && automation.map(|api| api.click(w, self.screen(w)?, &check))
+                        .transpose()?.unwrap_or(false)
+                    {
+                        self.keyboard = None;
+                        click_via = Some("ax");
                     } else {
+                        if op == "click" { click_via = Some(if system { "system" } else { "mouse" }); }
                         for i in 0..count {
                             check()?;
                             let b = button(&event["button"])?;
@@ -875,7 +887,19 @@ impl Device {
                     }
                 }
                 "up" => self.up(w, button(&event["button"])?.number)?,
-                "scroll" => self.scroll(w, event)?,
+                "scroll" => {
+                    let (dx, dy) = axes(event)?;
+                    let occluded = !system && q["autoPointer"] == true && dx == 0 && dy != 0
+                        && !self.held() && !inside(w, unsafe { WindowFromPoint(self.screen(w)?) });
+                    if occluded {
+                        automation.context("uia_unavailable")?
+                            .scroll(w, self.screen(w)?, Some(-i64::from(dy)), &check)?;
+                        scroll_via = Some("ax");
+                    } else {
+                        self.scroll(w, event)?;
+                        scroll_via = Some(if system { "system" } else { "mouse" });
+                    }
+                }
                 "keyDown" | "keyUp" | "key" => {
                     let k = decode(event["key"].as_str().context("unsupported_key")?)?;
                     if op != "keyUp" {
@@ -897,18 +921,19 @@ impl Device {
                 .zip(w.bounds().ok())
                 .map(|(p, [l, t, b, h])| [(p.x - l) as f64 / b as f64, (p.y - t) as f64 / h as f64])
         };
-        Ok(
-            json!({"result":"dispatched","via":q["via"],"position":position,
+        let mut output = json!({"result":"dispatched","via":q["via"],"position":position,
             "heldKeys":self.keys.iter().map(|k|&k.name).collect::<Vec<_>>(),
             "buttons":self.buttons.iter().map(|b|b.number).collect::<Vec<_>>(),
             "supportedButtons":[1,2,3,4,5],"relativeMotion":if system{"system"}else{"windowPixels"},
-            "modifierState":if system{"system"}else{"messages"},"physicalCodes":true,"scanCodes":true,"virtualKeys":true}),
-        )
+            "modifierState":if system{"system"}else{"messages"},"physicalCodes":true,"scanCodes":true,"virtualKeys":true});
+        if let Some(via) = scroll_via { output["scrollVia"] = json!(via); }
+        if let Some(via) = click_via { output["clickVia"] = json!(via); }
+        Ok(output)
     }
-    pub(super) fn run(&mut self, job: &Work) -> Result<Value> {
+    pub(super) fn run(&mut self, job: &Work, automation: Option<&Automation>) -> Result<Value> {
         self.navigation_fallback = false;
         let before = focus(job.target).ok();
-        let mut result = self.execute(job);
+        let mut result = self.execute(job, automation);
         if let Ok(receipt) = &mut result {
             if self.navigation_fallback {
                 receipt["navigation"] = json!("keyMessage");

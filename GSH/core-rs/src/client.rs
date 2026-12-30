@@ -1,8 +1,8 @@
 //! Host-independent GSH client shared by `gsh-mcp` and `GSH-Local` in-process embedding.
 //! Exposes 4 unified surfaces: `vision` (observe/connect), `screen` (pixel/key/scroll/drag),
-//! `annotate` (click-through visual overlay), and `gsh` (accessibility controls).
+//! `annotate` (click-through visual overlay), and `control` (accessibility controls).
 use crate::{
-    chromium::{page_input, page_point, ChromiumSession, DomReadyCallback},
+    chromium::{page_history, page_point, ChromiumSession, DomReadyCallback},
     context::{match_outcome, validate_context, ContextJournal},
     job::JobGroup,
     native::{
@@ -11,14 +11,16 @@ use crate::{
     },
     program::{execute_program, ActionOutcome, IoCaps, ProgramIo, ProgramStepError},
     screen::{
-        annotations_need_frame, compile_annotations, pixel_to_source, screen_steps, CoreError,
+        compile_annotations, point_to_source, screen_steps, CoreError,
         FrameMeta, ScreenPlan,
     },
 };
 use serde_json::{json, Map, Value};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    env,
+    fs,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
@@ -29,29 +31,45 @@ use std::{
 
 mod actions;
 mod worker;
+pub use actions::uncertain_dispatch;
 pub use worker::{WorkerSession, WorkerSubmission, WorkerWatch};
+
+fn any_op(args: &Map<String, Value>, matches: impl Fn(&str) -> bool) -> bool {
+    args.get("op").and_then(Value::as_str).is_some_and(&matches)
+        || args.get("actions").and_then(Value::as_array).is_some_and(|events|
+            events.iter().any(|e| e["op"].as_str().is_some_and(&matches)))
+}
 
 pub fn sends_input(tool: &str, args: &Map<String, Value>) -> bool {
     match tool {
-        "screen" => ["x","y","toX","toY","dy","key","text","replace"].iter().any(|k| args.contains_key(*k))
-            || args.get("actions").and_then(Value::as_array).is_some_and(|events| {
-                events.iter().any(|e| !matches!(e["op"].as_str(), Some("state" | "wait" | "hover")))
-            }),
-        "gsh" => {
-            let writes = |op: Option<&str>| matches!(op, Some("press" | "check" | "set" | "reveal" | "center"));
-            let op = args.get("op").and_then(Value::as_str);
-            writes(op) || (op == Some("run") && args.get("steps").and_then(Value::as_array)
-                .is_some_and(|steps| steps.iter().any(|step| writes(step["op"].as_str()))))
-        }
+        "screen" => any_op(args, |op| !matches!(op, "state" | "wait")),
+        "control" => any_op(args, |op| matches!(op, "press" | "check" | "set" | "reveal" | "center")),
         _ => false,
     }
 }
 
-// A release goes to the existing held set even after the target repaints.
-pub fn needs_current_frame(tool: &str, args: &Map<String, Value>) -> bool {
-    sends_input(tool, args) && !(tool == "screen" && args.get("actions")
-        .and_then(Value::as_array).is_some_and(|events| events.iter().all(|e|
-            matches!(e["op"].as_str(), Some("up" | "keyUp" | "releaseAll" | "state" | "wait" | "hover")))))
+fn screen_actions(args: Map<String, Value>) -> Result<Value, CoreError> {
+    let input = action_list(args, &["via", "waitMs"])?;
+    for (index, event) in input["actions"].as_array().unwrap().iter().enumerate() {
+        actions::check_fields(event, index)?;
+    }
+    Ok(input)
+}
+
+// Normalize only the envelope. Single and batched events use the same compiler.
+fn action_list(mut args: Map<String, Value>, options: &[&str]) -> Result<Value, CoreError> {
+    let mut out = Map::new();
+    for key in options {
+        if let Some(v) = args.remove(*key) { out.insert((*key).into(), v); }
+    }
+    let events = match args.remove("actions") {
+        Some(_) if !args.is_empty() => return Err(CoreError::new("mixed_screen_actions")),
+        Some(Value::Array(a)) if !a.is_empty() && a.len() <= 256 => a,
+        None if args.contains_key("op") => vec![Value::Object(args)],
+        _ => return Err(CoreError::new("action_required")),
+    };
+    out.insert("actions".into(), Value::Array(events));
+    Ok(Value::Object(out))
 }
 
 const WINDOWS: bool = cfg!(windows);
@@ -368,15 +386,12 @@ pub fn browser_url(args: &Value) -> Result<String, CoreError> {
     parse_and_normalize_http_url(&raw)
 }
 
-pub fn source_rect_to_image_pixels(rect: [f64; 4], frame: &FrameMeta) -> Option<[i64; 4]> {
+pub fn source_rect_to_image_units(rect: [f64; 4], frame: &FrameMeta) -> Option<[i64; 4]> {
     let [vl, vt, vw, vh] = frame.pixels;
     if vw <= 0.0 || vh <= 0.0 {
         return None;
     }
-    let [iw, ih] = frame.image_size;
-    if iw == 0 || ih == 0 {
-        return None;
-    }
+    let (iw, ih) = (1000, 1000);
     let l = rect[0].max(vl);
     let t = rect[1].max(vt);
     let r = (rect[0] + rect[2]).min(vl + vw);
@@ -445,7 +460,7 @@ pub fn normalize_call(tool: &str, args: &Value) -> Result<Value, CoreError> {
     if let Some(w) = obj.get_mut("within").and_then(Value::as_object_mut) {
         normalize_role_obj(w);
     }
-    if let Some(steps) = obj.get_mut("steps").and_then(Value::as_array_mut) {
+    if let Some(steps) = obj.get_mut("actions").and_then(Value::as_array_mut) {
         for s in steps.iter_mut() {
             if let Some(so) = s.as_object_mut() {
                 normalize_role_obj(so);
@@ -472,6 +487,9 @@ pub fn normalize_call(tool: &str, args: &Value) -> Result<Value, CoreError> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        if action != "read" && ["mode", "within", "role", "contains", "limit"].iter().any(|k| obj.contains_key(*k)) {
+            return Err(CoreError::new("read_fields_only"));
+        }
         if action == "browser" && obj.contains_key("full") {
             obj.remove("full");
         }
@@ -488,7 +506,7 @@ pub fn normalize_call(tool: &str, args: &Value) -> Result<Value, CoreError> {
             .get("feedback")
             .and_then(Value::as_str)
             .map(str::to_string);
-        if fb.as_deref() == Some("context") && (action == "find" || (action == "elements" && obj.contains_key("query"))) {
+        if fb.as_deref() == Some("context") && action == "elements" && obj.contains_key("query") {
             return Err(CoreError::new("invalid_feedback"));
         }
         if action == "elements" && fb.as_deref() == Some("context") {
@@ -497,7 +515,6 @@ pub fn normalize_call(tool: &str, args: &Value) -> Result<Value, CoreError> {
             return Ok(Value::Object(obj));
         }
         if action == "elements" && fb.as_deref() == Some("controls") {
-            obj.remove("feedback");
             if !obj.contains_key("filter") {
                 obj.insert("filter".into(), json!({}));
             }
@@ -512,61 +529,11 @@ pub fn normalize_call(tool: &str, args: &Value) -> Result<Value, CoreError> {
         return Ok(Value::Object(obj));
     }
 
-    if tool == "gsh" && obj.get("op").and_then(Value::as_str) != Some("run") {
-        let op = obj
-            .get("op")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if op != "read" && ["within", "limit", "mode"].iter().any(|key| obj.contains_key(*key)) {
-            return Err(CoreError::new("read_fields_only"));
-        }
-        let direct_ref = matches!(op.as_str(), "press" | "set" | "center") && obj.contains_key("ref");
-        if direct_ref {
-            if obj.contains_key("name")
-                || obj.contains_key("contains")
-                || obj.contains_key("role")
-                || obj.contains_key("steps")
-            {
-                return Err(CoreError::new("choose_ref_or_name"));
-            }
-            return Ok(Value::Object(obj));
-        }
-        if obj.contains_key("ref") {
-            return Err(CoreError::new("choose_ref_or_name"));
-        }
-        if obj.contains_key("steps") {
-            return Err(CoreError::new("invalid_steps"));
-        }
-        if matches!(op.as_str(), "press" | "set") {
-            let has_name = obj
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            let has_contains = obj
-                .get("contains")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            if !has_name && !has_contains {
-                return Err(CoreError::new("name_required"));
-            }
-            if obj.contains_key("name") && obj.contains_key("contains") {
-                return Err(CoreError::new("invalid_contains"));
-            }
-        }
-        let mut step = Map::new();
-        step.insert("op".into(), json!(op));
-        for k in [
-            "role", "name", "contains", "text", "checked", "selected", "mode", "limit", "within",
-            "as", "ms", "stableMs",
-        ] {
-            if let Some(v) = obj.remove(k) {
-                step.insert(k.into(), v);
-            }
-        }
-        obj.insert("op".into(), json!("run"));
-        obj.insert("steps".into(), Value::Array(vec![Value::Object(step)]));
-        return Ok(Value::Object(obj));
+    if tool == "control" {
+        return action_list(obj, &[]);
+    }
+    if tool == "screen" {
+        return screen_actions(obj);
     }
 
     Ok(Value::Object(obj))
@@ -708,6 +675,14 @@ struct Connection {
 }
 
 impl Connection {
+    fn stop_flow(&self, id: &str) {
+        // Cleanup must reach the original session even after the user steers.
+        let _ = self.channel.call_with_stops_timeout(
+            json!({"op":"flow-stop","session":self.session,"action_id":id,"client":self.client}),
+            &AtomicBool::new(false), &[], Duration::from_secs(2),
+        );
+    }
+
     fn read(&self, mut params: Value, cancel: &AtomicBool) -> Result<Value, CoreError> {
         if cancelled(cancel, Some(&self.abort)) {
             return Err(CoreError::new("aborted"));
@@ -717,7 +692,15 @@ impl Connection {
         }
         let scan = WINDOWS && params["op"] == "ax";
         let document = params["document"] == true;
-        let result = self.channel.call(params, cancel)?.json;
+        let (input_stop, steering) = {
+            let st = self.sync.0.lock().unwrap();
+            (Arc::clone(&st.input_stop), st.steering.clone())
+        };
+        let mut stops: Vec<&AtomicBool> = vec![self.abort.as_ref(), input_stop.as_ref()];
+        if let Some(flag) = steering.as_deref() {
+            stops.push(flag);
+        }
+        let result = self.channel.call_with_stops(params, cancel, &stops)?.json;
         if scan {
             let bounds = result["items"].as_array().into_iter().flatten()
                 .filter_map(|item| Some((item["ref"].as_str()?.to_owned(), parse_f64_4(&item["bounds"])?)))
@@ -729,12 +712,14 @@ impl Connection {
 
     fn close(&self) -> Result<(), CoreError> {
         self.abort.store(true, Ordering::SeqCst);
-        actions::cleanup(self);
+        // Give an admitted action a short window to observe the stop flag and
+        // release any physical input before tearing down its transport.
+        actions::cleanup_bounded(self, Duration::from_secs(2));
+        self.channel.close();
         {
             self.tail.lock().unwrap().live = false;
             self.tail.lock().unwrap().raw = None;
         }
-        self.channel.close();
         let browser = self.browser.lock().unwrap().take();
         if let Some(b) = browser {
             return b.close();
@@ -753,6 +738,7 @@ struct SyncState {
     worker: Option<worker::ActiveWorker>,
     busy: bool,
     stream_sampling: bool,
+    input_stop: Arc<AtomicBool>,
 }
 
 struct BusyGuard<'a>(&'a (Mutex<SyncState>, Condvar));
@@ -763,6 +749,10 @@ impl Drop for BusyGuard<'_> {
         st.busy = false;
         st.retiring = false;
         st.progress = None;
+        // A release request raises this flag to interrupt an in-flight action.
+        // Clear it at the action boundary so a bounded release timeout cannot
+        // poison the next independent call.
+        st.input_stop.store(false, Ordering::SeqCst);
         cv.notify_all();
     }
 }
@@ -884,8 +874,16 @@ impl GshClient {
     /// End a held gesture on user interruption between calls. This uses the
     /// original route, including when the window has since lost foreground.
     pub fn release_input(&self) -> Result<bool, CoreError> {
+        {
+            let st = self.sync.0.lock().unwrap();
+            if st.busy {
+                // Only the busy call can lower its stop flag. Acquiring the
+                // held-state lock doesn't mean a legacy action has finished.
+                st.input_stop.store(true, Ordering::SeqCst);
+            }
+        }
         match self.current_conn() {
-            Some(c) => actions::release_held(&c),
+            Some(c) => actions::release_held_bounded(&c, Duration::from_secs(2)),
             None => Ok(false),
         }
     }
@@ -904,7 +902,7 @@ impl GshClient {
         self.call_with_worker(tool, args, cancel, None)
     }
 
-    pub(crate) fn call_with_worker(&self, tool: &str, mut args: Value, cancel: &AtomicBool,
+    pub(crate) fn call_with_worker(&self, tool: &str, args: Value, cancel: &AtomicBool,
         submission: Option<&WorkerSubmission>) -> Result<CallOutput, CoreError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(CoreError::new("aborted"));
@@ -929,50 +927,16 @@ impl GshClient {
             st.busy = true;
         }
         let _guard = BusyGuard(&self.sync);
-        let input = submission.filter(|_| args.as_object().is_some_and(|a| sends_input(tool, a)));
-        // Sampling updates the tail before the asynchronous Local callback.
-        // Compare inside the busy interval, before touching held input.
-        if let Some((ticket, id)) = input.and_then(|s| s.image_id().map(|id| (s, id)))
-            .filter(|_| args.as_object().is_some_and(|a| needs_current_frame(tool, a)))
-        {
-            let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
-            // The native capture can advance before the stream samples it,
-            // or while streaming is off. Recheck the actual view, including
-            // keyboard and element actions that have no native point guard.
-            // Identical pixels and changes outside the crop keep the old ID.
-            if !args.as_object().is_some_and(|a| ticket.can_recheck(tool,a)) {
-                match sample_conn(&c,cancel,false) {
-                    Ok(mut fresh) if fresh.png.is_some() && fresh.data["imageID"] != id => {
-                        fresh.merge_json(json!({"ok":false,"sent":false,"error":"stale_image"}));
-                        return Ok(fresh);
-                    }
-                    Err(e) if e.code == "frame_changed" => {
-                        let mut fresh = sample_conn(&c,cancel,true)?;
-                        fresh.merge_json(json!({"ok":false,"sent":false,"error":"stale_image"}));
-                        return Ok(fresh);
-                    }
-                    Err(e) => return Err(e),
-                    Ok(_) => {}
-                }
-            }
-            let verified = {
-                let tail = c.tail.lock().unwrap();
-                tail.raw.as_ref().and_then(|frame| {
-                    if frame.image_id == id { Some(id.to_owned()) }
-                    else { ticket.recheck(&c, tool, &args, frame, cancel) }
-                })
-            };
-            let Some(id) = verified else {
-                let mut fresh = self.dispatch_op("vision", json!({"action":"view"}), cancel, None, true)?;
-                fresh.merge_json(json!({"ok":false,"sent":false,"error":"stale_image"}));
-                return Ok(fresh);
-            };
-            if tool == "screen" && args.get("imageID").is_none() && (args.get("x").is_some()
-                || args["actions"].as_array().is_some_and(|a| a.iter().any(|e| e["op"] == "move"))) {
-                args["imageID"] = json!(id);
-            }
+        // Admission consumes the sequence. While busy, no other caller can
+        // install a new connection. Reject before sampling, releasing, or
+        // attributing a receipt to a different window.
+        if submission.is_some_and(|s| !s.matches_source(self.current_conn().as_deref())) {
+            return Ok(CallOutput::from_value(json!({
+                "ok": false, "sent": false, "error": "stale_connection"
+            })));
         }
-        let batch = tool == "screen" && args.get("actions").is_some();
+        let input = submission.filter(|_| args.as_object().is_some_and(|a| sends_input(tool, a)));
+        let batch = tool == "screen";
         let mut output = self.call_inner(tool, args, cancel);
         if batch && (output.is_err() || cancel.load(Ordering::Relaxed)) {
             if let Some(c) = self.current_conn() {
@@ -999,31 +963,208 @@ impl GshClient {
         self.current.lock().unwrap().clone()
     }
 
+    #[cfg(windows)]
+    fn resolve_windows_application(app: &str) -> Result<PathBuf, CoreError> {
+        let name = app.trim();
+        let name = name.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(name);
+        if name.trim().is_empty() {
+            return Err(CoreError::new("app_required"));
+        }
+        let missing = || CoreError::new("app_not_found");
+        let lower = name.to_lowercase();
+        let shortcut = lower.ends_with(".lnk") || lower.ends_with(".url");
+        let binary = lower.ends_with(".exe") || lower.ends_with(".com");
+        // An explicit path is a single target. Never reuse its basename to
+        // select a different installed application when the path is missing.
+        if name.contains(['\\', '/', ':']) {
+            let path = Path::new(name);
+            if !(shortcut || binary) || !path.is_file() {
+                return Err(missing());
+            }
+            return std::path::absolute(path).map_err(|_| missing());
+        }
+        if name.contains(['*', '?', '"']) {
+            return Err(missing());
+        }
+
+        if !shortcut {
+            let key = lower.strip_suffix(".exe").unwrap_or(&lower);
+            let system = match key {
+                "notepad" => Some("notepad.exe"),
+                "calc" | "calculator" => Some("calc.exe"),
+                "mspaint" | "paint" => Some("mspaint.exe"),
+                _ => None,
+            };
+            if let (Some(root), Some(file)) = (env::var_os("SystemRoot"), system) {
+                let path = PathBuf::from(root).join("System32").join(file);
+                if path.is_file() { return Ok(path); }
+            }
+            let browser = match key {
+                "chrome" | "google chrome" | "googlechrome" => Some(r"Google\Chrome\Application\chrome.exe"),
+                "edge" | "msedge" | "microsoft edge" | "microsoftedge" => Some(r"Microsoft\Edge\Application\msedge.exe"),
+                "chrome canary" | "google chrome canary" => Some(r"Google\Chrome SxS\Application\chrome.exe"),
+                _ => None,
+            };
+            if let Some(relative) = browser {
+                let user = env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(r"AppData\Local"));
+                for root in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].into_iter()
+                    .filter_map(env::var_os).map(PathBuf::from).chain(user)
+                {
+                    let path = root.join(relative);
+                    if path.is_file() { return Ok(path); }
+                }
+            }
+        }
+
+        let executable = if binary || shortcut { name.to_owned() } else { format!("{name}.exe") };
+        let apps = env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join(r"Microsoft\WindowsApps"));
+        let path = env::var_os("PATH").unwrap_or_default();
+        for dir in env::split_paths(&path).chain(apps).filter(|dir| dir.is_absolute()) {
+            let file = dir.join(&executable);
+            if file.is_file() { return Ok(file); }
+        }
+        if binary { return Err(missing()); }
+
+        // A friendly name must identify exactly one shortcut. Directory
+        // enumeration order, punctuation and substrings are not identity.
+        let key = lower.strip_suffix(".lnk").or_else(|| lower.strip_suffix(".url")).unwrap_or(&lower);
+        let mut found: Option<PathBuf> = None;
+        for (base, relative, max_depth) in [
+            ("USERPROFILE", "Desktop", 0), ("PUBLIC", "Desktop", 0),
+            ("APPDATA", r"Microsoft\Windows\Start Menu\Programs", 8),
+            ("ProgramData", r"Microsoft\Windows\Start Menu\Programs", 8),
+        ] {
+            let Some(root) = env::var_os(base) else { continue };
+            let root = PathBuf::from(root).join(relative);
+            let mut pending = vec![(root, 0u8)];
+            while let Some((dir, depth)) = pending.pop() {
+                if depth > max_depth { continue; }
+                let Ok(entries) = fs::read_dir(dir) else { continue };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(kind) = entry.file_type() else { continue };
+                    if kind.is_dir() {
+                        pending.push((path, depth + 1));
+                    } else if kind.is_file()
+                        && path.extension().is_some_and(|v| v.eq_ignore_ascii_case("lnk") || v.eq_ignore_ascii_case("url"))
+                        && (!shortcut || path.file_name().and_then(|v| v.to_str()).is_some_and(|v| v.to_lowercase() == lower))
+                        && path.file_stem().and_then(|v| v.to_str()).is_some_and(|v| v.to_lowercase() == key)
+                    {
+                        if let Some(previous) = found.as_ref() {
+                            // Installed apps often put the same shortcut in both locations.
+                            if previous.extension() == path.extension()
+                                && entry.metadata().is_ok_and(|m| m.len() <= 65536)
+                                && fs::metadata(previous).is_ok_and(|m| m.len() <= 65536)
+                                && fs::read(previous).is_ok_and(|a| fs::read(&path).is_ok_and(|b| a == b))
+                            { continue; }
+                            return Err(CoreError::new("ambiguous_app"));
+                        }
+                        found = Some(path);
+                    }
+                }
+            }
+        }
+        found.ok_or_else(missing)
+    }
+
+    fn launch_application(&self, args: &Value, cancel: &AtomicBool) -> Result<CallOutput, CoreError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::new("aborted"));
+        }
+        let app = args
+            .get("app")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| CoreError::new("app_required"))?;
+        let argv: Vec<&str> = match args.get("args") {
+            None => Vec::new(),
+            Some(Value::Array(values)) => values
+                .iter()
+                .map(|value| value.as_str().ok_or_else(|| CoreError::new("invalid_launch_args")))
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err(CoreError::new("invalid_launch_args")),
+        };
+
+        #[cfg(any(windows, target_os = "macos"))]
+        let spawn = |command: &mut std::process::Command| {
+            if cancel.load(Ordering::Acquire) {
+                return Err(CoreError::new("aborted"));
+            }
+            self.sync.0.lock().unwrap().check_input()?;
+            command.spawn().map_err(|_| CoreError::new("launch_failed"))
+        };
+        #[cfg(windows)]
+        let (pid, platform, executable) = {
+            let executable = Self::resolve_windows_application(app)?;
+            let executable_name = executable.to_string_lossy().into_owned();
+            let shortcut = executable
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case("lnk") || value.eq_ignore_ascii_case("url"));
+            let mut command = if shortcut {
+                if !argv.is_empty() { return Err(CoreError::new("invalid_launch_args")); }
+                let mut command = std::process::Command::new("explorer.exe");
+                command.arg(&executable);
+                command
+            } else {
+                std::process::Command::new(&executable)
+            };
+            command.args(argv);
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let child = spawn(&mut command)?;
+            (child.id(), "windows", executable_name)
+        };
+        #[cfg(target_os = "macos")]
+        let (pid, platform, executable) = {
+            let mut command = std::process::Command::new("/usr/bin/open");
+            command.arg("-a").arg(app);
+            if !argv.is_empty() {
+                command.arg("--args").args(argv);
+            }
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let child = spawn(&mut command)?;
+            (child.id(), "macos", app.to_owned())
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = (app, argv);
+            return Err(CoreError::new("windows_required"));
+        }
+
+        #[cfg(any(windows, target_os = "macos"))]
+        Ok(CallOutput::from_value(json!({
+            "ok": true,
+            "result": "launched",
+            "app": app,
+            "executable": executable,
+            "pid": pid,
+            "platform": platform,
+            "hint": "Call vision windows, then connect to the new window before using screen or control. If no matching window appears, report that blocker."
+        })))
+    }
+
     fn call_inner(
         &self,
-        mut tool: &str,
+        tool: &str,
         mut args: Value,
         cancel: &AtomicBool,
     ) -> Result<CallOutput, CoreError> {
+        if tool == "vision" && args["action"] == "launch" {
+            return self.launch_application(&args, cancel);
+        }
         if tool == "annotate" {
             let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
             if !WINDOWS {
                 return Err(CoreError::new("windows_required"));
             }
-            let has_marks = args
-                .get("marks")
-                .and_then(Value::as_array)
-                .is_some_and(|m| !m.is_empty());
-            let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
             let frame_meta = c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta);
-            let needs_frame = (!clear || has_marks) && annotations_need_frame(&args);
-            if needs_frame {
-                let raw_epoch = c.tail.lock().unwrap().raw.as_ref().map(|r| r.capture_epoch);
-                let cur_state = c.read(json!({ "op": "visual-check", "token": c.token }), cancel)?;
-                if raw_epoch.is_none() || cur_state["captureEpoch"].as_u64() != raw_epoch {
-                    return Err(CoreError::new("refresh_view_first"));
-                }
-            }
             let mut payload = compile_annotations(&args, frame_meta.as_ref())?;
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("op".into(), json!("annotate"));
@@ -1037,87 +1178,25 @@ impl GshClient {
         let mut actions = None;
         if tool == "screen" {
             let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
-            let obj = args.as_object().cloned().unwrap_or_default();
-            let mut fb_fields = Map::new();
-            let mut act_fields = Map::new();
-            for (k, v) in obj {
-                if matches!(
-                    k.as_str(),
-                    "feedback" | "filter" | "until" | "timeoutMs" | "since" | "document"
-                ) {
-                    fb_fields.insert(k, v);
-                } else {
-                    act_fields.insert(k, v);
-                }
-            }
-            let has_action = act_fields.keys().any(|k| k != "imageID");
+            let input = normalize_call("screen", &args)?;
+
             let has_page = c.page_session.lock().unwrap().is_some();
-            let batch = act_fields.contains_key("actions");
-            if has_page && !batch
-                && c.needs_view.load(Ordering::Relaxed)
-                && !act_fields.contains_key("imageID")
-                && has_action
-            {
-                let _ = sample_conn(&c, cancel, true)?;
-            }
             let frame_meta = c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta);
-            let needs_view = c.needs_view.load(Ordering::Relaxed);
-            let stale = act_fields.get("imageID").is_some_and(|want| {
-                needs_view
-                    || frame_meta
-                        .as_ref()
-                        .is_none_or(|f| want.as_str() != Some(f.image_id.as_str()))
-            });
-            let refresh = |stale: bool| -> Result<CallOutput, CoreError> {
-                let mut fresh = self.dispatch_op("vision", json!({ "action": "view" }), cancel, None, true)?;
-                fresh.merge_json(json!({
-                    "ok": false,
-                    "sent": false,
-                    "error": if stale { "stale_image" } else { "refresh_view_first" },
-                    "hint": "No input sent. Check this fresh screenshot before choosing an action."
-                }));
-                Ok(fresh)
-            };
-            if stale && batch { actions::cleanup(&c); }
-            if stale || ((needs_view || frame_meta.is_none()) && has_action && !batch) {
-                return refresh(stale);
-            }
-            if batch {
-                let input = Value::Object(act_fields);
-                let frame = frame_meta.as_ref().filter(|_| !needs_view);
-                match actions::compile(&input, frame, has_page) {
-                    Ok(plan) => actions = Some(plan),
-                    Err(e) => {
-                        if e.code == "refresh_view_first" { actions::cleanup(&c); return refresh(false); }
-                        return Err(e);
-                    }
-                }
-                args = Value::Object(fb_fields);
+            let frame = frame_meta.as_ref();
+            let direct = matches!(input["via"].as_str(), Some("ax"))
+                || (input.get("via").is_none() && !has_page
+                    && (c.desktop || c.isolated.load(Ordering::Relaxed) || c.background_only));
+            if direct {
+                let plan = screen_steps(&input, frame)?;
+                screen_plan = Some(plan);
             } else {
-                let check_pixels = act_fields.contains_key("imageID") && act_fields.contains_key("x");
-                let plan = screen_steps(&Value::Object(act_fields), frame_meta.as_ref())?;
-                if WINDOWS && !has_page && plan.steps.iter().any(|s| s["delta"].as_i64().is_some_and(|v| v.unsigned_abs() > 32767)) {
-                    return Err(CoreError::new("invalid_scroll"));
-                }
-                for key in plan.steps.iter().filter_map(|s| s["key"].as_str()) {
-                    if has_page {
-                        crate::chromium::validate_page_key(key)?;
-                    } else if WINDOWS && !crate::screen::native_key_supported(key) {
-                        return Err(CoreError::new("unsupported_key"));
-                    }
-                }
-                if plan.view_only {
-                    tool = "vision";
-                    fb_fields.insert("action".into(), json!("view"));
-                    args = Value::Object(fb_fields);
-                } else {
-                    screen_plan = Some((plan, check_pixels));
-                    args = Value::Object(fb_fields);
-                }
+                actions = Some(actions::compile(&input, frame, has_page)?);
             }
+            args = json!({});
+        } else {
+            args = normalize_call(tool, &args)?;
         }
 
-        args = normalize_call(tool, &args)?;
         let mut input_obj = args.as_object().cloned().unwrap_or_default();
         let mode = input_obj.remove("feedback");
         let filter = input_obj.remove("filter");
@@ -1137,6 +1216,7 @@ impl GshClient {
         let recall = tool == "vision" && action_str == "recall";
         let feedback_val = match mode {
             Some(m) => Some(m),
+            None if action_str == "elements" => Some(json!("both")),
             None if !live && !recall && (until.is_some() || since.is_some()) => {
                 Some(json!("context"))
             }
@@ -1184,12 +1264,11 @@ impl GshClient {
             return Err(CoreError::new("context_required"));
         }
 
-        let finding = tool == "vision" && (action_str == "find"
-            || (action_str == "elements" && input_obj.contains_key("query")));
+        let finding = tool == "vision" && action_str == "elements" && input_obj.contains_key("query");
         if finding && compact {
             return Err(CoreError::new("invalid_feedback"));
         }
-        let listing = tool == "vision" && (action_str == "elements" || finding);
+        let listing = tool == "vision" && action_str == "elements";
         if finding && input_obj.get("query").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
             return Err(CoreError::new("query_required"));
         }
@@ -1198,7 +1277,7 @@ impl GshClient {
         }
         let looking = tool == "vision" && matches!(action_str.as_str(), "view" | "wait");
         let connection = tool == "vision" && matches!(action_str.as_str(), "browser" | "connect");
-        let action = tool == "screen" || tool == "gsh";
+        let action = tool == "screen" || tool == "control";
 
         if let Some(doc_v) = input_obj.get("document") {
             if !WINDOWS
@@ -1309,36 +1388,18 @@ impl GshClient {
 
         let (mut result, raw_change) = if let Some(batch) = actions {
             let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
-            let mut result = actions::run(&c, batch, cancel);
-            if result.data["error"] == "stale_image" && result.data["sent"] == false {
-                c.needs_view.store(true, Ordering::Relaxed);
-                match sample_conn(&c, cancel, true) {
-                    Ok(shot) => result.merge_output(shot),
-                    Err(e) => result.data["viewError"] = json!(e.code),
-                }
-                return Ok(result);
+            let was_background = foreground(&c, cancel) == Some(false);
+            let (mut result, change) = actions::run(&c, batch, self.action_animations(), cancel)?;
+            if was_background && result.data["sent"] == true && foreground(&c, cancel) == Some(true) {
+                result.data["foregroundChanged"] = json!(true);
             }
-            (result, None)
-        } else if let Some((plan, check_pixels)) = screen_plan {
+            (result, change)
+        } else if let Some(plan) = screen_plan {
             let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
             if c.input.lock().unwrap().held() {
-                return Err(CoreError::with_hint("input_route_held", "Finish held input with actions up, keyUp or releaseAll before using legacy screen input."));
+                return Err(CoreError::with_hint("input_route_held", "Finish held input with actions up, keyUp or releaseAll before changing input routes."));
             }
-            let (mut output, change) = run_screen(&c, &plan, self.action_animations(), check_pixels, cancel);
-            if check_pixels && output.data["done"] == 0 && output.data["error"] == "refresh_view_first" {
-                output.data["error"] = json!("stale_image");
-                output.data.as_object_mut().unwrap().remove("actionID");
-            }
-            if output.data["error"] == "stale_image" && output.data["done"] == 0 {
-                c.needs_view.store(true, Ordering::Relaxed);
-                output.data["sent"] = json!(false);
-                output.data["hint"] = json!("No input sent. Check the fresh screenshot before choosing an action.");
-                match sample_conn(&c, cancel, true) {
-                    Ok(shot) => output.merge_output(shot),
-                    Err(e) => output.data["viewError"] = json!(e.code),
-                }
-                return Ok(output);
-            }
+            let (output, change) = run_screen(&c, &plan, self.action_animations(), cancel);
             (output, change)
         } else {
             (self.dispatch_op(tool, input, cancel, first_controls, true)?, None)
@@ -1370,32 +1431,15 @@ impl GshClient {
                 return Ok(result);
             }
         }
-        if compact {
-            c.needs_view.store(true, Ordering::Relaxed);
-            match context_feedback(&c, &options, cancel, result.data.clone(), None) {
-                Ok(v) => {
-                    result.data = v;
-                    if let Some(meta) = page_metadata(&c, cancel) {
-                        result.merge_json(meta);
-                    }
-                    return Ok(result);
-                }
-                Err(e) => {
-                    result.merge_json(json!({ "contextError": e.code }));
-                    return Ok(result);
-                }
-            }
-        }
-        if feedback_str == Some("controls") {
-            c.needs_view.store(true, Ordering::Relaxed);
-        } else if action {
+        {
             c.needs_view.store(true, Ordering::Relaxed);
             match sample_conn(&c, cancel, true) {
                 Ok(shot) => {
                     let frame_meta = c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta);
                     let change_rect = raw_change
-                        .and_then(|rc| frame_meta.as_ref().and_then(|fm| source_rect_to_image_pixels(rc, fm)));
+                        .and_then(|rc| frame_meta.as_ref().and_then(|fm| source_rect_to_image_units(rc, fm)));
                     result.merge_output(shot);
+                    project_image_bounds(&mut result, frame_meta.as_ref());
                     if let Some(cr) = change_rect {
                         result.merge_json(json!({ "changeRect": cr }));
                     }
@@ -1405,17 +1449,6 @@ impl GshClient {
                 }
             }
         }
-        if matches!(feedback_str, Some("controls" | "both")) {
-            let document = options.get("document").and_then(Value::as_bool);
-            match supplemental_controls(&c, filter.as_ref(), document, cancel, None, feedback_str == Some("both")) {
-                Ok(ctrl) => result.merge_json(ctrl),
-                Err(e) => result.merge_json(json!({ "controlsError": e.code })),
-            }
-            if let Some(meta) = page_metadata(&c, cancel) {
-                result.merge_json(meta);
-            }
-        }
-        add_image_bounds(&mut result, &c);
         Ok(result)
     }
 
@@ -1596,7 +1629,9 @@ impl GshClient {
                 "elements" => Ok(CallOutput::from_value(elements_conn(&c, &args, cancel)?)),
                 "receipt" => {
                     let action_id = args.get("actionID").cloned().unwrap_or(Value::Null);
-                    let r = c.read(json!({ "op": "receipt", "action_id": action_id }), cancel)?;
+                    let mut r = c.read(json!({ "op": "receipt", "action_id": action_id }), cancel)?;
+                    let frame = c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta);
+                    actions::project_position(&mut r, frame.as_ref());
                     Ok(CallOutput::from_value(r))
                 }
                 "audio" => {
@@ -1613,7 +1648,7 @@ impl GshClient {
                     }
                     Ok(CallOutput::from_value(c.read(Value::Object(q), cancel)?))
                 }
-                "control" => {
+                "control" if tool == "vision" => {
                     if !c.desktop {
                         return Err(CoreError::new("display_required"));
                     }
@@ -1630,7 +1665,7 @@ impl GshClient {
                         let x = args["x"].as_i64().unwrap_or(-1);
                         let y = args["y"].as_i64().unwrap_or(-1);
                         let frame = c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta);
-                        let p = pixel_to_source(x, y, frame.as_ref())?;
+                        let p = point_to_source(x, y, frame.as_ref())?;
                         let wins = c.read(json!({ "op": "windows" }), cancel)?;
                         target_window = Some(window_at(&wins, p.0, p.1)?);
                     }
@@ -1672,7 +1707,7 @@ impl GshClient {
                                 .get("overview")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
-                            tail.set_crop(Some(rect), ov)?;
+                            tail.set_crop(Some(rect.map(|n| n / 1000.)), ov)?;
                         }
                         if args.get("full").and_then(Value::as_bool) == Some(true) {
                             tail.set_crop(None, false)?;
@@ -1701,7 +1736,14 @@ impl GshClient {
                     }
                     Ok(out)
                 }
-                "gsh" => Ok(CallOutput::from_value(run_program(
+                "read" => {
+                    let mut step = args;
+                    step.as_object_mut().unwrap().remove("action");
+                    step["op"] = json!("read");
+                    step["as"] = json!("result");
+                    Ok(CallOutput::from_value(run_program(&c, &json!({"actions":[step]}), false, cancel)?))
+                }
+                "control" => Ok(CallOutput::from_value(run_program(
                     &c,
                     &args,
                     self.action_animations(),
@@ -2295,7 +2337,7 @@ impl GshClient {
                 }
                 c.needs_view.store(false, Ordering::Relaxed);
                 last_pushed_at = Some(Instant::now());
-                let change_rect = change_box.and_then(|cb| source_rect_to_image_pixels(cb, &meta));
+                let change_rect = change_box.and_then(|cb| source_rect_to_image_units(cb, &meta));
                 // A consumer may itself make a tool call from its callback.
                 drop(sampling);
                 let ts = SystemTime::now()
@@ -2479,7 +2521,7 @@ fn check_background(c: &Connection, cancel: &AtomicBool) -> Result<(), CoreError
     Ok(())
 }
 
-fn check_page(c: &Connection, cancel: &AtomicBool, view: Option<&CapturedFrame>) -> Result<(), CoreError> {
+fn check_page(c: &Connection, cancel: &AtomicBool, epoch: Option<u64>) -> Result<(), CoreError> {
     let browser = c
         .browser
         .lock()
@@ -2492,7 +2534,21 @@ fn check_page(c: &Connection, cancel: &AtomicBool, view: Option<&CapturedFrame>)
         .unwrap()
         .clone()
         .ok_or_else(|| CoreError::new("page_changed"))?;
-    let targets = browser.call("Target.getTargets", json!({}), None, Some(cancel))?;
+    let (input_stop, steering) = {
+        let st = c.sync.0.lock().unwrap();
+        (Arc::clone(&st.input_stop), st.steering.clone())
+    };
+    let mut stops: Vec<&AtomicBool> = vec![c.abort.as_ref(), input_stop.as_ref()];
+    if let Some(flag) = steering.as_deref() {
+        stops.push(flag);
+    }
+    let targets = browser.call_with_stops(
+        "Target.getTargets",
+        json!({}),
+        None,
+        Some(cancel),
+        &stops,
+    )?;
     let pages: Vec<&Value> = targets["targetInfos"]
         .as_array()
         .map(|a| {
@@ -2511,8 +2567,8 @@ fn check_page(c: &Connection, cancel: &AtomicBool, view: Option<&CapturedFrame>)
     if st["suspended"].as_bool() == Some(true) {
         return Err(CoreError::new("suspended"));
     }
-    if let Some(v) = view {
-        if st["captureEpoch"].as_u64() != Some(v.capture_epoch) {
+    if let Some(expected) = epoch {
+        if st["captureEpoch"].as_u64() != Some(expected) {
             return Err(CoreError::new("refresh_view_first"));
         }
     }
@@ -2556,17 +2612,16 @@ fn document_scroll_uses_observed_offsets_even_when_the_page_hits_an_edge() {
     assert!(document_scroll(&page(0), &json!({})).is_none());
 }
 
-// page_point tests pixel centers, unlike drawing a rectangle that covers
-// every partially overlapping pixel. Use the same forward mapping at edges.
-fn page_pixel_range(frame: &FrameMeta, bounds: [f64; 4]) -> Option<[i64; 4]> {
+// Report the actual inclusive range of valid normalized page coordinates.
+fn page_point_range(frame: &FrameMeta, bounds: [f64; 4]) -> Option<[i64; 4]> {
     let mut range = [0; 4];
     for axis in 0..2 {
         let first = |edge: f64| -> Option<i64> {
-            let (mut lo, mut hi) = (0, frame.image_size[axis] as i64);
+            let (mut lo, mut hi) = (0, 1001i64);
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
                 let (x, y) = if axis == 0 { (mid, 0) } else { (0, mid) };
-                let (sx, sy) = crate::screen::pixel_to_source(x, y, Some(frame)).ok()?;
+                let (sx, sy) = crate::screen::point_to_source(x, y, Some(frame)).ok()?;
                 if [sx, sy][axis] * frame.size[axis] < edge {
                     lo = mid + 1;
                 } else {
@@ -2590,102 +2645,8 @@ fn page_pixels_respect_crop_scale_and_exclusive_edge() {
         image_id: "f".into(), size: [1200., 900.],
         pixels: [100., 40., 1000., 800.], image_size: [500, 400],
     };
-    assert_eq!(page_pixel_range(&frame, [0., 80., 901., 800.]), Some([0, 20, 399, 399]));
-    assert_eq!(page_pixel_range(&frame, [0., 0., 100., 40.]), None);
-}
-
-fn dispatch_version(c: &Connection, step: &Value, cancel: &AtomicBool) -> Result<u64, CoreError> {
-    let coord = |key: &str| step[key].as_f64().ok_or_else(|| CoreError::new("point_required"));
-    let mut points = vec![[coord("x")?, coord("y")?]];
-    if step["op"] == "drag" {
-        points.push([coord("toX")?, coord("toY")?]);
-    }
-    c.tail.lock().unwrap().points_current(&c.channel, &c.session, &points, cancel)
-}
-
-fn send_page_input(
-    c: &Connection,
-    q: &Value,
-    view: &CapturedFrame,
-    cancel: &AtomicBool,
-    scroll_before: &mut Option<Value>,
-    check_pixels: bool,
-) -> Result<Value, CoreError> {
-    let browser = c
-        .browser
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| CoreError::new("browser_closed"))?;
-    let page = c
-        .page_session
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| CoreError::new("page_changed"))?;
-    let point = if q.get("x").is_some() {
-        let scan = elements_conn(c, &json!({ "document": true }), cancel)?;
-        let bounds = scan["items"]
-            .as_array()
-            .and_then(|items| items.iter().find(|i| i["role"].as_str() == Some("AXDocument")))
-            .and_then(|doc| parse_f64_4(&doc["bounds"]));
-        let metrics = browser.call(
-            "Page.getLayoutMetrics",
-            json!({}),
-            Some(&page.session_id),
-            Some(cancel),
-        )?;
-        let qx = q["x"].as_f64().unwrap_or(f64::NAN);
-        let qy = q["y"].as_f64().unwrap_or(f64::NAN);
-        let point = page_point(qx, qy, view.size, bounds, metrics.get("cssVisualViewport"))
-            .map_err(|mut e| {
-                if e.code == "outside_webpage" {
-                    e.hint = Some(match bounds.and_then(|b| page_pixel_range(&view.meta(), b)) {
-                        Some([l, t, r, b]) => format!(
-                            "Only webpage pixels x={l}..{r}, y={t}..{b} (inclusive) in the input screenshot accept clicks. Browser chrome is outside the page."
-                        ),
-                        None => "No webpage pixels in this crop. Request a full screenshot.".into(),
-                    });
-                }
-                e
-            })?;
-        if q["op"] == "drag" {
-            let end = page_point(
-                q["toX"].as_f64().unwrap_or(f64::NAN),
-                q["toY"].as_f64().unwrap_or(f64::NAN),
-                view.size, bounds, metrics.get("cssVisualViewport"),
-            )?;
-            check_page(c, cancel, Some(view))?;
-            if check_pixels { dispatch_version(c, q, cancel)?; }
-            return crate::chromium::page_drag(
-                |method, args, flag| browser.call(method, args, Some(&page.session_id), flag),
-                point, end, q["durationMs"].as_u64().unwrap_or(420), cancel,
-            );
-        }
-        if q["op"] == "scroll" {
-            *scroll_before = Some(metrics);
-        }
-        Some(point)
-    } else {
-        if q["op"] == "key" && matches!(
-            q["key"].as_str(), Some("pagedown" | "pageup" | "end" | "home" | "ctrl+end" | "ctrl+home")
-        ) {
-            *scroll_before = browser.call(
-                "Page.getLayoutMetrics", json!({}), Some(&page.session_id), Some(cancel),
-            ).ok();
-        }
-        None
-    };
-    check_page(c, cancel, Some(view))?;
-    if check_pixels { dispatch_version(c, q, cancel)?; }
-    page_input(
-        |method, args| {
-            let release = matches!(args["type"].as_str(), Some("mouseReleased" | "keyUp"));
-            browser.call(method, args, Some(&page.session_id), (!release).then_some(cancel))
-        },
-        q,
-        point,
-    )
+    assert_eq!(page_point_range(&frame, [0., 80., 901., 800.]), Some([0, 50, 800, 1000]));
+    assert_eq!(page_point_range(&frame, [0., 0., 100., 40.]), None);
 }
 
 fn drag_flow(c: &Connection, step: &Value, cancel: &AtomicBool) -> Result<Value, CoreError> {
@@ -2951,8 +2912,8 @@ fn page_metadata(c: &Connection, cancel: &AtomicBool) -> Option<Value> {
 fn human_key_badge(key: &str) -> String {
     match key.trim().to_ascii_lowercase().as_str() {
         "enter" | "return" => "Enter".into(),
-        "back" | "alt+left" => "← 返回上一页".into(),
-        "forward" | "alt+right" => "→ 前进".into(),
+        "browserback" | "back" | "alt+left" => "← 返回上一页".into(),
+        "browserforward" | "forward" | "alt+right" => "→ 前进".into(),
         "escape" | "esc" => "Esc".into(),
         "tab" => "Tab".into(),
         "backspace" => "Backspace".into(),
@@ -2969,6 +2930,8 @@ fn human_key_badge(key: &str) -> String {
         "ctrl+a" | "cmd+a" => "Ctrl + A".into(),
         "ctrl+c" | "cmd+c" => "Ctrl + C".into(),
         "ctrl+v" | "cmd+v" => "Ctrl + V".into(),
+        s if s.len() == 1 || (s.starts_with("key") && s.len() == 4)
+            || (s.starts_with("digit") && s.len() == 6) => "•".into(),
         other => other.chars().take(24).collect(),
     }
 }
@@ -3057,7 +3020,6 @@ fn run_screen(
     c: &Connection,
     plan: &ScreenPlan,
     animations: bool,
-    check_pixels: bool,
     cancel: &AtomicBool,
 ) -> (CallOutput, Option<[f64; 4]>) {
     let mut receipts = Vec::new();
@@ -3072,19 +3034,8 @@ fn run_screen(
         if current["suspended"].as_bool() == Some(true) {
             return Err((CoreError::new("suspended"), 0, None));
         }
-        let view = c
-            .tail
-            .lock()
-            .unwrap()
-            .raw
-            .clone()
-            .ok_or_else(|| (CoreError::new("refresh_view_first"), 0, None))?;
-        let epoch = current["captureEpoch"].as_u64().unwrap_or(0);
-        if epoch != view.capture_epoch {
-            return Err((CoreError::new(if check_pixels { "stale_image" } else { "refresh_view_first" }), 0, None));
-        }
-
         let steps = &plan.steps;
+        let epoch = current["captureEpoch"].as_u64().unwrap_or(0);
         let last_action_idx = steps.iter().rposition(|s| s["op"].as_str() != Some("wait"));
         let trailing_wait_idx = if steps.len() >= 2
             && steps.last().and_then(|s| s["op"].as_str()) == Some("wait")
@@ -3101,8 +3052,6 @@ fn run_screen(
         let mut change_pixels: Option<[f64; 4]> = None;
         let mut raw_result: Option<String> = None;
         let mut last_pt: Option<(f64, f64)> = None;
-        let has_page = c.page_session.lock().unwrap().is_some();
-        let mut scroll_before = None;
 
         for (idx, step) in steps.iter().enumerate() {
             if cancelled(cancel, Some(&c.abort)) {
@@ -3131,7 +3080,7 @@ fn run_screen(
                 match sop {
                     "click" => {
                         if let Some((sx, sy)) = last_pt {
-                            let label = if let Some(px) = plan.last_click_pixel {
+                            let label = if let Some(px) = plan.last_click_point {
                                 format!("点击 ({}, {})", px[0], px[1])
                             } else {
                                 "点击".into()
@@ -3195,11 +3144,8 @@ fn run_screen(
             }
 
             let action_id = new_uuid();
-            let page_dispatch = has_page && step.get("via").and_then(Value::as_str).is_none()
-                && matches!(sop, "click" | "drag" | "move" | "type" | "scroll" | "key");
-            let native_id = || (!page_dispatch).then(|| action_id.clone());
             let dispatch = || -> Result<Value, CoreError> {
-                let mut q = if sop == "drag" && !has_page {
+                let mut q = if sop == "drag" {
                     drag_flow(c, step, cancel)?
                 } else {
                     let mut m = step.as_object().cloned().unwrap_or_default();
@@ -3220,10 +3166,7 @@ fn run_screen(
                 {
                     return Err(CoreError::new("background_input_only"));
                 }
-                let r = if page_dispatch {
-                    c.admit_input()?;
-                    send_page_input(c, &q, &view, cancel, &mut scroll_before, check_pixels && idx == 0)?
-                } else {
+                let r = {
                     if cfg!(target_os = "macos") && qop == "click" && step_via.is_none() {
                         q["via"] = json!("window");
                     }
@@ -3236,16 +3179,10 @@ fn run_screen(
                     if c.isolated.load(Ordering::Relaxed) {
                         q["noMouseFallback"] = json!(true);
                     }
-                    if check_pixels && idx == 0 {
-                        q["expectedVersion"] = json!(dispatch_version(c, step, cancel)?);
-                    }
                     c.admit_input()?;
                     let res = c.read(q, cancel);
-                    if qop == "flow" && res.is_err() && cancelled(cancel, Some(&c.abort)) {
-                        let _ = c.read(
-                            json!({ "op": "flow-stop", "action_id": action_id, "client": c.client }),
-                            &AtomicBool::new(false),
-                        );
+                    if qop == "flow" && res.as_ref().is_err_and(|e| e.code == "aborted") {
+                        c.stop_flow(&action_id);
                     }
                     res?
                 };
@@ -3287,15 +3224,15 @@ fn run_screen(
                         }
                     };
                     let (resp, obs, cp) = observe_dispatch(c, cancel, dispatch, opts)
-                        .map_err(|e| (e, done, native_id()))?;
+                        .map_err(|e| (e, done, Some(action_id.clone())))?;
                     observation = Some(obs);
                     change_pixels = cp;
                     resp
                 } else {
-                    dispatch().map_err(|e| (e, done, native_id()))?
+                    dispatch().map_err(|e| (e, done, Some(action_id.clone())))?
                 }
             } else {
-                dispatch().map_err(|e| (e, done, native_id()))?
+                dispatch().map_err(|e| (e, done, Some(action_id.clone())))?
             };
 
             if sop == "click" {
@@ -3303,51 +3240,38 @@ fn run_screen(
             }
             raw_result = r["result"].as_str().map(str::to_string);
             done += 1;
-            let mut receipt = json!({ "op": sop, "result": r["result"], "sent": true });
+            let mut receipt = json!({ "step":idx+1, "op": sop, "result": r["result"], "sent": true });
             if let Some(via) = r.get("via") { receipt["via"] = via.clone(); }
-            if let Some(id) = native_id() { receipt["actionID"] = json!(id); }
+            receipt["actionID"] = json!(action_id);
             if r["foregroundChanged"] == true { receipt["foregroundChanged"] = json!(true); }
             receipts.push(receipt);
             if observation == Some("aborted") || cancelled(cancel, Some(&c.abort)) {
-                return Err((CoreError::new("aborted"), done, native_id()));
+                return Err((CoreError::new("aborted"), done, Some(action_id.clone())));
             }
         }
 
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
+        out.insert("done".into(), json!(plan.action_count));
+        out.insert("sent".into(), json!(!receipts.is_empty()));
         if last_action_idx.is_some() {
             // A caret blink, hover or animation can change pixels without
             // accepting the user's input. Report the backend's own receipt.
             out.insert("result".into(), json!(raw_result.as_deref().unwrap_or("dispatched")));
         }
         if let Some(last) = receipts.last() {
-            out.insert("done".into(), json!(receipts.len()));
             if let Some(id) = last.get("actionID") { out.insert("actionID".into(), id.clone()); }
-            if receipts.len() > 1 { out.insert("receipts".into(), json!(receipts)); }
+            if let Some(via) = last.get("via") { out.insert("via".into(), via.clone()); }
+            out.insert("receipts".into(), json!(receipts));
         }
         if let Some(via) = click_via {
             out.insert("clickVia".into(), json!(via));
         }
-        if let Some(px) = plan.last_click_pixel {
-            out.insert("lastClickPixel".into(), json!(px));
+        if let Some(px) = plan.last_click_point {
+            out.insert("lastClickPoint".into(), json!(px));
         }
         if let Some(obs) = observation {
             out.insert("observation".into(), json!(obs));
-        }
-        if let Some(before) = scroll_before {
-            let browser = c.browser.lock().unwrap().clone();
-            let page = c.page_session.lock().unwrap().clone();
-            if let (Some(browser), Some(page)) = (browser, page) {
-                // Reporting is best-effort. Missing layout data must never
-                // convert an already dispatched input into a retry.
-                if let Ok(after) = browser.call(
-                    "Page.getLayoutMetrics", json!({}), Some(&page.session_id), Some(cancel),
-                ) {
-                    if let Some(measurement) = document_scroll(&before, &after) {
-                        out.insert("documentScroll".into(), measurement);
-                    }
-                }
-            }
         }
         Ok((CallOutput::from_value(Value::Object(out)), change_pixels))
     })();
@@ -3372,7 +3296,7 @@ fn run_screen(
             let action_id = action_id.filter(|_| !interrupted);
             if done == 0 && (interrupted || matches!(e.code.as_str(),
                 "background_input_only" | "double_click_unsupported"
-                | "stale_image" | "control_required" | "suspended" | "refresh_view_first"
+                | "control_required" | "suspended" | "refresh_view_first"
             )) {
                 m.insert("sent".into(), json!(false));
             }
@@ -3385,7 +3309,7 @@ fn run_screen(
                 m.insert("partial".into(), partial.clone());
             }
             if receipts.len() > 1 { m.insert("receipts".into(), Value::Array(receipts)); }
-            if let Some(aid) = action_id.filter(|_| e.code != "stale_image") {
+            if let Some(aid) = action_id {
                 m.insert("actionID".into(), json!(aid));
             }
             (CallOutput::from_value(Value::Object(m)), None)
@@ -3407,7 +3331,8 @@ fn wait_conn(
     let until = Instant::now() + Duration::from_millis(ms);
     let rect = args
         .get("region")
-        .cloned()
+        .and_then(parse_f64_4)
+        .map(|r| json!(r.map(|n| n / 1000.)))
         .or_else(|| c.tail.lock().unwrap().rect.map(|r| json!(r)));
     let min_delta = args.get("minDelta").and_then(Value::as_u64).unwrap_or(1);
     let subscribe = || -> Result<String, CoreError> {
@@ -3599,61 +3524,6 @@ impl ConnProgramIo<'_> {
         } else {
             let has_ref = item["ref"].as_str().is_some_and(|s| !s.is_empty());
             if !has_ref {
-                // Accessibility nodes such as browser text sometimes expose
-                // bounds without an actionable ref. The model already selected
-                // this exact node, so use its own bounds as a pixel target.
-                // Never search for a neighboring control or infer a replacement
-                // target.
-                if matches!(op, "press" | "set") {
-                    let frame = self
-                        .conn
-                        .tail
-                        .lock()
-                        .unwrap()
-                        .raw
-                        .as_ref()
-                        .map(CapturedFrame::meta);
-                    if let (Some(r), Some(frame)) = (item_bounds_norm(self.conn, item), frame) {
-                        // ScreenPlan steps use source coordinates. Keep the
-                        // screenshot pixel center only for the optional FX label.
-                        let sx = r[0] + r[2] * 0.5;
-                        let sy = r[1] + r[3] * 0.5;
-                        let click_pixel = parse_f64_4(&item["bounds"]).and_then(|bounds| {
-                            source_rect_to_image_pixels(bounds, &frame)
-                                .map(|[x, y, w, h]| [x + w / 2, y + h / 2])
-                        });
-                        let mut steps = vec![json!({ "op": "click", "x": sx, "y": sy })];
-                        if op == "set" {
-                            // Reuse the click's focus. Supplying coordinates
-                            // again would dispatch a second click in some backends.
-                            steps.push(json!({ "op": "key", "key": if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" } }));
-                            let value = text.unwrap_or("");
-                            steps.push(if value.is_empty() {
-                                json!({ "op": "key", "key": "backspace" })
-                            } else {
-                                json!({ "op": "type", "text": value })
-                            });
-                        }
-                        let plan = ScreenPlan {
-                            view_only: false,
-                            steps,
-                            last_click_pixel: click_pixel,
-                        };
-                        let (out, _) = run_screen(self.conn, &plan, self.animations, false, cancel);
-                        if out.data["ok"].as_bool() != Some(true) {
-                            let error = out.data["error"].as_str().unwrap_or("unknown");
-                            return Err(ProgramStepError {
-                                code: error.to_string(),
-                                matches: None,
-                                partial: Some(out.data),
-                            });
-                        }
-                        return Ok(ActionOutcome {
-                            action_id: out.data["actionID"].as_str().map(str::to_string),
-                            raw: out.data,
-                        });
-                    }
-                }
                 let code = if item["enabled"].as_bool() == Some(false) {
                     "element_disabled"
                 } else {
@@ -3745,6 +3615,27 @@ impl ProgramIo for ConnProgramIo<'_> {
         }
     }
 
+    fn begin_step(
+        &mut self,
+        step: usize,
+        op: &str,
+        more: bool,
+        _cancel: &AtomicBool,
+    ) -> Result<(), ProgramStepError> {
+        self.conn
+            .begin_progress(step, op, more)
+            .map_err(|e| ProgramStepError::code(e.code))
+    }
+
+    fn finish_step(
+        &mut self,
+        step: usize,
+        result: Option<&Value>,
+    ) -> Result<(), ProgramStepError> {
+        self.conn.complete_progress(step, result);
+        Ok(())
+    }
+
     fn elements(&mut self, cancel: &AtomicBool) -> Result<Vec<Value>, ProgramStepError> {
         let scan = if self.conn.document.load(Ordering::Relaxed) {
             elements_conn(self.conn, &json!({ "document": true }), cancel)
@@ -3786,24 +3677,7 @@ fn run_program(
     animations: bool,
     cancel: &AtomicBool,
 ) -> Result<Value, CoreError> {
-    let op = args["op"].as_str().unwrap_or("");
     let mut io = ConnProgramIo { conn: c, animations };
-    if matches!(op, "press" | "set" | "center") {
-        if args.get("ms").is_some() || args.get("stableMs").is_some() {
-            return Err(CoreError::new("ref_no_wait"));
-        }
-        let text = args["text"].as_str();
-        let pending_fx = if animations && WINDOWS {
-            let bounds = args["ref"].as_str().and_then(|id| {
-                c.fx_bounds.lock().unwrap().iter().find_map(|map| map.get(id).copied())
-            });
-            io.prepare_fx(op, &json!({ "bounds": bounds }), text, cancel)
-                .map_err(|e| CoreError::new(e.code))?
-        } else {
-            None
-        };
-        return control_action(c, op, args.get("ref"), text, pending_fx, cancel);
-    }
     Ok(execute_program(args, &mut io, cancel))
 }
 
@@ -3867,7 +3741,7 @@ fn project_image_bounds(out: &mut CallOutput, frame: Option<&FrameMeta>) {
         for row in rows {
             if let Some(obj) = row.as_object_mut() { obj.remove("imageBounds"); }
             let Some(frame) = frame else { continue };
-            if let Some(rect) = parse_f64_4(&row["bounds"]).and_then(|r| source_rect_to_image_pixels(r, frame)) {
+            if let Some(rect) = parse_f64_4(&row["bounds"]).and_then(|r| source_rect_to_image_units(r, frame)) {
                 row["imageBounds"] = json!(rect);
             }
         }
@@ -3885,7 +3759,7 @@ fn controls_only_project_onto_the_matching_png() {
     }));
     out.png = Some(vec![1]);
     project_image_bounds(&mut out, Some(&frame));
-    assert_eq!(out.data["items"][0]["imageBounds"], json!([20,10,60,30]));
+    assert_eq!(out.data["items"][0]["imageBounds"], json!([100,100,300,300]));
     assert!(out.data["items"][1].get("imageBounds").is_none());
     out.data["imageID"] = json!("old");
     project_image_bounds(&mut out, Some(&frame));
@@ -4134,5 +4008,44 @@ fn first_feedback(
         Ok(shot)
     } else {
         Ok(CallOutput::from_value(data))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod launch_resolution_tests {
+    use super::*;
+
+    #[test]
+    fn chrome_alias_uses_the_standard_install_path() {
+        let Some(program_files) = env::var_os("ProgramFiles") else { return };
+        let expected = PathBuf::from(program_files)
+            .join("Google\\Chrome\\Application\\chrome.exe");
+        if !expected.is_file() {
+            return;
+        }
+        assert_eq!(
+            GshClient::resolve_windows_application("Chrome"),
+            Ok(expected.clone())
+        );
+        assert_eq!(
+            GshClient::resolve_windows_application("Google Chrome"),
+            Ok(expected)
+        );
+    }
+
+    #[test]
+    fn missing_paths_and_patterns_cannot_fall_back_to_an_installed_app() {
+        for path in [r".\gsh-missing-7f3c\notepad.exe", r".\gsh-missing-7f3c\Chrome.exe",
+                     "note*.exe", "Chrome-site-missing-gsh-review"] {
+            assert_eq!(GshClient::resolve_windows_application(path), Err(CoreError::new("app_not_found")));
+        }
+    }
+
+    #[test]
+    fn unknown_application_returns_a_specific_error() {
+        assert_eq!(
+            GshClient::resolve_windows_application("gsh-no-such-application-7f3c"),
+            Err(CoreError::new("app_not_found"))
+        );
     }
 }

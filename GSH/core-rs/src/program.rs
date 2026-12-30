@@ -799,11 +799,24 @@ pub fn execute_program(
                 }
                 if (sop == "check" || sop == "reveal") && !dispatched {
                     skipped += 1;
-                    receipts.push(json!({"step":step_index+1, "op":sop, "result":"skipped"}));
+                    let mut receipt = json!({"step":step_index+1, "op":sop, "result":"skipped"});
+                    if sop == "check" {
+                        receipt["checked"] = m["checked"].clone();
+                        if steps.len() == 1 {
+                            single_receipt = Some(json!({"checked":m["checked"]}));
+                        }
+                    }
+                    receipts.push(receipt);
                     io.finish_step(step_index + 1, None)?;
                     continue;
                 }
-                if sop == "press" {
+                if sop == "check" {
+                    // The loop has re-read the checkbox after dispatch. Keep the
+                    // observed state separate from the press transport result.
+                    if let Some(p) = pending_out.as_mut() {
+                        p.raw["checked"] = m["checked"].clone();
+                    }
+                } else if sop == "press" {
                     pending_out = Some(io.press(&m, cancel)?);
                 } else if sop == "center" {
                     pending_out = Some(io.center(&m, cancel)?);
@@ -830,7 +843,7 @@ pub fn execute_program(
                         single_receipt = Some(p.raw.clone());
                     } else {
                         let mut receipt = json!({"step":step_index+1, "op":sop, "actionID":p.action_id});
-                        for key in ["result", "via", "observation", "valueMatched", "foregroundChanged"] {
+                        for key in ["result", "via", "observation", "valueMatched", "checked", "foregroundChanged"] {
                             if let Some(value) = p.raw.get(key) { receipt[key] = value.clone(); }
                         }
                         receipts.push(receipt);
@@ -854,7 +867,7 @@ pub fn execute_program(
             if !receipts.is_empty() { out["receipts"] = Value::Array(receipts); }
             // An action receipt describes one dispatch, never a batch.
             if let Some(receipt) = single_receipt {
-                for key in ["result", "observation", "via", "documentScroll", "valueMatched"] {
+                for key in ["result", "observation", "via", "documentScroll", "valueMatched", "checked"] {
                     if let Some(value) = receipt.get(key) {
                         out[key] = value.clone();
                     }

@@ -239,6 +239,9 @@ fn dispatch_is_not_evidence_of_effect() {
     })));
     assert!(input_effect_verified(&json!({"result":"dispatched","valueMatched":true})));
     assert!(!input_effect_verified(&json!({"observation":"pixels_changed","valueMatched":false})));
+    assert!(input_effect_verified(&json!({"ok":true,"checked":false,"result":"dispatched"})));
+    assert!(!input_effect_verified(&json!({"ok":false,"checked":true,"error":"element_timeout"})));
+    assert!(!input_effect_verified(&json!({"ok":true,"receipts":[{"checked":true},{"result":"dispatched"}]})));
 }
 
 /// Human-readable Chinese label for a tool call.
@@ -2028,6 +2031,8 @@ impl Assistant {
                             "done":out.data["done"], "step":out.data["step"], "sent":out.data["sent"]}))
                     } else if out.data["valueMatched"].is_boolean() {
                         Some(json!({ "valueMatched": out.data["valueMatched"] }))
+                    } else if out.data["checked"].is_boolean() {
+                        Some(json!({ "checked": out.data["checked"] }))
                     } else if out.data["documentScroll"].is_object() {
                         Some(out.data["documentScroll"].clone())
                     } else if !out.data["observation"].is_null() {

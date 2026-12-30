@@ -58,9 +58,10 @@ pub fn page_point(
     bounds: Option<[f64; 4]>,
     viewport: Option<&Value>,
 ) -> Result<(f64, f64), CoreError> {
-    let (Some([left, top, w, h]), Some(vp)) = (bounds, viewport) else {
+    let (Some([left, top, w, h]), Some(metrics)) = (bounds, viewport) else {
         return Err(CoreError::new("document_unavailable"));
     };
+    let vp = metrics.get("cssVisualViewport").unwrap_or(metrics);
     let (Some(vw), Some(vh)) = (vp["clientWidth"].as_f64(), vp["clientHeight"].as_f64()) else {
         return Err(CoreError::new("invalid_page_geometry"));
     };
@@ -76,10 +77,30 @@ pub fn page_point(
     if px < 0.0 || py < 0.0 || px >= w || py >= h {
         return Err(CoreError::new("outside_webpage"));
     }
-    let scale = (vw / w).max(vh / h);
-    if ((vw / w) - (vh / h)).abs() > scale * 0.08 {
+    let estimate = (vw / w).max(vh / h);
+    if ((vw / w) - (vh / h)).abs() > estimate * 0.08 {
         return Err(CoreError::new("page_geometry_changed"));
     }
+    // AXDocument includes scrollbar gutters. Both CDP viewports exclude them
+    // and describe the same rectangle in physical and CSS pixels. Dividing
+    // by the AX extent instead shifts clicks when both scrollbars are visible.
+    let scale = if let Some(physical) = metrics.get("visualViewport") {
+        let (Some(pw), Some(ph)) = (physical["clientWidth"].as_f64(), physical["clientHeight"].as_f64()) else {
+            return Err(CoreError::new("invalid_page_geometry"));
+        };
+        let pinch = vp["scale"].as_f64().unwrap_or(1.0);
+        if [pw, ph, pinch].iter().any(|n| !n.is_finite() || *n <= 0.) {
+            return Err(CoreError::new("invalid_page_geometry"));
+        }
+        let sx = vw / pw / pinch;
+        let sy = vh / ph / pinch;
+        if (sx - sy).abs() > sx * 0.01 || (sx - estimate).abs() > sx * 0.08 {
+            return Err(CoreError::new("page_geometry_changed"));
+        }
+        sx
+    } else {
+        estimate
+    };
     Ok((px * scale, py * scale))
 }
 

@@ -45,6 +45,12 @@ const server=createServer((req,res)=>{
       '<button type="submit">Submit code</button></form>')
     return
   }
+  if(req.url==='/gutters'){
+    res.end('<!doctype html><title>Gutters</title><style>body{width:160vw;height:180vh}'+
+      'input{position:fixed;left:94%;top:50%;width:16px;height:16px;margin:0}</style>'+
+      '<input type="checkbox" aria-label="Review">')
+    return
+  }
   if(req.url==='/many'){
     res.end('<title>Many</title><style>main{display:grid;grid-template-columns:repeat(30,24px)}button{height:20px}</style>'+
       '<button aria-label="'+'x'.repeat(3000)+'">A</button><main>'+
@@ -130,6 +136,21 @@ try{
   assert.equal(receipt.result,'dispatched')
   assert.equal(receipt.valueMatched,false)
   assert.deepEqual(submissions,['/ok?q=22+419'])
+  await call('vision',{action:'browser',url:url+'/gutters'})
+  const review={op:'check',name:'Review',checked:true}
+  for(const region of [{full:true},{rect:[425,425,565,570]}]){
+    const frame=await call('vision',{action:'view',...region,document:true,feedback:'both',filter:{contains:'Review'}})
+    const [l,t,bw,bh]=frame.items[0].imageBounds
+    await call('screen',{op:'click',x:Math.round(l+bw/2),y:Math.round(t+bh/2)})
+    const already=await call('control',review)
+    assert.equal(already.skipped,1,'screen click missed the checkbox')
+    assert.equal(already.checked,true)
+    assert.ok(!already.actionID)
+    const reset=await call('control',{...review,checked:false})
+    assert.equal(reset.checked,false)
+    assert.equal(reset.done,1)
+    assert.ok(reset.actionID)
+  }
   await call('vision',{action:'browser',url:url+'/many'})
   const getButtons=()=>call('vision',{action:'elements',document:true,filter:{role:'AXButton',limit:600}})
   const buttons=await getButtons()

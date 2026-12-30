@@ -445,7 +445,7 @@ impl State {
 struct Geometry {
     size: [f64; 2],
     bounds: [f64; 4],
-    vp: Value,
+    metrics: Value,
 }
 impl Geometry {
     fn read(c: &Connection, cancel: &AtomicBool) -> Result<Self, CoreError> {
@@ -457,14 +457,13 @@ impl Geometry {
             .find(|i| i["role"] == "AXDocument")
             .and_then(|i| parse_f64_4(&i["bounds"]))
             .ok_or_else(|| CoreError::new("document_unavailable"))?;
-        let vp =
-            cdp(c, "Page.getLayoutMetrics", json!({}), Some(cancel))?["cssVisualViewport"].clone();
+        let metrics = cdp(c, "Page.getLayoutMetrics", json!({}), Some(cancel))?;
         let size = parse_f64_2(&c.read(json!({"op":"status"}), cancel)?["size"])
             .ok_or_else(|| CoreError::new("invalid_page_geometry"))?;
-        Ok(Self { size, bounds, vp })
+        Ok(Self { size, bounds, metrics })
     }
     fn point(&self, p: [f64; 2]) -> Result<(f64, f64), CoreError> {
-        page_point(p[0], p[1], self.size, Some(self.bounds), Some(&self.vp))
+        page_point(p[0], p[1], self.size, Some(self.bounds), Some(&self.metrics))
     }
     fn target(&self, prev: Option<[f64; 2]>, e: &Value) -> Result<[f64; 2], CoreError> {
         let p = if e["op"] == "moveBy" {
@@ -1233,7 +1232,7 @@ fn dispatch(c: &Connection, mut batch: Batch, animations: bool, wait: u64, cance
         if wheel {
             // The receipt measures the document, not a nested scrolling panel.
             if let (Some(g), Ok(after)) = (geometry, cdp(c, "Page.getLayoutMetrics", json!({}), Some(cancel))) {
-                scroll = document_scroll(&json!({"cssVisualViewport":g.vp}), &after);
+                scroll = document_scroll(&g.metrics, &after);
             }
         }
         Ok(())

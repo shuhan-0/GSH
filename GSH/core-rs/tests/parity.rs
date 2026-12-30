@@ -421,6 +421,20 @@ fn page_input_geometry_and_history_without_fallback() {
     assert_eq!(at(600.0, 450.0).unwrap(), (300.0, 175.0));
     assert_eq!(at(600.0, 60.0).unwrap_err().code, "outside_webpage");
 
+    // Two 30px gutters at 2x display scaling. The CSS viewport and the
+    // physical viewport exclude both gutters, unlike the document bounds.
+    let mut metrics = json!({
+        "visualViewport":{"clientWidth":1170,"clientHeight":770},
+        "cssVisualViewport":{"clientWidth":585,"clientHeight":385,"scale":1}
+    });
+    let mapped = |m: &Value| page_point(0.95, 0.9, view, bounds, Some(m));
+    assert_eq!(mapped(&metrics).unwrap(), (570., 355.));
+    metrics["visualViewport"] = json!({"clientWidth":585,"clientHeight":385});
+    metrics["cssVisualViewport"] = json!({"clientWidth":292.5,"clientHeight":192.5,"scale":2});
+    assert_eq!(mapped(&metrics).unwrap(), (285., 177.5));
+    metrics["visualViewport"]["clientWidth"] = json!(0);
+    assert_eq!(mapped(&metrics).unwrap_err().code, "invalid_page_geometry");
+
     let mut sent = Vec::new();
     let mut send = |method: &str, args: Value| -> Result<Value, gsh_core::screen::CoreError> {
         if method == "Page.getNavigationHistory" {
@@ -540,6 +554,9 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
     assert!(res.get("result").is_none());
     assert!(res.get("observation").is_none());
     assert_eq!(res["skipped"], json!(1));
+    assert!(res.get("checked").is_none());
+    assert_eq!(res["receipts"][1]["checked"], true);
+    assert_eq!(res["receipts"][2]["checked"], true);
     assert_eq!(io.presses, 1);
     // "Op" also matches several links. Only the checkbox is eligible.
     let checked = execute_program(
@@ -547,6 +564,8 @@ fn program_runner_handles_batch_check_skip_and_ambiguous_matches() {
         &mut io, &cancel,
     );
     assert_eq!(checked["skipped"], 1);
+    assert_eq!(checked["checked"], true);
+    assert!(checked.get("actionID").is_none());
     assert_eq!(io.presses, 1);
     assert_eq!(res["observations"], json!([{ "as": "receipt", "role": "AXStaticText", "name": "DONE ok-123" }]));
 

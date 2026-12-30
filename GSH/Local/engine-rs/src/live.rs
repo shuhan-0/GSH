@@ -1380,7 +1380,8 @@ pub(crate) fn input_effect_verified(data: &Value) -> bool {
     if let Some(matched) = data.get("valueMatched").and_then(Value::as_bool) {
         return matched;
     }
-    data["result"] == "verified"
+    (data["ok"] == true && data["checked"].is_boolean())
+        || data["result"] == "verified"
         || data
             .get("documentScroll")
             .and_then(|v| v.get("movedY"))

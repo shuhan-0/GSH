@@ -11,6 +11,7 @@ use crate::{
 use gsh_core::client::{sends_input, GshClient, WorkerSubmission, WorkerWatch};
 use serde_json::{json, Map, Value};
 mod motion;
+mod chat;
 mod stream;
 use stream::{VideoClip, VideoWindow};
 #[cfg(test)]
@@ -366,10 +367,27 @@ pub fn format_gemma4_tool_response_fields(raw_text: &str) -> String {
 // its own channel. Only a tool continuation starts inside thought.
 const MODEL_START: &str = "<turn|>\n<|turn>model\n";
 
-pub const PROFILE_KEYS: &[&str] = &["gemma4-e4b", "gemma4"];
+pub const PROFILE_KEYS: &[&str] = &["qwen3.5-4b", "gui-owl-2b", "gemma4-e4b", "gemma4"];
+
+pub fn native_audio(profile: &str) -> bool {
+    is_gemma(profile)
+}
+
+fn is_gemma(profile: &str) -> bool {
+    matches!(profile, "gemma4-e4b" | "gemma4")
+}
 
 pub fn model_files(profile: &str, models_dir: &Path) -> Option<Vec<PathBuf>> {
     let size = match profile {
+        "qwen3.5-4b" => {
+            let dir = models_dir.join("Qwen3.5-4B-GGUF");
+            return Some(vec![dir.join("Qwen3.5-4B-Q4_K_M.gguf"), dir.join("mmproj-F16.gguf")]);
+        }
+        "gui-owl-2b" => {
+            let dir = models_dir.join("GUI-Owl-1.5-2B-Instruct-GGUF");
+            return Some(vec![dir.join("GUI-Owl-1.5-2B-Instruct.Q5_K_M.gguf"),
+                dir.join("GUI-Owl-1.5-2B-Instruct.mmproj-Q8_0.gguf")]);
+        }
         "gemma4-e4b" => "E4B",
         "gemma4" => "E2B",
         _ => return None,
@@ -383,6 +401,7 @@ pub fn model_files(profile: &str, models_dir: &Path) -> Option<Vec<PathBuf>> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Capabilities {
+    pub owl_worker: bool,
     pub video_rgb: bool,
     pub video_detail: bool,
     pub audio_stream: bool,
@@ -397,6 +416,7 @@ pub struct Capabilities {
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
+            owl_worker: false,
             vision: true,
             video_rgb: false, video_detail: false, audio_stream: false,
             audio: false,
@@ -417,6 +437,7 @@ impl Capabilities {
     pub fn to_json(&self) -> Value {
         json!({
             "vision": self.vision,
+            "owlWorker": self.owl_worker,
             "videoRGB": self.video_rgb, "videoDetail": self.video_detail, "audioStream": self.audio_stream,
             "audio": self.audio,
             "sr": self.sr,
@@ -779,6 +800,11 @@ impl DecoderProcess {
         image_tokens: u64,
         job: Option<&JobGroup>,
     ) -> Result<Self, String> {
+        Self::launch(live_exe,model,models_dir,limit,image_tokens,job,false)
+    }
+
+    fn launch(live_exe:&Path,model:&str,models_dir:&Path,limit:u64,image_tokens:u64,
+        job:Option<&JobGroup>,worker:bool) -> Result<Self,String> {
         let files = model_files(model, models_dir)
             .ok_or_else(|| format!("live mode unsupported model {model}"))?;
         if limit < 2048 || image_tokens < 1 || image_tokens > limit {
@@ -802,6 +828,7 @@ impl DecoderProcess {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+        if !is_gemma(model) { cmd.arg(if worker {"chatml-worker"} else {"chatml"}); }
         if let Some(dir) = live_exe.parent() {
             cmd.current_dir(dir);
         }
@@ -1454,7 +1481,7 @@ mod batch_fixture;
 #[cfg(test)]
 fn real_test_model(exe: &Path, build: &Path) -> LiveModel {
     let models = env::var_os("GSH_MODELS").map(PathBuf::from).unwrap_or_else(|| build.join("models"));
-    let profile = PROFILE_KEYS.iter().copied().find(|name|
+    let profile = PROFILE_KEYS.iter().copied().filter(|name| is_gemma(name)).find(|name|
         model_files(name, &models).is_some_and(|files| files.iter().all(|f| f.is_file()))
     ).expect("missing Gemma 4 model and projector");
     LiveModel::spawn(exe, profile, &models, None).unwrap()
@@ -1745,6 +1772,7 @@ pub struct LiveModel {
     pub capabilities: Capabilities,
     tool_defs: RwLock<Vec<Value>>,
     decoder: Arc<DecoderProcess>,
+    owl: Option<Arc<DecoderProcess>>,
     active_respond: AtomicBool,
     video_edge: std::sync::atomic::AtomicU32,
     steering_queue: Mutex<Option<Vec<SteerItem>>>,
@@ -1822,11 +1850,11 @@ impl LiveModel {
         let limit = env::var("GSH_CONTEXT")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(32768);
+            .unwrap_or(if is_gemma(model) { 32768 } else { 12288 });
         let image_tokens = env::var("GSH_IMAGE_TOKENS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(560);
+            .unwrap_or(if is_gemma(model) { 560 } else { 1024 });
         let tape_keep = env::var("GSH_TAPE_KEEP")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
@@ -1839,7 +1867,16 @@ impl LiveModel {
             image_tokens,
             job,
         )?);
-        let capabilities = decoder.capabilities.clone();
+        let mut capabilities = decoder.capabilities.clone();
+        let owl = if model == "qwen3.5-4b" && hive_default()
+            && model_files("gui-owl-2b",models_dir).is_some_and(|f| f.iter().all(|p| p.is_file())) {
+            match DecoderProcess::launch(live_exe,"gui-owl-2b",models_dir,limit.min(4096),
+                image_tokens.min(2048),job,true) {
+                Ok(worker) => Some(Arc::new(worker)),
+                Err(e) => { eprintln!("GUI-Owl unavailable, continuing with Qwen: {e}"); None }
+            }
+        } else { None };
+        capabilities.owl_worker = owl.is_some();
         Ok(Self {
             model: model.to_string(),
             limit,
@@ -1847,6 +1884,7 @@ impl LiveModel {
             capabilities,
             tool_defs: RwLock::new(Vec::new()),
             decoder,
+            owl,
             active_respond: AtomicBool::new(false),
             video_edge: std::sync::atomic::AtomicU32::new(480),
             steering_queue: Mutex::new(None),
@@ -1871,7 +1909,7 @@ impl LiveModel {
         } else {
             Vec::new()
         };
-        let system_turn = build_system_turn(instructions, &defs, !fast);
+        let system_turn = self.system_turn(instructions, &defs, !fast);
         let pkt = Packet {
             op: 3,
             seq: SLOT_MAIN,
@@ -1973,6 +2011,8 @@ impl LiveModel {
     }
 
     pub(crate) fn prefill_latest(&self) -> Option<(u64,f64)> {
+        // Hybrid recurrent state cannot roll back a partial ChatML prefix.
+        if !is_gemma(&self.model) { return None; }
         let _spec = self.spec_lock.try_lock().ok()?;
         let (text_prefix,frame,video) = {
             let mut st = self.state.lock().unwrap();
@@ -2075,15 +2115,17 @@ impl LiveModel {
             at: now_ms(),
         });
         drop(guard);
-        self.decoder.interrupt();
+        self.interrupt();
         true
     }
 
     pub fn interrupt(&self) {
         self.decoder.interrupt();
+        if let Some(worker) = &self.owl { worker.interrupt(); }
     }
 
     pub fn close(&self) {
+        if let Some(worker) = &self.owl { worker.close(); }
         self.decoder.close();
     }
 
@@ -2174,8 +2216,9 @@ impl LiveModel {
         let tools = self.tool_defs.read().unwrap().clone();
         let control = !tools.is_empty();
         let hive = control && req.hive && self.capabilities.slots >= 4;
+        let dual = control && req.hive && self.owl.is_some();
         let tool_defs_snapshot = tools;
-        let system_turn = build_system_turn(
+        let system_turn = self.system_turn(
             &req.instructions,
             if control { &tool_defs_snapshot } else { &[] },
             !req.fast,
@@ -2207,13 +2250,15 @@ impl LiveModel {
                     } else {
                         literal(p.reply.trim())
                     };
-                    (
+                    let closure = if is_gemma(&self.model) {
                         format!(
                             "<|tool_response>response:{tool}{{value:<|\"|>{}<|\"|>}}<tool_response|>{reply_tail}",
                             literal(&p.note)
-                        ),
-                        p.png,
-                    )
+                        )
+                    } else {
+                        format!("<|im_end|>\n<|im_start|>user\n<tool_response>\n{}\n</tool_response>",literal(&p.note))
+                    };
+                    (closure, p.png)
                 } else {
                     (String::new(), None)
                 }
@@ -2378,12 +2423,28 @@ impl LiveModel {
         let mut final_reply = String::new();
         let mut last_call_offset: Option<usize> = None;
         let mut continuation_nudges = 0u8;
+        let mut missing: Option<crate::parse::ParsedCall> = None;
 
+        if !is_gemma(&self.model) && control {
+            if let Some(snapshot) = sink.current_controls() {
+                packet.after.insert_str(0, &format!("\n[control 可用控件，窗口数据] {}\n", literal(&snapshot.to_string())));
+            }
+        }
         loop {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
             let segment_start = reply_text.len();
+            self.prepare_chat(&mut packet, req.fast);
+            // A named control already has a dispatch target. Don't burn a
+            // second vision pass on every acknowledgement of a control.
+            let worker = if dual && user_updates.is_empty() && sink.current_controls().is_none() {
+                self.propose_point(&packet, &req.prompt)
+            } else { None };
+            if worker.is_some() {
+                rt.escalated = true;
+                rt.delegations += 1;
+            }
             let reply = self.decode(&packet, cancel, |ev| match ev {
                 StreamEvent::Text(piece) => {
                     if cancel.load(Ordering::Relaxed) {
@@ -2415,6 +2476,13 @@ impl LiveModel {
             })?;
             sink.on_stage(0, None);
 
+            // Never join a slower vision model on the action path.
+            let owl = worker.and_then(|rx| rx.try_recv().ok());
+            if let Some(result) = &owl {
+                usage.input_tokens += result.metrics.input_tokens;
+                usage.output_tokens += result.metrics.output_tokens;
+                rt.decoding.push(result.metrics.clone());
+            }
             let (kind, mut metrics) = match reply {
                 OpReply::Full {
                     context,
@@ -2445,6 +2513,7 @@ impl LiveModel {
                 other => return Err(format!("unexpected op reply {other:?}")),
             };
 
+            if dual { metrics.slot = Some("queen".into()); }
             if (kind == "FULL" || kind == "LIMIT") && !compacted_once {
                 if kind == "LIMIT" {
                     usage.input_tokens += metrics.input_tokens;
@@ -2580,13 +2649,13 @@ impl LiveModel {
                         }).to_string()],
                         images: Vec::new(),
                     };
-                    packet = observation_packet(
-                        SLOT_MAIN,
+                    packet = self.receipt_packet(
                         &nudge,
                         req.fast,
                         "continuation",
                         &[],
                         close_open_tag(&nudge_open_tag),
+                        None,
                     );
                     separate = true;
                     sink.on_turn_metrics(&rt);
@@ -2614,8 +2683,8 @@ impl LiveModel {
                 metrics.error = Some("invalid_call".into());
                 sink.rejected_call("Incomplete tool call.", reply_text.len())
             } else {
-                match parse_call(call_body.as_deref().unwrap_or(""), &tool_defs_snapshot) {
-                    Ok(parsed) => {
+                match self.parse_output(call_body.as_deref().unwrap_or(""), &tool_defs_snapshot) {
+                    Ok(mut parsed) => {
                         last_call_offset = Some(reply_text.len());
                         current_tool_name = parsed.name.clone();
                         if hive {
@@ -2626,9 +2695,30 @@ impl LiveModel {
                                 images: vec![],
                             }
                         } else {
-                            proposal = Some(parsed.args.clone());
-                            sink.dispatch_tool(Caller::Main, None, &parsed.name, parsed.args, reply_text.len())
-                                .unwrap_or_else(|e| ToolFeedback::error(&e))
+                            let caller = if dual {
+                                if owl.as_ref().is_some_and(|r| self.refine_target(&mut parsed,r)) {
+                                    Caller::Worker
+                                } else { Caller::Queen }
+                            } else { Caller::Main };
+                            let mut owner = if dual {
+                                sink.worker_client().map(|client| client.start_worker(
+                                    if matches!(caller,Caller::Worker) {SLOT_WORKER} else {SLOT_QUEEN}
+                                )).transpose().map_err(|e|e.code)?
+                            } else { None };
+                            let ticket = owner.as_mut().map(|session| session.proposal());
+                            let repeated = missing.as_ref()==Some(&parsed);
+                            let feedback = sink.dispatch_tool(caller, ticket.as_ref(), &parsed.name, parsed.args.clone(), reply_text.len())
+                                .unwrap_or_else(|e| ToolFeedback::error(&e));
+                            missing = (!is_gemma(&self.model) && feedback.texts.iter().any(|s|
+                                serde_json::from_str::<Value>(s).is_ok_and(|v| v["error"]=="element_missing")))
+                                .then_some(parsed);
+                            if repeated && missing.is_some() && self.close_if_idle() {
+                                metrics.error=Some("element_missing".into());
+                                rt.decoding.push(metrics);
+                                rt.error=Some("连续两次找不到同一控件，已停止重复操作。".into());
+                                break;
+                            }
+                            feedback
                         }
                     }
                     Err(e) => {
@@ -2718,16 +2808,19 @@ impl LiveModel {
             } else {
                 close_open_tag(&open_tag_now)
             };
-            packet = observation_packet(
-                SLOT_MAIN,
+            let video = if feedback.images.is_empty() && control { self.take_unseen_video() } else { None };
+            packet = self.receipt_packet(
                 &feedback,
                 req.fast,
                 &current_tool_name,
                 &pending_steers,
                 obs_close,
+                video,
             );
-            if feedback.images.is_empty() && control {
-                if let Some(v) = self.take_unseen_video() { v.replace(&mut packet); }
+            if missing.is_some() && user_updates.is_empty() && pending_steers.is_empty() {
+                // Restore the actual goal and the last view after a failed
+                // lookup. A failed dispatch supplies no new pixels.
+                chat::recover_missing(&mut packet, &req.prompt, self.current_handoff_frame(last_seen_png.as_deref()));
             }
             user_updates.extend(pending_steers);
             separate = true;

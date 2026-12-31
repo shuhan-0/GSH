@@ -11,19 +11,23 @@ struct Turn {
 }
 
 impl Turn {
+    fn remaining(&self) -> f64 {
+        let [x, y] = self.error();
+        (x as f64).hypot(y as f64)
+    }
     fn error(&self) -> [i32; 2] {
         let [x, y] = self.center;
         [self.point[0] - x, self.point[1] - y]
     }
     fn next(&self) -> Option<[i32; 2]> {
         let [x, y] = self.error();
-        let distance = (x as f64).hypot(y as f64);
+        let distance = self.remaining();
         if distance <= 3. {
             return None;
         }
         // First measure the response. Later moves remain within the tracker's
         // search window even when the target is far from the center.
-        let length = self.gain.map_or(distance.min(22.), |gain| {
+        let length = self.gain.map_or(distance.min(16.), |gain| {
             (distance.min(46.) / gain).clamp(1., 160.)
         });
         Some([x, y].map(|n| (n as f64 * length / distance).round() as i32))
@@ -38,6 +42,11 @@ impl Turn {
         let gain = dot as f64 / (dx * dx + dy * dy) as f64;
         if dot <= 0 || (x * dy - y * dx).abs() > dot / 2 || !(0.03..=4.).contains(&gain) {
             return Err("motion_unconfirmed");
+        }
+        let remaining =
+            ((point[0] - self.center[0]) as f64).hypot((point[1] - self.center[1]) as f64);
+        if self.gain.is_some() && remaining >= self.remaining() {
+            return Err("motion_not_converging");
         }
         self.point = point;
         self.gain = Some(gain);
@@ -97,14 +106,28 @@ pub(super) fn run(
             "look_full_view_required",
             "Use vision action view with full:true and choose x,y on that image. The crop excludes the center or its tracking area.",
         ))?;
-    let capture = || {
-        if raw.png.is_empty() {
-            video::observation(c, cancel)
+    // Only accelerate the existing RGB subscription during this one turn.
+    // No extra capturer, model decode, or input owner between corrections.
+    struct Tracking<'a>(&'a AtomicBool);
+    impl Drop for Tracking<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let stream = c.observations.as_ref().filter(|_| raw.png.is_empty());
+    let _tracking = stream.map(|s| {
+        s.tracking.store(true, Ordering::Release);
+        Tracking(&s.tracking)
+    });
+    let capture = |after| {
+        if let Some(s) = stream {
+            s.acquire(c, cancel, after)
+                .ok_or_else(|| CoreError::new("fresh_video_required"))
         } else {
             sample_conn(c, cancel, true)
         }
     };
-    let mut shot = capture()?;
+    let mut shot = capture(None)?;
     let mut turn = Turn {
         anchor,
         target,
@@ -117,6 +140,7 @@ pub(super) fn run(
     let mut reason = None;
     let mut centered = false;
     let mut last_delta = None;
+    let started = Instant::now();
     loop {
         if !c.tail.lock().unwrap().raw.as_ref().is_some_and(|r| {
             r.capture_epoch == raw.capture_epoch
@@ -157,13 +181,26 @@ pub(super) fn run(
             centered = true;
             break;
         };
-        if trace.len() >= 5 {
+        if trace.len() >= 12 || started.elapsed() > Duration::from_millis(1200) {
             reason = Some("correction_limit");
             break;
         }
-        let move_arg = json!({"via":"system","waitMs":65,"actions":[{"op":"moveBy","dx":dx,"dy":dy,"durationMs":65}]});
+        let previous = c
+            .tail
+            .lock()
+            .unwrap()
+            .raw
+            .as_ref()
+            .map(|r| r.version)
+            .ok_or_else(|| CoreError::new("refresh_view_first"))?;
+        let wait = if stream.is_some() { 12 } else { 32 };
+        let move_arg = json!({"via":"system","waitMs":wait,"actions":[{"op":"moveBy","dx":dx,"dy":dy,"durationMs":16}]});
         let mut batch = actions::compile(&move_arg, None, false)?;
         batch.look_epoch = Some(raw.capture_epoch);
+        let sent = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
         let (out, _) = actions::run(c, batch, false, cancel)?;
         trace.push(json!({"dx":dx,"dy":dy,"before":turn.anchor.units(turn.point),"actionID":out.data["actionID"],"sent":out.data["sent"]}));
         // Never attach the pre-move screenshot to a partial or failed move.
@@ -181,7 +218,7 @@ pub(super) fn run(
         result["sent"] = json!(true);
         result["actionID"] = out.data["actionID"].clone();
         last_delta = Some([dx, dy]);
-        match capture() {
+        match capture(Some((previous, sent))) {
             Ok(next) => shot = next,
             Err(e) => {
                 result["viewError"] = json!(e.code);
@@ -206,6 +243,7 @@ pub(super) fn run(
     result["done"] = json!(usize::from(centered));
     result["centerPoint"] = json!(turn.anchor.units(turn.center));
     result["lookSteps"] = json!(trace);
+    result["lookMs"] = json!(started.elapsed().as_millis() as u64);
     if let Some(code) = reason {
         if result["error"].is_null() {
             result["error"] = json!(code);
@@ -269,6 +307,52 @@ mod tests {
             }
             assert_eq!(turn.point, actual);
             assert_eq!(turn.next(), None, "gain={gains:?}, end={actual:?}");
+        }
+    }
+
+    #[test]
+    fn far_target_with_fixed_reticle_and_variable_sensitivity() {
+        let scene = |[x, y]: [i32; 2]| {
+            let mut rgb = vec![26u8; 480 * 300 * 3];
+            for b in y - 10..=y + 10 {
+                for a in x - 10..=x + 10 {
+                    if (a - x).pow(2) + (b - y).pow(2) <= 100 {
+                        let k = ((b * 480 + a) * 3) as usize;
+                        rgb[k..k + 3].copy_from_slice(&[80, 217, 170]);
+                    }
+                }
+            }
+            for n in -5..=5 {
+                for (a, b) in [(240 + n, 150), (240, 150 + n)] {
+                    let k = ((b * 480 + a) * 3) as usize;
+                    rgb[k..k + 3].fill(255);
+                }
+            }
+            Frame::from_rgb([480, 300], &rgb).unwrap()
+        };
+        for target in [[451, 41], [27, 259], [40, 92], [445, 222]] {
+            for sensitivity in [0.2, 0.6, 1.5, 3.5] {
+                let mut turn = Turn {
+                    anchor: scene(target),
+                    target,
+                    center: [240, 150],
+                    point: target,
+                    gain: None,
+                };
+                let mut actual = target;
+                let mut steps = 0;
+                while let Some(delta) = turn.next() {
+                    assert!(steps < 12);
+                    for i in 0..2 {
+                        actual[i] -= (delta[i] as f64 * sensitivity).round() as i32;
+                    }
+                    turn.observe(&scene(actual), delta).unwrap();
+                    steps += 1;
+                }
+                let error = ((actual[0] - 240) as f64).hypot((actual[1] - 150) as f64);
+                println!("target={target:?} gain={sensitivity} steps={steps} error={error:.1}px");
+                assert!(error <= 3.);
+            }
         }
     }
 

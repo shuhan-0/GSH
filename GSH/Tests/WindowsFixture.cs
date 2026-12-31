@@ -48,6 +48,15 @@ class Receiver : Form {
     }
     int presses, moves, wheel, changes, canvasClicks;
 #if REALTIME
+    // WinForms can focus a Button on synthetic WM_LBUTTONDOWN even when
+    // the parent is WS_EX_NOACTIVATE. Only accept accessibility invocation
+    // here. A fallback to raw mouse messages must fail the score, not focus.
+    sealed class BackgroundButton : Button {
+        protected override void WndProc(ref Message m) {
+            if (m.Msg == 0x201 || m.Msg == 0x202 || m.Msg == 0x203) return;
+            base.WndProc(ref m);
+        }
+    }
     int target=-1, correct;
     string history="";
     readonly Random random = new Random();
@@ -55,14 +64,14 @@ class Receiver : Form {
         Controls.Clear();
         indicator.Bounds=new Rectangle(120,38,560,308);
         indicator.BackColor=Color.White;
-        var start=new Button{Text="Start",Bounds=new Rectangle(290,190,220,90),Font=new Font("Segoe UI",21)};
+        var start=new BackgroundButton{Text="Start",Bounds=new Rectangle(290,190,220,90),Font=new Font("Segoe UI",21)};
         var choices=new Button[4];
         string[] names={"Red","Blue","Green","Yellow"};
         var colors=new[]{Color.Red,Color.Blue,Color.LimeGreen,Color.Yellow};
         Controls.AddRange(new Control[]{start,indicator});
         for(int i=0;i<4;i++){
             int choice=i;
-            var item=new Button{Text=names[i],Bounds=new Rectangle(25+190*i,384,175,74),Font=new Font("Segoe UI",19),Visible=false};
+            var item=new BackgroundButton{Text=names[i],Bounds=new Rectangle(25+190*i,384,175,74),Font=new Font("Segoe UI",19),Visible=false};
             choices[i]=item;
             Controls.Add(item);
             item.Click+=(s,e)=>{

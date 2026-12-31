@@ -90,6 +90,11 @@ impl VideoWindow {
 pub(super) struct VideoClip(Vec<Arc<VideoSample>>);
 
 impl VideoClip {
+    // A tool result describes a specific state. Earlier frames (including
+    // presses and hover effects) still belong to the live history.
+    pub(super) fn current(&self, prefix: String) -> Vec<MediaFrame> {
+        VideoClip(vec![self.0.last().unwrap().clone()]).media(prefix)
+    }
     // The decoder can spend the screenshot budget on one stationary
     // observation. A moving clip always keeps its original time samples.
     pub(super) fn detail_if_still(&self, frames: &mut [MediaFrame]) {

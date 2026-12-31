@@ -32,6 +32,7 @@ impl VideoSample {
 // Only the in-process consumer can use a video sample as its tool image.
 // The asynchronous pump never changes the coordinate anchor by itself.
 pub(super) struct Observations {
+    pub(super) tracking: AtomicBool,
     feed: VideoFeed,
     latest: Mutex<Option<(Option<[f64; 4]>, u32, Arc<VideoSample>)>>,
     ready: Condvar,
@@ -42,6 +43,7 @@ pub(super) struct Observations {
 impl Observations {
     pub(super) fn new(feed: VideoFeed) -> Self {
         Self {
+            tracking: AtomicBool::new(false),
             feed,
             latest: Mutex::default(),
             ready: Condvar::new(),
@@ -66,7 +68,12 @@ impl Observations {
             .filter(|s| s.image_id == id)
             .cloned()
     }
-    fn acquire(&self, c: &Connection, cancel: &AtomicBool) -> Option<CallOutput> {
+    pub(super) fn acquire(
+        &self,
+        c: &Connection,
+        cancel: &AtomicBool,
+        after: Option<(u64, u64)>,
+    ) -> Option<CallOutput> {
         if self.failed.load(Ordering::Acquire) || !(self.feed.enabled)() {
             return None;
         }
@@ -84,6 +91,12 @@ impl Observations {
         }
         let epoch = state["captureEpoch"].as_u64()?;
         let version = state["vision"]["version"].as_u64()?;
+        let fresh = |s: &VideoSample| {
+            s.epoch == epoch
+                && s.version >= version
+                && after
+                    .is_none_or(|(previous, sent)| s.version > previous && s.timestamp_ms >= sent)
+        };
         let sample = if !self.started.load(Ordering::Acquire) {
             // Before publishing a new connection there is no pump yet.
             let mut request = json!({"op":"videoNext","session":c.session,
@@ -106,9 +119,9 @@ impl Observations {
                     |slot| {
                         !self.failed.load(Ordering::Acquire)
                             && !cancel.load(Ordering::Relaxed)
-                            && slot.as_ref().is_none_or(|(r, e, s)| {
-                                *r != crop || *e != edge || s.epoch != epoch || s.version < version
-                            })
+                            && slot
+                                .as_ref()
+                                .is_none_or(|(r, e, s)| *r != crop || *e != edge || !fresh(s))
                     },
                 )
                 .ok()?;
@@ -118,7 +131,7 @@ impl Observations {
             }
             frame.clone()
         };
-        if sample.epoch != epoch || sample.version < version || cancelled(cancel, Some(&c.abort)) {
+        if !fresh(&sample) || cancelled(cancel, Some(&c.abort)) {
             return None;
         }
         let mut tail = c.tail.lock().unwrap();
@@ -146,7 +159,11 @@ impl Observations {
 }
 
 pub(super) fn observation(c: &Connection, cancel: &AtomicBool) -> Result<CallOutput, CoreError> {
-    if let Some(frame) = c.observations.as_ref().and_then(|o| o.acquire(c, cancel)) {
+    if let Some(frame) = c
+        .observations
+        .as_ref()
+        .and_then(|o| o.acquire(c, cancel, None))
+    {
         return Ok(frame);
     }
     sample_conn(c, cancel, true)
@@ -274,6 +291,12 @@ pub(super) fn pump(c: &Connection, feed: &VideoFeed, current: impl Fn() -> bool)
         drop(tail);
         let mut req =
             json!({"op":"videoNext","session":c.session,"since":since,"waitMs":500,"maxEdge":edge});
+        if c.observations
+            .as_ref()
+            .is_some_and(|o| o.tracking.load(Ordering::Relaxed))
+        {
+            req["motionFeedback"] = json!(true);
+        }
         if let Some(rect) = crop {
             req["rect"] = json!(rect);
         }

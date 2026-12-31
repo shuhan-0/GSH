@@ -11,6 +11,22 @@ use gsh_core::{
 #[test]
 #[ignore = "requires REALTIME WindowsFixture and local model"]
 fn background_color_sequence() {
+    color_sequence(None, true);
+}
+
+#[test]
+#[ignore = "requires REALTIME WindowsFixture, Qwen and GUI-Owl"]
+fn background_dual_sequence() {
+    color_sequence(Some("qwen3.5-4b"), true);
+}
+
+#[test]
+#[ignore = "same random challenge without automatic control lists"]
+fn background_visual_dual_sequence() {
+    color_sequence(Some("qwen3.5-4b"), false);
+}
+
+fn color_sequence(profile: Option<&str>, controls: bool) {
     use crate::assistant::{add_observation_guidance, current_control_snapshot, local_tools};
     use std::sync::atomic::AtomicUsize;
     struct Target {
@@ -18,6 +34,7 @@ fn background_color_sequence() {
         client: Arc<GshClient>,
         since: Instant,
         calls: usize,
+        include_controls: bool,
         cancel: AtomicBool,
         controls: Option<Value>,
         input: std::process::ChildStdin,
@@ -42,15 +59,18 @@ fn background_color_sequence() {
         }
         fn dispatch_tool(
             &mut self,
-            _: Caller,
+            caller: Caller,
             submission: Option<&WorkerSubmission>,
             tool: &str,
             args: Map<String, Value>,
             _: usize,
         ) -> Result<ToolFeedback, String> {
             self.calls += 1;
-            let mut a = Value::Object(args);
-            println!("proposal {}ms {tool} {a}", self.since.elapsed().as_millis());
+            let a = Value::Object(args);
+            println!(
+                "proposal {}ms {caller:?} {tool} {a}",
+                self.since.elapsed().as_millis()
+            );
             let steps = a["actions"]
                 .as_array()
                 .cloned()
@@ -58,18 +78,20 @@ fn background_color_sequence() {
             let allowed = match tool {
                 "vision" => matches!(a["action"].as_str(), Some("view" | "elements" | "status")),
                 "control" => steps.iter().all(|s| s["op"] == "press"),
-                "screen" => steps
-                    .iter()
-                    .all(|s| s["op"] == "click" && s.get("via").is_none()),
+                "screen" => {
+                    a.get("via").is_none()
+                        && steps
+                            .iter()
+                            .all(|s| s["op"] == "click" && s.get("via").is_none())
+                }
                 _ => false,
             };
             assert!(self.calls <= 12, "worker did not finish");
             if !allowed {
                 return Err("outside test target".into());
             }
-            if tool == "screen" {
-                a["via"] = json!("window");
-            }
+            // The default background path can invoke a button through UIA.
+            // Explicit window mode forces mouse messages and can steal focus.
             let (mut out, error) = execute_worker_tool_call(
                 &self.client,
                 &local_tools(true),
@@ -78,6 +100,13 @@ fn background_color_sequence() {
                 &self.cancel,
                 submission,
             );
+            if !self.include_controls {
+                if let Some(data) = out.data.as_object_mut() {
+                    for key in ["items", "matches", "candidates"] {
+                        data.remove(key);
+                    }
+                }
+            }
             self.controls = current_control_snapshot(&out.data);
             if !error {
                 let args = a.as_object().unwrap();
@@ -94,6 +123,10 @@ fn background_color_sequence() {
             );
             writeln!(self.input, "stats").unwrap();
             let state = self.lines.next().unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&state).unwrap()["foreground"],
+                false
+            );
             println!(
                 "receipt {}ms {} {} controls={}",
                 self.since.elapsed().as_millis(),
@@ -111,12 +144,19 @@ fn background_color_sequence() {
         .join("../../../build")
         .canonicalize()
         .unwrap();
-    let engine = Arc::new(real_test_model(
-        &dir.join("llama-b13368/gsh-live.exe"),
-        &dir,
-    ));
+    let exe = env::var_os("GSH_TEST_DECODER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join("llama-b13368/gsh-live.exe"));
+    let engine = Arc::new(match profile {
+        Some(p) => LiveModel::spawn(&exe, p, &dir.join("models"), None).unwrap(),
+        None => real_test_model(&exe, &dir),
+    });
     assert!(engine.capabilities.video_rgb);
     engine.set_tool_defs(&local_tools(true));
+    if profile.is_some() {
+        println!("capabilities {}", engine.capabilities.to_json());
+        println!("prime {}ms", engine.prime(true, true, HELP_WORKER).unwrap());
+    }
     let cancel = AtomicBool::new(false);
     let mut receiver = Command::new(dir.join("realtime-receiver.exe"))
         .creation_flags(0x08000000)
@@ -128,26 +168,24 @@ fn background_color_sequence() {
     let window = lines.next().unwrap().unwrap().parse::<u64>().unwrap();
     let input = receiver.stdin.take().unwrap();
     let png = engine.clone();
-    let client = Arc::new(
-        GshClient::new(ClientConfig {
-            on_live_frame: Some(Arc::new(move |raw| {
-                png.observe_png(LiveFrame {
-                    source: raw.source,
-                    version: raw.version,
-                    image_id: raw.image_id,
-                    image_size: raw.image_size,
-                    change_rect: raw.change_rect.map(|r| json!(r)),
-                    timestamp_ms: raw.timestamp,
-                    png: raw.png,
-                });
-            })),
-            helper_home: Some(dir.join("windows")),
-            action_animations: true,
-            ..Default::default()
-        })
-        .with_control_feedback()
-        .with_video_observations(),
-    );
+    let client = GshClient::new(ClientConfig {
+        on_live_frame: Some(Arc::new(move |raw| {
+            png.observe_png(LiveFrame {
+                source: raw.source,
+                version: raw.version,
+                image_id: raw.image_id,
+                image_size: raw.image_size,
+                change_rect: raw.change_rect.map(|r| json!(r)),
+                timestamp_ms: raw.timestamp,
+                png: raw.png,
+            });
+        })),
+        helper_home: Some(dir.join("windows")),
+        action_animations: true,
+        ..Default::default()
+    })
+    .with_video_observations();
+    let client = Arc::new(client.with_control_feedback());
     let updates = Arc::new(AtomicUsize::new(0));
     let samples = updates.clone();
     let video = engine.clone();
@@ -186,22 +224,54 @@ fn background_color_sequence() {
         since: start,
         calls: 0,
         cancel: AtomicBool::new(false),
-        controls: current_control_snapshot(&view.data),
+        include_controls: controls,
+        controls: current_control_snapshot(&view.data).filter(|_| controls),
         input,
         lines,
     };
     let task=HiveTask{root:"操作已连接的窗口，按 Start 开始，观察大色块，每次按下对应颜色的英文按钮。每次按下后颜色都会随机改变，只根据新画面选下一次，直到出现 Finished。",..Default::default()};
     let mut rt = TurnRuntime::default();
-    let result = engine.run_worker_subtask(
-        &task,
-        view.png.as_deref(),
-        &cancel,
-        &mut sink,
-        0,
-        &mut UsageStats::default(),
-        &mut rt,
-    );
-    let rgb_inputs: usize = rt.decoding.iter().map(|x| x.video_samples).sum();
+    let result = if profile.is_some() {
+        let out = engine
+            .run_turn(
+                TurnRequest {
+                    prompt: task.root.into(),
+                    instructions: HELP_WORKER.into(),
+                    audio_wav: None,
+                    fast: true,
+                    hive: hive_default(),
+                    start_ms: now_ms(),
+                },
+                &cancel,
+                &mut sink,
+            )
+            .unwrap();
+        println!("answer {} {:?}", out.text, out.runtime.error);
+        rt = out.runtime;
+        if hive_default() {
+            assert!(engine.capabilities.owl_worker);
+            if !controls {
+                assert!(rt.delegations > 0);
+            }
+        }
+        Ok((json!({"workerStop":"turn"}), None))
+    } else {
+        engine.run_worker_subtask(
+            &task,
+            view.png.as_deref(),
+            &cancel,
+            &mut sink,
+            0,
+            &mut UsageStats::default(),
+            &mut rt,
+        )
+    };
+    let rgb_inputs: usize = rt
+        .decoding
+        .iter()
+        .filter(|x| x.slot.as_deref() != Some("owl"))
+        .map(|x| x.video_samples)
+        .sum();
     for x in rt.decoding {
         println!(
             "{:?} {}ms prefill={}ms rgb={} in={} out={} thought={}",
@@ -244,6 +314,7 @@ fn background_color_sequence() {
     assert_eq!(stats["foreground"], false);
     let (report, _) = result.unwrap();
     println!("worker {}", report["workerStop"]);
+    assert_eq!(rt.error, None);
     // The fixture ends after five presses including Start.
     assert_eq!(stats["presses"], 5);
     assert_eq!(history.len(), 4);
@@ -284,7 +355,9 @@ impl TurnSink for Fixture<'_> {
         let mut args = Value::Object(args);
         println!("proposal {tool} {args}");
         if (tool == "vision" && args["action"] == "view")
-            || (tool == "screen" && !sends_input(tool, args.as_object().unwrap()) && args.get("actions").is_none())
+            || (tool == "screen"
+                && !sends_input(tool, args.as_object().unwrap())
+                && args.get("actions").is_none())
         {
             self.reads += 1;
             assert!(
@@ -311,8 +384,10 @@ impl TurnSink for Fixture<'_> {
         }
         // Let the model see real validation errors and correct its own call.
         // Keep the exact action assertion below for anything executable.
-        if tools(false, true, true).iter().any(|def| def["name"] == tool
-            && gsh_core::mcp::validate_schema(&args, &def["inputSchema"], "arguments").is_err()) {
+        if tools(false, true, true).iter().any(|def| {
+            def["name"] == tool
+                && gsh_core::mcp::validate_schema(&args, &def["inputSchema"], "arguments").is_err()
+        }) {
             let out = execute_worker_tool_call(
                 &self.client,
                 &tools(false, true, true),

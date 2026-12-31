@@ -291,6 +291,7 @@ fn make_app() -> (Arc<Assistant>, StateWatcher) {
     let paths = EnginePaths::from_runtime_root(&app_home);
     let (watcher, cb) = StateWatcher::new();
     let app = Assistant::new(paths, cb);
+    app.configure(&json!({"model":"gemma4-e4b","fast":false}));
     (app, watcher)
 }
 

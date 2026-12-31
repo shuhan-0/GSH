@@ -816,13 +816,9 @@ impl AssistantState {
         Self {
             id: new_session_id(),
             models,
+            fast: matches!(default_model.as_str(), "qwen3.5-4b" | "gui-owl-2b"),
             model: default_model,
             control: true,
-            // Thinking mode is the default for computer control. The small
-            // local model is materially less reliable when tool calls are
-            // forced into the fast path, while the UI still exposes fast mode
-            // for short, low-risk requests.
-            fast: false,
             live: true,
             stream: true,
             hive,
@@ -1675,7 +1671,7 @@ impl Assistant {
                 .as_ref()
                 .filter(|e| e.model == target_model)
                 .map(|e| e.capabilities.audio)
-                .unwrap_or_else(|| PROFILE_KEYS.contains(&target_model.as_str()));
+                .unwrap_or_else(|| crate::live::native_audio(&target_model));
             (
                 target_model,
                 target_control,

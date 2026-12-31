@@ -82,6 +82,8 @@ pub const EXAMPLES: [&str; 3] = [
 
 pub fn model_name(name: &str) -> &'static str {
     match name {
+        "qwen3.5-4b" => "Qwen3.5 4B · 视觉",
+        "gui-owl-2b" => "GUI-Owl 1.5 2B · 视觉",
         "gemma4-e4b" => "Gemma-4-E4B · 视听",
         "gemma4" => "Gemma-4-E2B · 视听",
         _ => "未找到模型",

@@ -558,7 +558,7 @@ public:
     int audio_sample_rate() const { return audio_sr; }
     bool supports_shift() const { return can_shift; }
 
-    void run() {
+    void run(bool chatml) {
         auto batch = owned<llama_batch_ext_free>(llama_batch_ext_init(ctx));
         auto sampler = owned<llama_sampler_free>(llama_sampler_chain_init(llama_sampler_chain_default_params()));
         llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_k(20));
@@ -701,8 +701,10 @@ public:
                             bm = scaled;
                         }
                     }
-                    mtmd_bitmap_set_mergeable(bm, true);
-                    mtmd_bitmap_set_is_video(bm, true);
+                    // ChatML VLMs receive ordered RGB observations. Use their
+                    // image processor, not Gemma's temporally merged patches.
+                    mtmd_bitmap_set_mergeable(bm, !chatml);
+                    mtmd_bitmap_set_is_video(bm, !chatml);
                     const auto hash = fnv1a64(frame.media.data(), frame.media.size());
                     const char *prefix = frame.kind == MediaVideoDetail ? "rgb24-detail-" : "rgb24-";
                     mtmd_bitmap_set_id(bm, (prefix + std::to_string(hash)).c_str());
@@ -796,7 +798,14 @@ public:
             const bool need_logits = (pkt.op == Begin || pkt.op == Append || pkt.op == Twin || pkt.op == Observe);
             const auto start_pos = slot.pos;
             const auto start_images = slot.images.size();
-            if (!eval_chunks_cached(seq, chunks.get(), media_hashes, need_logits && !voice.count(),
+            if (chatml) {
+                // Qwen-VL has M-RoPE positions and deep-stack image features.
+                // Let mtmd own the full tensor layout and position increments.
+                check(mtmd_helper_eval_chunks(vision, ctx, chunks.get(), slot.pos, seq, 512,
+                      need_logits, &slot.pos) == 0, "ChatML prefill failed");
+                llama_synchronize(ctx);
+                llm_us = elapsed_us(start);
+            } else if (!eval_chunks_cached(seq, chunks.get(), media_hashes, need_logits && !voice.count(),
                                     pkt.op == Observe || pkt.op == Speculate, vit_us, llm_us, skip)) {
                 // Nobody else owns this private tail. Preserve the earlier
                 // assessment (including an open channel) for the next frame.
@@ -873,6 +882,64 @@ public:
                 check(row != nullptr, "greedy logits missing");
                 return static_cast<llama_token>(std::max_element(row, row + llama_vocab_n_tokens(vocab)) - row);
             };
+            if (chatml) {
+                // Only a complete assistant turn containing exactly one call
+                // can dispatch. Rust validates the family-specific payload.
+                string response, status = "LIMIT";
+                bool text = false, thinking = pkt.arg == 1;
+                CodeSpan chat_code;
+                bool new_line = true;
+                while (fits(slot.used, 1, 0)) {
+                    if (stdin_interrupted()) { status = "STOP"; break; }
+                    const auto id = greedy();
+                    if (!output) std::cout << "FIRST " << elapsed_us(start) << std::endl;
+                    if (llama_vocab_is_eog(vocab, id)) { status = "END"; break; }
+                    char buf[4096];
+                    const int n = llama_token_to_piece(vocab, id, buf, sizeof(buf), 0, true);
+                    check(n >= 0, "invalid ChatML token");
+                    advance(seq, id);
+                    ++output;
+                    // Native ChatML permits a preamble before a call. Never
+                    // search ordinary prose for XML or dispatch fenced examples.
+                    const std::string_view piece(buf, n);
+                    if (!thinking && text && new_line && piece == "<tool_call>"
+                        && !chat_code.fence && response.empty()) text = false;
+                    response.append(buf, n);
+                    if (thinking) {
+                        ++private_tokens;
+                        if (response.find("</think>") != string::npos) {
+                            thinking = false;
+                            response.clear();
+                        }
+                        continue;
+                    }
+                    const auto first = response.find_first_not_of(" \t\r\n");
+                    if (!text && first != string::npos) {
+                        const std::string_view tag("<tool_call>");
+                        const size_t len = std::min(tag.size(), response.size()-first);
+                        text = response.compare(first, len, tag.data(), len) != 0;
+                    }
+                    if (text) {
+                        auto chunk = complete_text(response);
+                        if (!chunk.empty()) {
+                            chat_code.track(chunk);
+                            new_line = chunk.back() == '\n';
+                            std::cout << "TEXT ";
+                            write_hex(chunk);
+                            std::cout << std::endl;
+                        }
+                    }
+                    if (pkt.arg == 2 && output >= 48) { status = "PARTIAL"; break; }
+                }
+                if (!text && !thinking && status == "END" &&
+                    response.find_first_not_of(" \t\r\n") != string::npos) status = "CALL";
+                std::cout << status << " " << reused << " " << appended << " " << output << " "
+                          << slot.used << " " << slot.pos << " " << prefill << " " << elapsed_us(start)
+                          << " " << private_tokens << " none 0 " << llm_us;
+                if (status == "CALL") { std::cout << " "; write_hex(response); }
+                std::cout << std::endl;
+                continue;
+            }
             // Cap temporary vocabulary logits. Only verified KV survives a mismatch.
             size_t accepted = 0;
             llama_token correction = LLAMA_TOKEN_NULL;
@@ -1240,7 +1307,9 @@ public:
 };
 
 int main(int argc, char **argv) try {
-    check(argc == 8, "expected model projector device layers context image_tokens cpu_vision");
+    const bool worker = argc == 9 && string(argv[8]) == "chatml-worker";
+    const bool chatml = worker || (argc == 9 && string(argv[8]) == "chatml");
+    check(argc == 8 || chatml, "expected model projector device layers context image_tokens cpu_vision [chatml]");
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
     std::ios::sync_with_stdio(false);
@@ -1252,6 +1321,17 @@ int main(int argc, char **argv) try {
     auto model_params = llama_model_default_params();
     model_params.devices = devices;
     model_params.n_gpu_layers = string(argv[4]) == "all" ? 999 : std::stoi(argv[4]);
+    // Avoid paging two models through the same small Vulkan heap. The CPU
+    // worker can decode while the discrete GPU is evaluating the queen.
+    size_t available = 0, total = 0;
+    ggml_backend_dev_memory(gpu, &available, &total);
+    const char *placement = std::getenv("GSH_OWL_DEVICE");
+    const bool cpu_worker = worker && (placement ? string(placement) == "cpu" :
+        total <= 9ull * 1024 * 1024 * 1024 || available < 3ull * 1024 * 1024 * 1024);
+    if (cpu_worker) {
+        model_params.n_gpu_layers = 0;
+        model_params.devices = devices + 1;
+    }
     auto model = owned<llama_model_free>(llama_model_load_from_file(argv[1], model_params));
     auto params = llama_context_default_params();
     params.n_ctx = std::stoi(argv[5]);
@@ -1259,7 +1339,12 @@ int main(int argc, char **argv) try {
     params.n_ubatch = 1024;
     char flag[2] = {};
     const bool twins = !(GetEnvironmentVariableA("GSH_TWINS", flag, sizeof(flag)) == 1 && flag[0] == '0');
-    params.n_seq_max = twins ? MAX_SLOTS : 4;
+    params.n_seq_max = chatml ? 1 : twins ? MAX_SLOTS : 4;
+    if (chatml) {
+        params.n_batch = 512;
+        params.n_ubatch = 128;
+        params.type_k = params.type_v = GGML_TYPE_Q8_0;
+    }
     params.n_threads = params.n_threads_batch = 4;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     params.pooling_type = LLAMA_POOLING_TYPE_NONE;
@@ -1267,13 +1352,13 @@ int main(int argc, char **argv) try {
     if (llama_model_n_layer_swa(model.get()) > 0) params.swa_full = true;
     auto ctx = owned<llama_free>(llama_init_from_model(model.get(), params));
     auto mp = mtmd_context_params_default();
-    mp.use_gpu = string(argv[7]) != "1";
+    mp.use_gpu = !cpu_worker && string(argv[7]) != "1";
     if (mp.use_gpu) mp.device = gpu;
     mp.image_max_tokens = std::stoi(argv[6]);
     const char *floor_env = std::getenv("GSH_IMAGE_MIN_TOKENS");
     const int floor = floor_env && *floor_env ? std::stoi(floor_env) : 560;
     check(floor >= 0, "invalid GSH_IMAGE_MIN_TOKENS");
-    const int image_floor = std::min(floor, mp.image_max_tokens);
+    const int image_floor = chatml ? 0 : std::min(floor, mp.image_max_tokens);
     if (floor) mp.image_min_tokens = std::min(image_floor, 70);
     mp.n_threads = 4;
     mp.warmup = true;
@@ -1287,10 +1372,10 @@ int main(int argc, char **argv) try {
               << " audio=" << (decoder.supports_audio() ? 1 : 0)
               << " audio_stream=" << (decoder.audio_sample_rate() == 16000 && mtmd_support_audio_stream(vision.get()) ? 1 : 0)
               << " sr=" << decoder.audio_sample_rate()
-              << " twin_protocol=5 slots=" << params.n_seq_max
-              << " can_shift=" << (decoder.supports_shift() ? 1 : 0)
+              << " twin_protocol=" << (chatml ? 0 : 5) << " slots=" << params.n_seq_max
+              << " can_shift=" << (!chatml && decoder.supports_shift() ? 1 : 0)
               << std::endl;
-    decoder.run();
+    decoder.run(chatml);
     vision.reset();
     ctx.reset();
     model.reset();

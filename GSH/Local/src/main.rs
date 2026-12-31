@@ -642,6 +642,8 @@ impl Window {
             info(&stream_desc);
             if v.hive && !v.control {
                 info("蜂群协作     仅对话模式下暂停");
+            } else if v.hive && caps["owlWorker"] == true {
+                info("蜂群协作     Qwen 蜂后 + Owl 视觉工蜂");
             } else if v.hive && caps["slots"].as_u64().is_some_and(|n| n < 4) {
                 info("蜂群协作     当前运行时槽位不足");
             } else if v.hive {
@@ -713,7 +715,7 @@ impl Window {
         }
         if !v.turns.is_empty() {
             line();
-            info("默认使用思考模式，新对话可切换快速模式");
+            info("新对话可切换推理模式");
         }
         let Rect(x, y, _, h) = v.input();
         let (left, top) = if stats { (v.w - 23, 55) } else { (x + 12, y + h - 55) };

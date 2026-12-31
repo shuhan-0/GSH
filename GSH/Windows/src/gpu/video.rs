@@ -27,6 +27,7 @@ fn dimensions([_, _, w, h]: Rect, limit: u32) -> Result<Size> {
 }
 
 struct Request {
+    period: Duration,
     base: Option<String>,
     epoch: u64,
     id: u64,
@@ -52,6 +53,7 @@ impl Video {
         ensure!(wait <= 3000 && since <= eye.version(), "invalid_event_wait");
         let pixels = image::region(&q["rect"], eye.size().context("suspended")?)?;
         self.pending = Some(Request {
+            period: if q["motionFeedback"] == true { Duration::from_millis(16) } else { PERIOD },
             base: (q["delta"] == delta::FORMAT)
                 .then(|| q["baseImageID"].as_str().unwrap_or("").to_owned()),
             epoch: eye.epoch,
@@ -130,7 +132,7 @@ impl Video {
             info["imageSize"] = json!(req.size);
             info["imageID"] = json!(uid());
             req.reading = Some((info, Instant::now()));
-            self.available = Some(now + PERIOD);
+            self.available = Some(now + req.period);
         }
         let sampler = self.sampler.as_ref().unwrap();
         if let Some(data) = sampler.poll(gpu, req.size)? {

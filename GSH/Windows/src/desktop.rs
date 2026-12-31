@@ -99,6 +99,16 @@ impl Window {
     pub fn exact_foreground(self) -> bool {
         unsafe { GetForegroundWindow() == hwnd(self.id) }
     }
+    // A hidden pointer near the middle is evidence, not a claim about
+    // capture, sensitivity or the application's interpretation of input.
+    pub fn hidden_center_cursor(self) -> bool {
+        if !self.exact_foreground() { return false; }
+        let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        if unsafe { GetCursorInfo(&mut info) }.is_err() || info.flags.0 != 0 { return false; }
+        let Ok([x,y,w,h]) = self.bounds() else { return false; };
+        let p = info.ptScreenPos;
+        (p.x - x - w/2).abs() <= 2 && (p.y - y - h/2).abs() <= 2
+    }
     pub fn foreground(self) -> bool {
         unsafe {
             let active = GetForegroundWindow();

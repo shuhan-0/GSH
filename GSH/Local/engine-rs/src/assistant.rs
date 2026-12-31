@@ -20,7 +20,8 @@ use std::{
     env,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        mpsc::{sync_channel, SyncSender},
         Arc, Mutex,
     },
     thread,
@@ -30,6 +31,19 @@ use std::{
 const CHAT_PROMPT: &str =
     "You are GSH, a local assistant on the user's Windows PC. Reply naturally in the user's language.";
 const OPERATE_PROMPT: &str = crate::live::HELP_WORKER;
+
+pub(crate) fn local_tools(video:bool) -> Vec<Value> {
+    let windows = cfg!(windows);
+    let mut tools = gsh_tools(false,windows,windows);
+    if windows && video {
+        if let Some(vision) = tools.iter_mut().find(|t| t["name"] == "vision") {
+            vision["inputSchema"]["properties"]["level"]["description"] = json!(
+                "For view: 1 fast, 2 normal, 3 detail. Use 3 or rect for small targets, then 2. Also adjusts live video resolution when available."
+            );
+        }
+    }
+    tools
+}
 
 #[derive(Default)]
 struct FailureHistory {
@@ -80,6 +94,97 @@ fn prompt_for(control: bool) -> &'static str {
     } else {
         CHAT_PROMPT
     }
+}
+
+// The shared vision schema also exposes read's top-level label fields.
+// Only relocate an unambiguous, read-only elements filter. Leave conflicting
+// forms intact for the normal tool validator.
+fn element_filter_args(tool: &str, mut args: Map<String, Value>) -> Map<String, Value> {
+    if tool == "vision" && args.get("action").and_then(Value::as_str) == Some("elements")
+        && !["filter", "query", "within", "mode"].iter().any(|k| args.contains_key(*k))
+    {
+        let mut filter = Map::new();
+        for key in ["contains", "role", "limit"] {
+            if let Some(value) = args.remove(key) {
+                filter.insert(key.into(), value);
+            }
+        }
+        if !filter.is_empty() {
+            args.insert("filter".into(), Value::Object(filter));
+        }
+    }
+    args
+}
+
+// Only compare the position sampled at the final click. A later move in
+// the same batch would make the comparison meaningless.
+fn pointer_displaced(args: &Map<String, Value>, data: &Value) -> bool {
+    let last = args.get("actions").and_then(Value::as_array)
+        .and_then(|a| a.last()).and_then(Value::as_object).unwrap_or(args);
+    if !last.contains_key("x") || !last.contains_key("y")
+        || data["via"] != "system" || data["receipts"].as_array()
+        .and_then(|r| r.last()).is_none_or(|r| r["op"] != "click") {
+        return false;
+    }
+    (0..2).any(|i| {
+        let (Some(requested), Some(reported), Some(span)) = (
+            data["lastClickPoint"][i].as_i64(), data["position"][i].as_i64(),
+            data["pixels"][i + 2].as_f64(),
+        ) else { return false };
+        // Both positions use the current crop's 0..1000 grid. Allow for
+        // quantization of the grid and of the native cursor pixel.
+        span > 0. && requested.abs_diff(reported) as f64 > 1. + 1000. / span
+    })
+}
+
+pub(crate) fn add_observation_guidance(tool: &str, args: &Map<String, Value>, data: &mut Value, unverified: bool) {
+    if !data.is_object() { return; }
+    if unverified {
+        data["inputEffect"] = json!("unverified");
+        if tool == "screen" && pointer_displaced(args, data) {
+            data["pointerDisplaced"] = json!(true);
+            data["hint"] = json!("The cursor differs from lastClickPoint. Check the new frame. For a fixed crosshair, turn with screen op moveBy (dx right, dy down, negative left/up). Measure target shift after a small move. Align with the center before clicking without x,y.");
+        }
+    } else if tool == "vision" && args.get("action").and_then(Value::as_str) == Some("elements")
+        && data["complete"] == true && data["items"].as_array().is_some_and(Vec::is_empty)
+    {
+        data["hint"] = json!("No matching accessibility labels. This is not OCR. Inspect the screenshot for visible targets, or use vision view to refresh. Do not search for the task instruction as a button name.");
+    }
+    if data["hiddenCenterCursor"] == true && !data["error"].is_string() && data["centered"] != true {
+        data["cameraHint"] = json!("Hidden cursor at center. If the view turns around a fixed focus, use screen op look with target x,y alone. Inspect centered and the image before any other action. moveBy uses raw relative counts.");
+    }
+}
+
+#[test]
+fn visual_recovery_preserves_query_scope_and_dispatch_evidence() {
+    let args = json!({"action":"elements","contains":"Quick start","role":"button","limit":3,"feedback":"both"});
+    let normalized = element_filter_args("vision", args.as_object().unwrap().clone());
+    assert_eq!(Value::Object(normalized.clone()), json!({"action":"elements","feedback":"both",
+        "filter":{"contains":"Quick start","role":"button","limit":3}}));
+    for other in [json!({"action":"read","contains":"A"}),
+        json!({"action":"elements","filter":{"contains":"A"},"contains":"B"}),
+        json!({"action":"elements","query":"A","contains":"B"})] {
+        assert_eq!(Value::Object(element_filter_args("vision", other.as_object().unwrap().clone())), other);
+    }
+    let mut empty = json!({"complete":true,"items":[]});
+    add_observation_guidance("vision", &normalized, &mut empty, false);
+    assert!(empty["hint"].is_string());
+    let mut receipt = json!({"result":"dispatched","observation":"pixels_changed","lastClickPoint":[120,450]});
+    add_observation_guidance("screen", &Map::new(), &mut receipt, true);
+    assert_eq!(receipt["inputEffect"], "unverified");
+    assert_eq!(receipt["lastClickPoint"], json!([120,450]));
+    let mut locked = json!({"via":"system","lastClickPoint":[482,208],"position":[500,500],
+        "pixels":[0,0,2560,1440],"receipts":[{"op":"move"},{"op":"click"}]});
+    let click = json!({"actions":[{"op":"click","x":482,"y":208}]});
+    let args = click.as_object().unwrap();
+    add_observation_guidance("screen", args, &mut locked, true);
+    assert_eq!(locked["pointerDisplaced"], true);
+    assert!(!pointer_displaced(&Map::new(), &locked));
+    locked["position"] = json!([482,207]);
+    assert!(!pointer_displaced(args, &locked));
+    locked["position"] = json!([500,500]);
+    locked["receipts"].as_array_mut().unwrap().push(json!({"op":"move"}));
+    assert!(!pointer_displaced(args, &locked));
 }
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -317,6 +422,8 @@ pub fn describe(tool: &str, args: &Map<String, Value>) -> String {
             }
             "click" if args.contains_key("x") && args.contains_key("y") =>
                 format!("点击 ({}, {})", args["x"], args["y"]),
+            "look" => format!("转动视角至 ({}, {})", args["x"], args["y"]),
+            "moveBy" => format!("相对移动 ({}, {})", args["dx"], args["dy"]),
             "drag" => "拖动".into(),
             "type" => "输入文字".into(),
             "key" => format!("按键 {}", take_chars(args.get("key").and_then(Value::as_str).unwrap_or(""), 24)),
@@ -667,6 +774,12 @@ impl EnginePaths {
     }
 }
 
+#[derive(Clone)]
+enum StepImage {
+    Png(Vec<u8>),
+    Video(Arc<gsh_core::client::VideoSample>),
+}
+
 struct AssistantState {
     id: String,
     models: Vec<String>,
@@ -689,7 +802,7 @@ struct AssistantState {
     usage: Option<Value>,
     phase: String,
     turns: Vec<TurnRecord>,
-    screenshots: HashMap<usize, Vec<u8>>,
+    screenshots: HashMap<usize, StepImage>,
     next_shot: usize,
     user_stopped: bool,
     last_publish: Instant,
@@ -781,7 +894,7 @@ impl AssistantState {
 
 pub type StateCallback = Arc<dyn Fn(Value) + Send + Sync>;
 
-fn current_control_snapshot(data: &Value) -> Option<Value> {
+pub(crate) fn current_control_snapshot(data: &Value) -> Option<Value> {
     let mut snapshot = Map::new();
     for key in ["items", "candidates", "matches"] {
         let Some(items) = data.get(key).and_then(Value::as_array) else { continue };
@@ -830,6 +943,88 @@ struct GshSession {
     current_controls: Mutex<Option<Value>>,
     tools: Vec<Value>,
     version: Value,
+}
+
+// A separate queue per microphone take. The recorder always keeps the original
+// PCM, so losing any prefix chunk can safely disable this optimization.
+pub struct NativeRecording {
+    id: u64,
+    phase: Arc<AtomicU8>,
+    sender: SyncSender<Vec<u8>>,
+}
+
+impl NativeRecording {
+    const OPEN: u8 = 0;
+    const FROZEN: u8 = 1;
+    const SUBMITTED: u8 = 2;
+    const FAILED: u8 = 3;
+
+    fn start(model: &Arc<LiveModel>) -> Option<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        const SAMPLES: usize = 16_000 * 640 / 1000;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (sender, rx) = sync_channel::<Vec<u8>>(12);
+        let phase = Arc::new(AtomicU8::new(Self::OPEN));
+        let state = phase.clone();
+        let model = Arc::downgrade(model);
+        thread::Builder::new().name("gsh-mic-prefill".into()).spawn(move || {
+            let mut samples = Vec::with_capacity(SAMPLES);
+            let mut offset = 0;
+            while let Ok(chunk) = rx.recv() {
+                match state.load(Ordering::Acquire) {
+                    Self::OPEN => {}
+                    Self::FAILED => break,
+                    // The UI freezes before waveInReset, then either submits
+                    // the complete take or drops the sender to cancel it.
+                    _ => continue,
+                }
+                samples.extend(chunk.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+                if samples.len() < SAMPLES || state.load(Ordering::Acquire) != Self::OPEN {
+                    continue;
+                }
+                let Some(engine) = model.upgrade() else { return };
+                if !engine.push_recording(id, offset, &samples[..SAMPLES]) {
+                    state.store(Self::FAILED, Ordering::Release);
+                    break;
+                }
+                samples.drain(..SAMPLES);
+                offset += SAMPLES;
+            }
+            if state.load(Ordering::Acquire) != Self::SUBMITTED {
+                if let Some(engine) = model.upgrade() {
+                    engine.cancel_recording(id);
+                }
+            }
+        }).ok()?;
+        Some(Self { id, phase, sender })
+    }
+
+    pub fn callback(&self) -> Arc<dyn Fn(&[u8]) + Send + Sync> {
+        let sender = self.sender.clone();
+        let phase = self.phase.clone();
+        Arc::new(move |bytes| {
+            if phase.load(Ordering::Acquire) == Self::OPEN
+                && (bytes.len() % 2 != 0 || sender.try_send(bytes.to_vec()).is_err())
+            {
+                phase.store(Self::FAILED, Ordering::Release);
+            }
+        })
+    }
+
+    pub fn freeze(&self) {
+        let _ = self.phase.compare_exchange(Self::OPEN, Self::FROZEN, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub fn submit(self) -> Option<u64> {
+        self.phase.compare_exchange(Self::FROZEN, Self::SUBMITTED, Ordering::AcqRel, Ordering::Acquire)
+            .ok().map(|_| self.id)
+    }
+}
+
+impl Drop for NativeRecording {
+    fn drop(&mut self) {
+        self.freeze();
+    }
 }
 
 pub struct Assistant {
@@ -899,7 +1094,12 @@ impl Assistant {
         if st.id != session {
             return None;
         }
-        st.screenshots.get(&shot_id).cloned()
+        let image = st.screenshots.get(&shot_id)?.clone();
+        drop(st);
+        match image {
+            StepImage::Png(bytes) => Some(bytes),
+            StepImage::Video(frame) => frame.preview_png(),
+        }
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -945,8 +1145,7 @@ impl Assistant {
                     }
                 };
                 let result = loaded.and_then(|eng| {
-                    let windows = cfg!(windows);
-                    let defs = if control { gsh_tools(false, windows, windows) } else { Vec::new() };
+                    let defs = if control { local_tools(eng.capabilities.video_rgb) } else { Vec::new() };
                     eng.set_tool_defs(&defs);
                     eng.prime(control, fast, prompt_for(control))?;
                     Ok(eng)
@@ -1225,6 +1424,20 @@ impl Assistant {
         Ok(())
     }
 
+    pub fn start_native_recording(&self, session: &str, model: &str) -> Option<NativeRecording> {
+        let engine = {
+            let st = self.state.try_lock().ok()?;
+            if st.id != session || st.phase != "idle" || st.model != model || st.warming {
+                return None;
+            }
+            self.engine.try_lock().ok()?.clone()?
+        };
+        if engine.model != model || !engine.capabilities.audio_stream || engine.capabilities.sr != 16_000 {
+            return None;
+        }
+        NativeRecording::start(&engine)
+    }
+
     pub fn handle_voice(self: &Arc<Self>, msg: Value) {
         let prev_vc = self.voice_cancel.lock().unwrap().take();
         if let Some(prev) = prev_vc {
@@ -1236,6 +1449,14 @@ impl Assistant {
         let this = Arc::clone(self);
         thread::spawn(move || {
             let res = this.run_voice(&msg, &cancel);
+            if res.is_err() || cancel.load(Ordering::Acquire) {
+                if let Some(id) = msg["recordingId"].as_u64() {
+                    let engine = this.engine.lock().unwrap().clone();
+                    if let Some(engine) = engine {
+                        engine.cancel_recording(id);
+                    }
+                }
+            }
             if let Err(e) = res {
                 if !cancel.load(Ordering::Relaxed) {
                     this.emit_error(&e);
@@ -1679,7 +1900,7 @@ impl Assistant {
         Ok(())
     }
 
-    fn on_live_frame(&self, raw: CoreLiveFrame, session: &str) {
+    fn on_live_frame(&self, raw: CoreLiveFrame, session: &str, wake:&SyncSender<()>) {
         let frame = LiveFrame {
             source: if raw.source.is_empty() { "window".to_owned() } else { raw.source },
             version: raw.version,
@@ -1700,18 +1921,73 @@ impl Assistant {
             st.live_stream = Some(json!({"source":source,"version":version,"speculated":false}));
             engine
         };
-        // Core calls us from its dedicated subscription thread, after releasing
-        // the sampling lock. Keep frames in order without spawning per-frame tasks.
-        if let Some(ms) = engine.speculate_frame(frame) {
-            let mut st = self.state.lock().unwrap();
-            if st.id != session || !st.stream { return; }
-            let Some(stream) = st.live_stream.as_mut() else { return };
-            if stream["source"] != source || stream["version"] != version { return; }
-            stream["speculated"] = json!(true);
-            stream["prefillMs"] = json!(ms.round() as u64);
-            drop(st);
-            self.publish_now();
-        }
+        if engine.observe_png(frame) { let _ = wake.try_send(()); }
+    }
+
+    fn stream_callbacks(self:&Arc<Self>, engine:&Arc<LiveModel>)
+        -> (Option<gsh_core::client::LiveFrameCallback>,Option<gsh_core::client::VideoFeed>)
+    {
+        let session = self.session_id();
+        let app = Arc::downgrade(self);
+        let (tx,rx) = sync_channel(1);
+        let worker = app.clone();
+        let worker_session = session.clone();
+        let model = Arc::downgrade(engine);
+        // One wake token. Incoming media never waits on an encoder or KV lock.
+        thread::spawn(move || {
+            while rx.recv().is_ok() {
+                thread::sleep(Duration::from_millis(120));
+                let _ = rx.try_recv();
+                let Some(engine) = model.upgrade() else { break };
+                let Some((version,ms)) = engine.prefill_latest() else { continue };
+                let Some(app) = worker.upgrade() else { break };
+                let mut st = app.state.lock().unwrap();
+                if st.id != worker_session { break; }
+                let Some(stream) = st.live_stream.as_mut() else { continue };
+                if stream["version"] != version { continue; }
+                stream["speculated"] = json!(true);
+                stream["prefillMs"] = json!(ms.round() as u64);
+                drop(st);
+                app.publish_now();
+            }
+        });
+        let video = (cfg!(windows) && engine.capabilities.video_rgb).then(|| {
+            let enabled_app = app.clone();
+            let enabled_session = session.clone();
+            let target = app.clone();
+            let id = session.clone();
+            let wake = tx.clone();
+            let model = Arc::downgrade(engine);
+            let fallback = model.clone();
+            let quality = model.clone();
+            gsh_core::client::VideoFeed {
+                fallback: Arc::new(move |id| {
+                    if let Some(engine) = fallback.upgrade() { engine.end_video(id); }
+                }),
+                max_edge: Arc::new(move || quality.upgrade().map_or(480,|e|e.video_edge())),
+                enabled: Arc::new(move || enabled_app.upgrade().is_some_and(|a| {
+                    let st = a.state.lock().unwrap();
+                    st.id == enabled_session && st.stream && st.live
+                })),
+                push: Arc::new(move |sample| {
+                    let (Some(app),Some(engine)) = (target.upgrade(), model.upgrade()) else { return true };
+                    let mut st = app.state.lock().unwrap();
+                    if st.id != id || !st.stream || !st.live { return true; }
+                    let version = sample.version;
+                    let time = sample.timestamp_ms;
+                    if engine.observe_video(sample) {
+                        st.live_stream = Some(json!({"source":"video","version":version,
+                            "timestampMs":time,"speculated":false}));
+                        let _ = wake.try_send(());
+                    }
+                    true
+                }),
+            }
+        });
+        let png = Arc::new(move |raw| {
+            if let Some(a) = app.upgrade() { a.on_live_frame(raw,&session,&tx); }
+        });
+        (Some(png),video)
     }
 
     fn load_if_needed(
@@ -1754,17 +2030,7 @@ impl Assistant {
         let gsh = match current_gsh {
             Some(g) => g,
             None => {
-                let on_live_frame = if control {
-                    let this_live = Arc::downgrade(self);
-                    let session = self.session_id();
-                    Some(Arc::new(move |frame: CoreLiveFrame| {
-                        if let Some(app) = this_live.upgrade() {
-                            app.on_live_frame(frame, &session);
-                        }
-                    }) as gsh_core::client::LiveFrameCallback)
-                } else {
-                    None
-                };
+                let (on_live_frame,video) = if control { self.stream_callbacks(&engine) } else { (None,None) };
                 let windows = cfg!(windows);
                 let client = Arc::new(GshClient::new(ClientConfig {
                     allow_display: false,
@@ -1776,8 +2042,9 @@ impl Assistant {
                     action_animations: animations,
                     helper_home: Some(self.paths.runtime_root.clone()),
                     on_live_frame,
-                }).with_steering(engine.steering_signal()));
-                let tools = gsh_tools(false, windows, windows);
+                }).with_steering(engine.steering_signal()).with_control_feedback().with_video_observations());
+                if let Some(feed) = video { client.enable_video(feed); }
+                let tools = local_tools(engine.capabilities.video_rgb);
                 let session = Arc::new(GshSession {
                     client,
                     current_controls: Mutex::default(),
@@ -1962,6 +2229,7 @@ impl Assistant {
                     if !matches!(tool, "vision" | "screen" | "control" | "annotate") {
                         return Err(format!("Unsupported tool {tool}"));
                     }
+                    let args = element_filter_args(tool, args);
                     let step_start = now_ms();
                     let label = describe(tool, &args);
                     let step_idx = {
@@ -2014,6 +2282,23 @@ impl Assistant {
                             .unwrap_or("工具返回 ok=false").to_owned()
                     });
                     self.failures.observe(tool, step_err.as_deref(), &mut local_data);
+                    // Give the model the same evidence boundary as the UI and the hive.
+                    let unverified_input = !is_error && sends_input(tool, &args)
+                        && !input_effect_verified(&out.data);
+                    if !is_error {
+                        if tool=="vision" && self.engine.capabilities.video_rgb {
+                            match args.get("action").and_then(Value::as_str) {
+                                Some("view") => {
+                                    if let Some(level) = args.get("level").and_then(Value::as_u64) {
+                                        self.engine.video_level(level);
+                                    }
+                                }
+                                Some("connect" | "browser") => self.engine.video_level(2),
+                                _ => {}
+                            }
+                        }
+                        add_observation_guidance(tool, &args, &mut local_data, unverified_input);
+                    }
                     let text_json =
                         serde_json::to_string(&local_data).unwrap_or_else(|_| "{}".into());
                     fb.texts.push(text_json);
@@ -2029,6 +2314,8 @@ impl Assistant {
                     let step_obs = if is_error {
                         Some(json!({"hint":out.data["hint"], "fields":args.keys().collect::<Vec<_>>(),
                             "done":out.data["done"], "step":out.data["step"], "sent":out.data["sent"]}))
+                    } else if out.data["centered"].is_boolean() {
+                        Some(json!({"centered":out.data["centered"], "trackedPoint":out.data["trackedPoint"]}))
                     } else if out.data["valueMatched"].is_boolean() {
                         Some(json!({ "valueMatched": out.data["valueMatched"] }))
                     } else if out.data["checked"].is_boolean() {
@@ -2042,15 +2329,9 @@ impl Assistant {
                     } else {
                         compact_tool_evidence(tool, &args, &out.data)
                     };
-                    // Dispatching an input, or waiting until a visual timeout,
-                    // does not establish that the target accepted it. Keep the
-                    // observation visible while preventing the step ledger from
-                    // presenting these cases as successful actions.
-                    let unverified_input = !is_error && sends_input(tool, &args)
-                        && !input_effect_verified(&out.data);
-                    if let Some(img_id) = out.data["imageID"].as_str().filter(|_| last_png.is_some()) {
-                        self.engine.mark_screen_observed(img_id);
-                    }
+                    let video = if last_png.is_some() || out.data["video"] == true {
+                        self.engine.observe_receipt(&self.gsh.client, &out.data)
+                    } else { None };
                     if tool == "annotate" && !is_error {
                         let mut st = self.app.state.lock().unwrap();
                         st.annotated = out.data["annotated"].as_bool() == Some(true);
@@ -2110,10 +2391,10 @@ impl Assistant {
                         Err("aborted".into())
                     } else {
                         let mut st = self.app.state.lock().unwrap();
-                        let shot_id = last_png.map(|png| {
+                        let shot_id = last_png.map(StepImage::Png).or_else(||video.map(StepImage::Video)).map(|image| {
                             st.next_shot += 1;
                             let id = st.next_shot;
-                            st.screenshots.insert(id, png);
+                            st.screenshots.insert(id, image);
                             id
                         });
                         if let Some(t) = st.turns.last_mut() {

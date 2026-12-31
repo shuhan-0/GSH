@@ -1,3 +1,5 @@
+pub(crate) mod video;
+
 use anyhow::{bail, ensure, Result};
 use std::{rc::Rc, slice};
 use windows::{
@@ -70,6 +72,62 @@ fn description([w, h]: Size, staging: bool) -> D3D11_TEXTURE2D_DESC {
 }
 
 impl Gpu {
+    fn bytecode(code: &[u8], entry: PCSTR) -> Result<ID3DBlob> {
+        unsafe {
+            let (mut blob, mut errors) = (None, None);
+            if let Err(e) = D3DCompile(
+                code.as_ptr().cast(),
+                code.len(),
+                PCSTR::null(),
+                None,
+                None,
+                entry,
+                s!("cs_5_0"),
+                0,
+                0,
+                &mut blob,
+                Some(&mut errors),
+            ) {
+                if let Some(log) = errors {
+                    eprintln!(
+                        "{}",
+                        String::from_utf8_lossy(slice::from_raw_parts(
+                            log.GetBufferPointer().cast(),
+                            log.GetBufferSize()
+                        ))
+                    );
+                }
+                bail!("shader_compile_failed {e}");
+            }
+            Ok(blob.unwrap())
+        }
+    }
+
+    fn compute_shader(
+        dev: &ID3D11Device,
+        code: &[u8],
+        entry: PCSTR,
+    ) -> Result<ID3D11ComputeShader> {
+        let blob = Self::bytecode(code, entry)?;
+        let mut shader = None;
+        unsafe {
+            dev.CreateComputeShader(
+                slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()),
+                None,
+                Some(&mut shader),
+            )?;
+            Ok(shader.unwrap())
+        }
+    }
+
+    fn buffer(dev: &ID3D11Device, d: D3D11_BUFFER_DESC) -> Result<ID3D11Buffer> {
+        let mut b = None;
+        unsafe {
+            dev.CreateBuffer(&d, None, Some(&mut b))?;
+        }
+        Ok(b.unwrap())
+    }
+
     // All immediate-context operations, frame acquisition and texture lifetimes
     // belong to the same thread. Encoding uses owned CPU memory on another thread.
     pub fn new() -> Result<Self> {
@@ -89,44 +147,8 @@ impl Gpu {
             let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
             let capture_device =
                 CreateDirect3D11DeviceFromDXGIDevice(&dev.cast::<IDXGIDevice>()?)?.cast()?;
-            let mut shader = None;
-            let code = include_bytes!("compare.hlsl");
-            let (mut blob, mut errors) = (None, None);
-            if let Err(e) = D3DCompile(
-                code.as_ptr().cast(),
-                code.len(),
-                PCSTR::null(),
-                None,
-                None,
-                s!("compare"),
-                s!("cs_5_0"),
-                0,
-                0,
-                &mut blob,
-                Some(&mut errors),
-            ) {
-                if let Some(log) = errors {
-                    eprintln!(
-                        "{}",
-                        String::from_utf8_lossy(slice::from_raw_parts(
-                            log.GetBufferPointer().cast(),
-                            log.GetBufferSize()
-                        ))
-                    );
-                }
-                bail!("shader_compile_failed {e}");
-            }
-            let blob = blob.unwrap();
-            dev.CreateComputeShader(
-                slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()),
-                None,
-                Some(&mut shader),
-            )?;
-            let buffer = |d: D3D11_BUFFER_DESC| -> Result<ID3D11Buffer> {
-                let mut b = None;
-                dev.CreateBuffer(&d, None, Some(&mut b))?;
-                Ok(b.unwrap())
-            };
+            let shader = Self::compute_shader(&dev, include_bytes!("compare.hlsl"), s!("compare"))?;
+            let buffer = |d| Self::buffer(&dev, d);
             let params = buffer(D3D11_BUFFER_DESC {
                 ByteWidth: 11 * 16,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
@@ -151,7 +173,7 @@ impl Gpu {
                 dev,
                 ctx,
                 capture_device,
-                shader: shader.unwrap(),
+                shader,
                 params,
                 result,
                 view: view.unwrap(),

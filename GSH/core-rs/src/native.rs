@@ -278,6 +278,27 @@ pub struct NativeReply {
     pub png: Option<Vec<u8>>,
 }
 
+// PNG and RGB24 have a binary tail. Loopback audio already embeds its PCM
+// in JSON: "bytes" there is a decoded sample size, not another pipe read.
+#[cfg(not(target_os="macos"))]
+fn binary_tail_len(result: &Value) -> Option<usize> {
+    if result["pcm"].is_string() { return Some(0); }
+    match result.get("bytes") {
+        None | Some(Value::Null) => Some(0),
+        Some(n) => n.as_u64().filter(|n|*n<=64*1024*1024).map(|n|n as usize),
+    }
+}
+
+#[cfg(all(test,not(target_os="macos")))]
+#[test]
+fn audio_does_not_consume_the_following_video_header() {
+    assert_eq!(binary_tail_len(&json!({"format":"s16le","pcm":"AAAAAA==","bytes":4})),Some(0));
+    for encoding in ["png","rgb24"] {
+        assert_eq!(binary_tail_len(&json!({"encoding":encoding,"bytes":12})),Some(12));
+    }
+    assert_eq!(binary_tail_len(&json!({"bytes":88_000_000})),None);
+}
+
 #[cfg(not(target_os="macos"))]
 struct PendingNative {
     tx: Sender<Result<NativeReply, CoreError>>,
@@ -547,12 +568,8 @@ impl NativeChannel {
                 let Ok(header) = serde_json::from_str::<Value>(&header_line) else {
                     break "source_unavailable".into();
                 };
-                let bytes_len = match header["result"].get("bytes") {
-                    None | Some(Value::Null) => 0usize,
-                    Some(v) => match v.as_u64() {
-                        Some(n) if n <= 64 * 1024 * 1024 => n as usize,
-                        _ => break "invalid_image".into(),
-                    },
+                let Some(bytes_len) = binary_tail_len(&header["result"]) else {
+                    break "invalid_image".into();
                 };
                 let png = if bytes_len > 0 {
                     let mut buf = vec![0u8; bytes_len];
@@ -872,6 +889,7 @@ impl CapturedFrame {
 }
 
 pub struct SampleOutput {
+    pub hidden_center_cursor: bool,
     pub image_id: Option<String>,
     pub size: Option<[f64; 2]>,
     pub pixels: Option<[f64; 4]>,
@@ -1005,6 +1023,13 @@ impl Default for TailState {
 }
 
 impl TailState {
+    pub(crate) fn bind_video(&mut self, frame: CapturedFrame) {
+        self.raw = Some(frame);
+        // Explicit views still need a full read even on a static revision.
+        self.last_version = None;
+        self.cursor = None;
+    }
+
     /// Preserve geometry and the event cursor without copying a screenshot.
     pub(crate) fn point_checkpoint(&self, id: &str) -> Option<Self> {
         let frame = self.raw.as_ref().filter(|r| r.image_id == id)?;
@@ -1136,6 +1161,7 @@ impl TailState {
         if comparable && self.last_version == Some(version) {
             self.unchanged += 1;
             return Ok(SampleOutput {
+                hidden_center_cursor: state["hiddenCenterCursor"] == true,
                 image_id: self.raw.as_ref().map(|r| r.image_id.clone()),
                 size: None,
                 pixels: None,
@@ -1163,6 +1189,7 @@ impl TailState {
                             self.outside += 1;
                             self.unchanged += 1;
                             return Ok(SampleOutput {
+                                hidden_center_cursor: state["hiddenCenterCursor"] == true,
                                 image_id: Some(raw_ref.image_id.clone()),
                                 size: None,
                                 pixels: None,
@@ -1246,6 +1273,7 @@ impl TailState {
                     self.identical += 1;
                     self.unchanged += 1;
                     return Ok(SampleOutput {
+                        hidden_center_cursor: state["hiddenCenterCursor"] == true,
                         image_id: Some(prev.image_id.clone()),
                         size: None,
                         pixels: None,
@@ -1282,6 +1310,7 @@ impl TailState {
         self.cursor = state_seq;
 
         Ok(SampleOutput {
+            hidden_center_cursor: state["hiddenCenterCursor"] == true,
             image_id: Some(image_id),
             size: Some(size),
             pixels: Some(pixels),

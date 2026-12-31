@@ -3,7 +3,7 @@ use crate::{
     capture::{Capture, Frame},
     desktop::{self, Source, Window},
     eye::Eye,
-    gpu::Gpu,
+    gpu::{video::Video, Gpu},
     image, input,
     overlay::Overlay,
     reply, uid, write_reply, Message,
@@ -29,6 +29,7 @@ pub struct Session {
     source: Source,
     capture: Capture,
     gpu: Gpu,
+    video: Video,
     encodes: u32,
     token: String,
     client: String,
@@ -72,6 +73,7 @@ impl Session {
             source,
             capture,
             gpu,
+            video: Video::default(),
             encodes: 0,
             token: token.into(),
             client: uid(),
@@ -118,7 +120,7 @@ impl Session {
     }
     pub fn serve(&mut self, rx: Receiver<Message>) -> Result<()> {
         loop {
-            let timeout = self.eye.tick();
+            let timeout = self.eye.tick().min(self.video.tick(&self.gpu, &mut self.eye));
             match rx.recv_timeout(timeout) {
                 Ok(Message::Closed) | Err(RecvTimeoutError::Disconnected) => {
                     self.suspend();
@@ -174,6 +176,7 @@ impl Session {
         if let Some(overlay) = &mut self.overlay {
             overlay.clear();
         }
+        self.video.reset();
         self.eye.clear();
         self.last = None;
     }
@@ -228,7 +231,12 @@ impl Session {
         );
         if op == "status" {
             let mut info = self.eye.status();
+            if self.pin.is_some_and(Window::hidden_center_cursor) {
+                info["hiddenCenterCursor"] = json!(true);
+            }
             let mut features = vec!["pair.v1","vision.v1","desktop.v1","event-wait.v1","hand.v1","annotate.v1"];
+            features.push("video-rgb.v1");
+            features.push("video-rgb-golden.v1");
             if !desktop {
                 features.push("input.v1");
             }
@@ -253,6 +261,7 @@ impl Session {
                     stop.store(true, Ordering::Release);
                 }
                 self.overlay = None;
+                self.video.reset();
                 self.worker.reset();
                 self.audio = None;
                 return Ok(Some(json!({"forgotten":true})));
@@ -299,6 +308,10 @@ impl Session {
             "events" => self.eye.events(q)?,
             "subscribe" => self.eye.subscribe(q)?,
             "unsubscribe" => self.eye.unsubscribe(q)?,
+            "videoNext" => {
+                self.video.next(id, q, &self.eye)?;
+                return Ok(None);
+            }
             "next" => {
                 self.eye.next(id, q)?;
                 return Ok(None);

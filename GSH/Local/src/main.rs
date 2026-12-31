@@ -7,6 +7,7 @@ mod view;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use canvas::{Canvas, Rect};
+use gsh_local_engine::assistant::NativeRecording;
 use runtime::{Event, Runtime, UPDATE};
 use serde_json::{json, Value};
 use std::{
@@ -81,6 +82,7 @@ struct Window {
     scale: f32,
     font: HFONT,
     recorder: Option<mic::Recorder>,
+    native_recording: Option<NativeRecording>,
     app: Option<Runtime>,
     view: View,
     pressed: Option<Action>,
@@ -198,6 +200,7 @@ impl Window {
             scale: 1.,
             font: null_mut(),
             recorder: None,
+            native_recording: None,
             app,
             view,
             pressed: None,
@@ -386,14 +389,17 @@ impl Window {
         let Some(rec) = self.recorder.take() else {
             return;
         };
+        let native = self.native_recording.take();
+        if let Some(stream) = &native {
+            stream.freeze();
+        }
         KillTimer(self.hwnd, MIC_TIMER);
         self.view.recording = false;
         self.view.mic_level = 0;
         self.sync_edit_hint();
         let stream_enabled = voice_lab_stream_configured();
         let stream_id = self.view.state["id"].clone();
-        let rec_err = rec.take_error();
-        let pcm = rec.finish();
+        let (pcm, rec_err) = rec.finish();
         let rejected = if let Some(err) = rec_err.as_deref() {
             Some(err)
         } else if !send_audio {
@@ -423,9 +429,11 @@ impl Window {
             SetWindowTextW(self.edit, w!(""));
         }
         let voice_type = env_flag("GSH_VOICE_LAB");
+        let recording_id = native.filter(|_| !voice_type).and_then(NativeRecording::submit);
         self.send(json!({
             "type": if voice_type { "voice_lab" } else { "voice" },
             "id": id,
+            "recordingId": recording_id,
             "pcmBase64": pcm_b64,
             "sampleRate": mic::SAMPLE_RATE,
             "text": draft,
@@ -460,6 +468,11 @@ impl Window {
                         }));
                     }
                     let stream_id = id.as_str().unwrap_or("").to_string();
+                    let native = if !env_flag("GSH_VOICE_LAB") && self.view.idle() {
+                        self.app.as_ref().and_then(|app| app.start_native_recording(&stream_id, &self.view.model))
+                    } else {
+                        None
+                    };
                     let callback = stream_sender.map(|sender| {
                         let stream_id = stream_id.clone();
                         Arc::new(move |chunk: &[u8]| {
@@ -469,10 +482,11 @@ impl Window {
                                 "pcmBase64": STANDARD.encode(chunk)
                             }));
                         }) as mic::ChunkCallback
-                    });
+                    }).or_else(|| native.as_ref().map(NativeRecording::callback));
                     match mic::Recorder::start_with_callback(callback) {
                         Ok(rec) => {
                             self.recorder = Some(rec);
+                            self.native_recording = native;
                             self.view.recording = true;
                             self.view.mic_level = 0;
                             self.view.error.clear();
@@ -603,6 +617,8 @@ impl Window {
             }
             let audio_mode = if env_flag("GSH_VOICE_LAB") {
                 "语音实验链路"
+            } else if caps["audioStream"] == true {
+                "支持原生流式编码"
             } else if caps["audio"] == true {
                 "原生多模态语音"
             } else if !caps.is_object() {
@@ -615,6 +631,8 @@ impl Window {
                     "实时感知     已预填充 ({} ms)",
                     v.state["liveStream"]["prefillMs"].as_u64().unwrap_or(0)
                 )
+            } else if v.stream && v.state["liveStream"]["source"] == "video" {
+                "实时感知     窗口视频".to_owned()
             } else if v.stream {
                 "实时感知     待命".to_owned()
             } else {

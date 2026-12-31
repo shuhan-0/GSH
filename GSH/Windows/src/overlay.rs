@@ -444,6 +444,9 @@ impl ActionFxState {
                            suppress_pill: bool,
                            target_rect: Option<[f64; 4]>| {
             let start_pos = match cursor.as_ref() {
+                // Native input has already arrived. Do not replay a second
+                // flight from the previous virtual pointer or a made-up offset.
+                _ if ev.system_pointer => target,
                 Some(c) => c.pos_at(now),
                 // First appearance enters smoothly from a readable offset instead of popping beside target.
                 None => [
@@ -666,6 +669,7 @@ impl ActionFxState {
 #[derive(Clone, Debug)]
 struct FxEvent {
     kind: FxKind,
+    system_pointer: bool,
     rgb: u32,
     label: Option<String>,
     duration_ms: Option<u64>,
@@ -961,6 +965,7 @@ fn parse_fx_event(q: &Value) -> Result<FxEvent> {
     let rgb = parse_color(q["color"].as_str(), default_rgb);
     Ok(FxEvent {
         kind,
+        system_pointer: q["systemPointer"] == true,
         rgb,
         label,
         duration_ms,
@@ -3490,6 +3495,17 @@ mod tests {
         assert!(ctrl[1] < 0.5, "horizontal sweep should bow upward: {ctrl:?}");
         let end = eval_quad([0.1, 0.5], ctrl, [0.8, 0.5], 1.0);
         assert!((end[0] - 0.8).abs() < 1e-6 && (end[1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn system_click_paints_at_the_reported_position_immediately() {
+        let now = Instant::now();
+        let mut fx = ActionFxState::default();
+        fx.push_event(parse_fx_event(&json!({"kind":"click","systemPointer":true,"x":0.8,"y":0.3})).unwrap(), now);
+        let cursor = fx.cursor.unwrap();
+        assert_eq!(cursor.from, cursor.to);
+        assert_eq!(cursor.move_ms, 0.);
+        assert_eq!(cursor.press_at, Some(now));
     }
 
     #[test]

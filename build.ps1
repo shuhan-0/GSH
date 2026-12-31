@@ -79,7 +79,7 @@ try {
     $stage = Join-Path $cache "publish-$([guid]::NewGuid().ToString('N'))"
     $package = Join-Path $stage 'package'
     New-Item -ItemType Directory -Path $stage,$package | Out-Null
-    Copy-Item -LiteralPath "$cache\release\gsh-windows.exe","$cache\release\gsh-mcp.exe" -Destination $stage
+    Copy-Item -LiteralPath "$cache\release\gsh-windows.exe","$cache\release\gsh-mcp.exe","$cache\release\gsh-av1.exe" -Destination $stage
     Copy-Item -LiteralPath GSH\Docs\Install.md -Destination "$stage\README.md"
     Copy-Item -LiteralPath GSH\Docs\Context.md,GSH\Docs\Windows.md -Destination $stage
     # Only package Windows-compatible manifest entries (exclude macOS-only binaries and cooperation.mjs).
@@ -98,7 +98,7 @@ try {
     & tar.exe -czf "$stage\$plugin" -C $stage @entries
     if ($LASTEXITCODE -ne 0) { throw 'Plugin packaging failed' }
 
-    $bundle = @('README.md','Context.md','Windows.md','gsh-windows.exe','gsh-mcp.exe')
+    $bundle = @('README.md','Context.md','Windows.md','gsh-windows.exe','gsh-mcp.exe','gsh-av1.exe')
     & tar.exe -a -cf "$stage\GSH-Windows.zip" -C $stage @bundle
     if ($LASTEXITCODE -ne 0) { throw 'MCP packaging failed' }
     try {

@@ -12,7 +12,7 @@ GSH 通过本地 stdio MCP 提供三个跨平台窗口工具。`vision` 看窗�
 
 | 平台 | 文件 | 解压后的入口与组件 |
 | --- | --- | --- |
-| Windows 10/11 x64 | `GSH-Windows.zip` | `gsh-mcp.exe`、`gsh-windows.exe` |
+| Windows 10/11 x64 | `GSH-Windows.zip` | `gsh-mcp.exe`、`gsh-windows.exe`、`gsh-av1.exe`（仅 AV1 视频需要） |
 | macOS 15.2+，Apple Silicon | `GSH-macOS-arm64.zip` | `gsh-mcp`、`GSH Studio.app` |
 
 解压后进入含本文件的目录。若设置过 `GSH_HOME`，确认它没有指向旧版本。

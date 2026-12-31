@@ -11,9 +11,11 @@
 //      7=Fork(dst=seq,src=arg), 8=Drop(seq), 9=PruneImages(seq,keep=arg), 10=Twin(executor=seq,listener=arg), 11=Observe(listener=seq)
 #include "llama.h"
 #include "mtmd-helper.h"
+#include "audio-stream.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -111,10 +113,12 @@ enum Op {
     Rollback = 6,
     Fork = 7,
     Drop = 8,
-    PruneImages = 9, Twin = 10, Observe = 11,
+    PruneImages = 9, Twin = 10, Observe = 11, AudioPush = 12,
 };
 
-enum MediaKind { MediaImage = 0, MediaAudioBuf = 1 };
+// Video is already decoded RGB24. Each sample follows its presentation-time
+// text in the same ordered mtmd input, with no PNG round-trip.
+enum MediaKind { MediaImage = 0, MediaAudioBuf = 1, MediaVideo = 2, MediaVideoDetail = 3 };
 
 struct Frame {
     int kind = MediaImage;
@@ -132,16 +136,16 @@ struct Packet {
     bool receive() {
         size_t count = 0, after_len = 0;
         if (!(std::cin >> op >> seq >> arg >> count >> after_len)) return false;
-        check(op >= Begin && op <= Observe, "invalid operation");
+        check(op >= Begin && op <= AudioPush, "invalid operation");
         check(seq >= 0 && seq < MAX_SLOTS, "invalid sequence slot");
-        check(count <= 16, "too many frames");
+        check(count <= 19, "too many frames"); // 16 existing entries plus one video window
         check(std::cin.get() == '\n', "invalid header");
         frames.clear();
         for (size_t i = 0; i < count; ++i) {
             int kind = 0;
             size_t tlen = 0, mlen = 0;
             check(bool(std::cin >> kind >> tlen >> mlen) && std::cin.get() == '\n', "invalid frame header");
-            check(kind >= MediaImage && kind <= MediaAudioBuf, "invalid media kind");
+            check(kind >= MediaImage && kind <= MediaVideoDetail, "invalid media kind");
             frames.push_back({kind, read_bytes(tlen), read_bytes(mlen)});
         }
         after = read_bytes(after_len);
@@ -153,6 +157,46 @@ struct ImageSpan {
     llama_pos p0 = 0;
     llama_pos p1 = 0;
     size_t n_tokens = 0;
+};
+
+// A validated draft can be followed immediately by the same tool receipt
+// and a fresher video. Check the actual mtmd boundaries, including wrapper
+// tokens, before retaining any private KV beyond the shared worker fork.
+struct ReceiptPrefix {
+    std::vector<Frame> frames;
+    std::vector<llama_token> text;
+    std::vector<size_t> boundaries;
+    size_t tokens = 0;
+
+    bool read(const mtmd_input_chunks *chunks, size_t images) {
+        for (size_t i = 0; i < mtmd_input_chunks_size(chunks); ++i) {
+            const auto *chunk = mtmd_input_chunks_get(chunks, i);
+            auto type = mtmd_input_chunk_get_type(chunk);
+            size_t count = mtmd_input_chunk_get_n_tokens(chunk);
+            tokens += count;
+            boundaries.push_back(2 * count + (type == MTMD_INPUT_CHUNK_TYPE_IMAGE));
+            if (type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                if (--images == 0) return i + 1 < mtmd_input_chunks_size(chunks);
+            } else if (type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                size_t n = 0;
+                const auto *p = mtmd_input_chunk_get_tokens_text(chunk, &n);
+                if (n != count || (n && !p)) return false;
+                if (n) text.insert(text.end(), p, p + n);
+            } else return false;
+        }
+        return false;
+    }
+
+    bool matches(const Packet &next, const mtmd_input_chunks *chunks) const {
+        if (frames.empty() || next.frames.size() <= frames.size()
+            || next.frames[frames.size()].kind != MediaVideo) return false;
+        for (size_t i = 0; i < frames.size(); ++i) {
+            const auto &f = next.frames[i];
+            if (f.kind != MediaImage || f.text != frames[i].text || f.media != frames[i].media) return false;
+        }
+        ReceiptPrefix other;
+        return other.read(chunks, frames.size()) && boundaries == other.boundaries && text == other.text;
+    }
 };
 
 struct SeqState {
@@ -207,7 +251,80 @@ struct CachedEmbd {
     std::vector<float> embd;
 };
 
+// Speculate common tool syntax. Every token must win greedy decoding.
+struct ToolSyntax {
+    using Tokens = std::vector<llama_token>;
+    std::vector<Tokens> patterns;
+    explicit ToolSyntax(const llama_vocab *vocab) {
+        if (const char *v = std::getenv("GSH_TOOL_DRAFT"); v && string(v) == "0") return;
+        for (const char *s : {
+            "<|tool_call>call:screen{actions:[{op:<|\"|>click<|\"|>,x:",
+            "<|tool_call>call:control{actions:[{name:<|\"|>",
+            "<|tool_call>call:vision{action:<|\"|>",
+            "<|tool_call>call:screen{op:<|\"|>click<|\"|>,x:",
+            "<|tool_call>call:control{name:<|\"|>",
+            "<|\"|>,op:<|\"|>press<|\"|>}]}<tool_call|>",
+            "press<|\"|>,role:<|\"|>AXButton<|\"|>}]}<tool_call|>",
+            "<|\"|>type<|\"|>,text:<|\"|>",
+            "<|\"|>key<|\"|>,key:<|\"|>",
+            "<|\"|>drag<|\"|>,toX:",
+            "<|\"|>set<|\"|>,text:<|\"|>",
+            "<|\"|>}]}<tool_call|>", "}]}<tool_call|>", "}<tool_call|>", ",y:", ",toY:"
+        }) {
+            Tokens t(64);
+            int n = llama_tokenize(vocab,s,std::strlen(s),t.data(),t.size(),false,true);
+            if (n > 1) { t.resize(n); patterns.push_back(std::move(t)); }
+        }
+    }
+    Tokens predict(const Tokens &history, llama_token id) const {
+        size_t best = 0;
+        Tokens guess;
+        for (auto &p : patterns) {
+            for (size_t j = 0; j+1 < p.size(); ++j) {
+                if (id != p[j]) continue;
+                size_t n = 0;
+                while (n < j && n < history.size() && history[history.size()-1-n] == p[j-1-n]) ++n;
+                if ((j && !n) || n+1 <= best) continue;
+                best = n+1;
+                guess.assign(p.begin()+j,p.end());
+            }
+        }
+        return guess;
+    }
+};
+
 class LiveDecoder {
+    int screenshot_floor;
+
+    // Gemma 4 E-series reduces 3x3 groups of 16px patches to one soft
+    // token. Preserve the existing detail floor only on tool images. Sharing
+    // a high mtmd floor with every video sample makes a short clip very costly.
+    mtmd_bitmap *screen_bitmap(mtmd_bitmap *src) const {
+        const uint32_t w = mtmd_bitmap_get_nx(src), h = mtmd_bitmap_get_ny(src);
+        const double area = double(w) * h;
+        if (!area || !screenshot_floor || !mtmd_bitmap_get_data(src)
+            || mtmd_bitmap_get_n_bytes(src) != 3ULL*w*h) return nullptr;
+        const double scale = std::sqrt(48.0 * 48 * screenshot_floor / area);
+        if (scale <= 1 || std::max(w,h) * scale > 8192) return nullptr;
+        const auto nw = uint32_t(std::round(w*scale)), nh = uint32_t(std::round(h*scale));
+        const auto *rgb = mtmd_bitmap_get_data(src);
+        std::vector<unsigned char> out(3 * nw * nh);
+        for (uint32_t y = 0; y < nh; ++y) {
+            const float v = std::max(0.f,(y+.5f)*h/nh-.5f);
+            const uint32_t j = uint32_t(v), k = std::min(j+1,h-1);
+            for (uint32_t x = 0; x < nw; ++x) {
+                const float u = std::max(0.f,(x+.5f)*w/nw-.5f);
+                const uint32_t a = uint32_t(u), b = std::min(a+1,w-1);
+                for (int c = 0; c < 3; ++c) {
+                    auto sample = [&](uint32_t row) {
+                        return (1-(u-a))*rgb[3*(row*w+a)+c] + (u-a)*rgb[3*(row*w+b)+c];
+                    };
+                    out[3*(y*nw+x)+c] = static_cast<unsigned char>((1-(v-j))*sample(j)+(v-j)*sample(k)+.5f);
+                }
+            }
+        }
+        return mtmd_bitmap_init(nw,nh,out.data());
+    }
     llama_context *ctx;
     const llama_vocab *vocab;
     mtmd_context *vision;
@@ -329,7 +446,8 @@ class LiveDecoder {
         bool logits_last,
         bool interruptible,
         long long &vit_us,
-        long long &llm_us
+        long long &llm_us,
+        size_t skip = 0
     ) {
         auto &s = slots[seq];
         const size_t n = mtmd_input_chunks_size(chunks);
@@ -340,6 +458,10 @@ class LiveDecoder {
             if (interruptible && stdin_interrupted()) return false;
             const auto *chunk = mtmd_input_chunks_get(chunks, i);
             const auto type = mtmd_input_chunk_get_type(chunk);
+            if (i < skip) {
+                if (type == MTMD_INPUT_CHUNK_TYPE_IMAGE) ++media_idx;
+                continue;
+            }
             const bool want_logits = logits_last && (i + 1 == n);
             if (type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
                 const uint64_t fallback_hash = media_idx < media_hashes.size() ? media_hashes[media_idx] : 0;
@@ -424,8 +546,8 @@ class LiveDecoder {
     }
 
 public:
-    LiveDecoder(llama_context *c, const llama_model *m, const llama_vocab *v, mtmd_context *mm)
-        : ctx(c), vocab(v), vision(mm) {
+    LiveDecoder(llama_context *c, const llama_model *m, const llama_vocab *v, mtmd_context *mm, int floor)
+        : screenshot_floor(floor), ctx(c), vocab(v), vision(mm) {
         has_audio = mtmd_support_audio(vision);
         audio_sr = has_audio ? mtmd_get_audio_sample_rate(vision) : 0;
         can_shift = llama_memory_can_shift(llama_get_memory(ctx));
@@ -458,9 +580,24 @@ public:
 
         // Worker Append 2 saves a greedy proposal, 3 verifies it on a restored fork.
         std::vector<llama_token> draft;
+        const ToolSyntax syntax(vocab);
+        ReceiptPrefix receipt;
+        PendingAudio pending_audio;
         Packet pkt;
         while (pkt.receive()) {
+            const bool verify_receipt = pkt.op == Append && pkt.seq == 1 && pkt.arg == 4;
+            if (!verify_receipt) receipt = {};
             if (pkt.op == Interrupt) continue;
+            if (pkt.op == AudioPush) {
+                bool ok = pkt.arg == 2;
+                if (ok) pending_audio.reset();
+                else if (pkt.seq == 0 && pkt.frames.size() == 1 && pkt.frames[0].kind == MediaAudioBuf
+                         && audio_sr == 16000 && mtmd_support_audio_stream(vision)) {
+                    ok = pending_audio.push(vision, n_embd_inp, pkt.arg == 0, pkt.frames[0].media);
+                }
+                std::cout << "AUDIO " << ok << std::endl;
+                continue;
+            }
             auto start = clock_type::now();
             const int seq = pkt.seq;
             check(static_cast<unsigned>(seq) < llama_n_seq_max(ctx), "inactive sequence slot");
@@ -529,6 +666,13 @@ public:
             }
 
             auto chunks = owned<mtmd_input_chunks_free>(mtmd_input_chunks_init());
+            auto audio_suffix = owned<mtmd_input_chunks_free>(mtmd_input_chunks_init());
+            AudioRows voice;
+            if (seq == 0 && (pkt.op == Begin || pkt.op == Append)) {
+                if (!pkt.frames.empty() && pkt.frames.back().kind == MediaAudioBuf && !pkt.after.empty())
+                    voice = pending_audio.finish(pkt.frames.back().media);
+                else pending_audio.reset();
+            }
             std::vector<std::unique_ptr<mtmd_bitmap, decltype(&mtmd_bitmap_free)>> bitmaps;
             std::vector<mtmd_input_text> texts;
             std::vector<mtmd_input_part> input;
@@ -540,7 +684,32 @@ public:
             };
             for (const auto &frame : pkt.frames) {
                 if (!frame.text.empty()) add_text(frame.text);
+                if (voice.count() && &frame == &pkt.frames.back()) break;
                 if (frame.media.empty()) continue;
+                if (frame.kind == MediaVideo || frame.kind == MediaVideoDetail) {
+                    uint32_t w, h;
+                    check(frame.media.size() >= 8, "short video sample");
+                    std::memcpy(&w, frame.media.data(), 4);
+                    std::memcpy(&h, frame.media.data()+4, 4);
+                    check(w && h && w <= 1024 && h <= 1024 && frame.media.size() == 8 + w*h*3, "invalid RGB24 dimensions");
+                    auto *bm = mtmd_bitmap_init(w, h, reinterpret_cast<const unsigned char *>(frame.media.data()+8));
+                    check(bm != nullptr, "video bitmap initialization failed");
+                    bitmaps.emplace_back(bm, mtmd_bitmap_free);
+                    if (frame.kind == MediaVideoDetail) {
+                        if (auto *scaled = screen_bitmap(bm)) {
+                            bitmaps.back().reset(scaled);
+                            bm = scaled;
+                        }
+                    }
+                    mtmd_bitmap_set_mergeable(bm, true);
+                    mtmd_bitmap_set_is_video(bm, true);
+                    const auto hash = fnv1a64(frame.media.data(), frame.media.size());
+                    const char *prefix = frame.kind == MediaVideoDetail ? "rgb24-detail-" : "rgb24-";
+                    mtmd_bitmap_set_id(bm, (prefix + std::to_string(hash)).c_str());
+                    media_hashes.push_back(hash);
+                    input.push_back({nullptr, bm});
+                    continue;
+                }
                 const bool image = frame.kind == MediaImage;
                 check(image || has_audio, "model does not support audio input");
                 auto media = mtmd_helper_bitmap_init_from_buf(
@@ -548,17 +717,48 @@ public:
                     frame.media.size(), false, mtmd_helper_init_opt_default());
                 bitmaps.emplace_back(media.bitmap, mtmd_bitmap_free);
                 check(media.bitmap != nullptr, image ? "invalid PNG" : "invalid audio buffer");
+                if (image) {
+                    if (auto *scaled = screen_bitmap(media.bitmap)) {
+                        bitmaps.back().reset(scaled);
+                        media.bitmap = scaled;
+                    }
+                }
                 media_hashes.push_back(image ? fnv1a64(frame.media.data(), frame.media.size()) : 0);
                 input.push_back({nullptr, media.bitmap});
             }
-            if (!pkt.after.empty() || input.empty()) add_text(pkt.after);
+            if (voice.count()) {
+                mtmd_input_text tail{pkt.after.c_str(), pkt.after.size(), false, true};
+                mtmd_input_part text_part{&tail, nullptr};
+                const mtmd_input_part *tail_parts[] = { &text_part };
+                check(mtmd_tokenize_from_parts(vision, audio_suffix.get(), tail_parts, 1, false) == 0, "audio suffix failed");
+            } else if (!pkt.after.empty() || input.empty()) add_text(pkt.after);
             std::vector<const mtmd_input_part *> parts;
             parts.reserve(input.size());
             for (const auto &part : input) parts.push_back(&part);
-            check(mtmd_tokenize_from_parts(vision, chunks.get(), parts.data(), parts.size(), fresh) == 0,
+            check(parts.empty() || mtmd_tokenize_from_parts(vision, chunks.get(), parts.data(), parts.size(), fresh) == 0,
                   "tokenization failed");
 
-            const size_t appended = mtmd_helper_get_n_tokens(chunks.get());
+            size_t appended = mtmd_helper_get_n_tokens(chunks.get()) + voice.count() + mtmd_helper_get_n_tokens(audio_suffix.get());
+            size_t skip = 0, receipt_tokens = 0;
+            if (verify_receipt) {
+                const auto &base = slots[4];
+                check(base.active && shared[seq][4] == base.used, "missing verification fork");
+                if (receipt.matches(pkt, chunks.get()) && slot.images.size() == base.images.size() + receipt.frames.size()
+                    && receipt.tokens < appended && base.used + receipt.tokens <= slot.used
+                    && llama_memory_seq_rm(llama_get_memory(ctx), seq, slot.images.back().p1, -1)) {
+                    // Discard the previous response closing tokens and the
+                    // entire generated draft. Always evaluate the new video.
+                    slot.pos = slot.images.back().p1;
+                    receipt_tokens = receipt.tokens;
+                    slot.used = base.used + receipt_tokens;
+                    appended -= receipt_tokens;
+                    skip = receipt.boundaries.size();
+                } else {
+                    clear_slot(seq);
+                    fork_prefix(4, seq);
+                }
+                receipt = {};
+            }
             const size_t base_used = fresh ? 0 : (pkt.op == Speculate && slot.has_ckpt ? slot.ckpt_used : slot.used);
             // A fresh prefill replaces only cells unique to this sequence.
             const size_t overlap = *std::max_element(shared[seq].begin(),shared[seq].end());
@@ -596,7 +796,8 @@ public:
             const bool need_logits = (pkt.op == Begin || pkt.op == Append || pkt.op == Twin || pkt.op == Observe);
             const auto start_pos = slot.pos;
             const auto start_images = slot.images.size();
-            if (!eval_chunks_cached(seq, chunks.get(), media_hashes, need_logits, pkt.op == Observe, vit_us, llm_us)) {
+            if (!eval_chunks_cached(seq, chunks.get(), media_hashes, need_logits && !voice.count(),
+                                    pkt.op == Observe || pkt.op == Speculate, vit_us, llm_us, skip)) {
                 // Nobody else owns this private tail. Preserve the earlier
                 // assessment (including an open channel) for the next frame.
                 if (slot.pos != start_pos) {
@@ -604,10 +805,18 @@ public:
                     slot.pos = start_pos;
                     slot.images.resize(start_images);
                 }
+                if (pkt.op == Speculate) slot.clear_ckpt();
                 const auto elapsed = elapsed_us(start);
                 std::cout << "STOP " << reused << " 0 0 " << slot.used << " " << slot.pos << " "
                           << elapsed << " " << elapsed << " 0 none " << vit_us << " " << llm_us << std::endl;
                 continue;
+            }
+            if (voice.count()) {
+                auto begin = clock_type::now();
+                check(voice.decode(ctx, batch.get(), seq, slot.pos, false), "streaming audio prefill failed");
+                llm_us += elapsed_us(begin);
+                check(eval_chunks_cached(seq, audio_suffix.get(), {}, true, false, vit_us, llm_us), "audio suffix prefill failed");
+                std::cout << "AUDIO_USED " << voice.prefix_samples << std::endl;
             }
             if (pkt.op == Twin || pkt.op == Observe) slot.listener_close.clear();
             slot.used += appended;
@@ -633,7 +842,13 @@ public:
             const int peer = pkt.arg;
             const auto prefix = twin ? slot : SeqState{};
             const bool proposal = pkt.op == Append && seq == 1 && pkt.arg == 2;
-            const bool verify = pkt.op == Append && seq == 1 && pkt.arg == 3;
+            const bool verify = pkt.op == Append && seq == 1 && (pkt.arg == 3 || verify_receipt);
+            if (proposal && !pkt.frames.empty() && slot.images.size() == start_images + pkt.frames.size()
+                && std::all_of(pkt.frames.begin(), pkt.frames.end(), [](const Frame &f) {
+                    return f.kind == MediaImage && !f.media.empty();
+                }) && receipt.read(chunks.get(), pkt.frames.size())) {
+                receipt.frames = std::move(pkt.frames);
+            }
             if (proposal) draft.clear();
             bool hidden = !twin && !proposal && !verify && pkt.arg != 0;
             size_t paired = 0, observer_tokens = 0, updates = 0, listener_input = 0;
@@ -688,7 +903,7 @@ public:
                     }
                 }
                 std::cout << "VERIFY " << accepted << " " << draft.size() << " "
-                          << elapsed_us(begin_verify) << " " << reused << std::endl;
+                          << elapsed_us(begin_verify) << " " << reused << " " << receipt_tokens << std::endl;
             }
             auto sample_listener = [&]() {
                 auto id = greedy();
@@ -757,8 +972,19 @@ public:
             };
             emit_stage(true);
 
-            while (pool_used() < llama_n_ctx(ctx)) {
+            ToolSyntax::Tokens history;
+            std::deque<llama_token> predicted;
+            llama_token mismatch = LLAMA_TOKEN_NULL;
+            while (pool_used() < llama_n_ctx(ctx) || !predicted.empty() || output < accepted) {
                 if (stdin_interrupted()) {
+                    // Drop verified but not yet emitted tokens before handing
+                    // the slot back to the next turn.
+                    const size_t unread = predicted.size() + (output < accepted ? accepted - output : 0);
+                    if (unread) {
+                        slot.pos -= unread;
+                        slot.used -= unread;
+                        check(llama_memory_seq_rm(llama_get_memory(ctx),seq,slot.pos,-1),"interrupted rollback failed");
+                    }
                     kind = "STOP";
                     break;
                 }
@@ -777,10 +1003,14 @@ public:
                 // Keep free-form generation stochastic, but do not sample
                 // alternative spellings or argument names inside a tool call.
                 const int row = paired ? 0 : -1;
-                const bool replay = output < accepted;
-                auto id = replay ? draft[output]
+                const bool cached = !predicted.empty();
+                const bool replay = output < accepted || cached;
+                auto id = cached ? predicted.front() : replay ? draft[output]
+                    : mismatch != LLAMA_TOKEN_NULL ? mismatch
                     : output == accepted && correction != LLAMA_TOKEN_NULL ? correction
                     : (inside || proposal || verify) ? greedy(row) : llama_sampler_sample(sampler.get(), ctx, row);
+                if (cached) predicted.pop_front();
+                else mismatch = LLAMA_TOKEN_NULL;
                 llama_token vote = LLAMA_TOKEN_NULL;
                 if (paired && !listener_waiting) {
                     vote = sample_listener();
@@ -882,7 +1112,33 @@ public:
                     check(llama_process(ctx,LLAMA_PROCESS_TYPE_DECODE,batch.get()) == 0,"twin decode failed");
                     listener_waiting = suffix.empty();
                     if (!listener_waiting) ++paired;
-                } else if (!replay) advance(seq, id);
+                } else if (!replay) {
+                    auto guess = !hidden && !code.fence && (inside || part == "<|tool_call>")
+                        ? syntax.predict(history,id) : ToolSyntax::Tokens{};
+                    if (guess.size() < 2 || !fits(pool_used(),guess.size())) {
+                        advance(seq,id);
+                    } else {
+                        llama_batch_ext_clear(batch.get());
+                        for (size_t j=0;j<guess.size();++j) {
+                            auto pos = slot.pos + static_cast<llama_pos>(j);
+                            int k = llama_batch_ext_add_token(batch.get(),seq,guess[j]);
+                            check(k>=0 && llama_batch_ext_set_pos(batch.get(),k,&pos)
+                                && llama_batch_ext_set_output_logits(batch.get(),k,true),"bad syntax batch");
+                        }
+                        check(llama_process(ctx,LLAMA_PROCESS_TYPE_DECODE,batch.get())==0,"syntax decode failed");
+                        size_t keep = 1;
+                        for (; keep < guess.size(); ++keep) {
+                            auto next = greedy(int(keep-1));
+                            if (next != guess[keep]) { mismatch = next; break; }
+                            predicted.push_back(next);
+                        }
+                        slot.used += keep;
+                        slot.pos += keep;
+                        if (keep < guess.size())
+                            check(llama_memory_seq_rm(llama_get_memory(ctx),seq,slot.pos,-1),"syntax rollback failed");
+                    }
+                }
+                if (inside || part == "<|tool_call>") history.push_back(id);
                 if (proposal) draft.push_back(id);
                 ++output;
 
@@ -1014,23 +1270,24 @@ int main(int argc, char **argv) try {
     mp.use_gpu = string(argv[7]) != "1";
     if (mp.use_gpu) mp.device = gpu;
     mp.image_max_tokens = std::stoi(argv[6]);
-    // A ceiling alone leaves small desktop captures on a much coarser
-    // visual grid. Ask mtmd to resample them without changing the PNG or
-    // the coordinate system shared with GSH. Zero restores the model default.
     const char *floor_env = std::getenv("GSH_IMAGE_MIN_TOKENS");
     const int floor = floor_env && *floor_env ? std::stoi(floor_env) : 560;
     check(floor >= 0, "invalid GSH_IMAGE_MIN_TOKENS");
-    if (floor) mp.image_min_tokens = std::min(floor, mp.image_max_tokens);
+    const int image_floor = std::min(floor, mp.image_max_tokens);
+    if (floor) mp.image_min_tokens = std::min(image_floor, 70);
     mp.n_threads = 4;
     mp.warmup = true;
     auto vision = owned<mtmd_free>(mtmd_init_from_file(argv[2], model.get(), mp));
-    LiveDecoder decoder(ctx.get(), model.get(), llama_model_get_vocab(model.get()), vision.get());
+    LiveDecoder decoder(ctx.get(), model.get(), llama_model_get_vocab(model.get()), vision.get(), image_floor);
     std::cout << "READY " << llama_n_ctx(ctx.get()) << " live-v3"
-              << " image_min=" << mp.image_min_tokens << " image_max=" << mp.image_max_tokens
+              << " image_min=" << image_floor << " video_min=" << mp.image_min_tokens << " image_max=" << mp.image_max_tokens
               << " vision=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
+              << " video_rgb=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
+              << " video_detail=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
               << " audio=" << (decoder.supports_audio() ? 1 : 0)
+              << " audio_stream=" << (decoder.audio_sample_rate() == 16000 && mtmd_support_audio_stream(vision.get()) ? 1 : 0)
               << " sr=" << decoder.audio_sample_rate()
-              << " twin_protocol=4 slots=" << params.n_seq_max
+              << " twin_protocol=5 slots=" << params.n_seq_max
               << " can_shift=" << (decoder.supports_shift() ? 1 : 0)
               << std::endl;
     decoder.run();

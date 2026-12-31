@@ -10,6 +10,11 @@ use crate::{
 };
 use gsh_core::client::{sends_input, GshClient, WorkerSubmission, WorkerWatch};
 use serde_json::{json, Map, Value};
+mod motion;
+mod stream;
+use stream::{VideoClip, VideoWindow};
+#[cfg(test)]
+use stream::MEDIA_VIDEO;
 use std::{
     env,
     io::{BufRead, BufReader, Read, Write},
@@ -44,6 +49,17 @@ const SLOT_TWIN: u32 = 4;
 // Protocol 4 Append modes. Slot 4 holds only the pre-observation checkpoint.
 const DRAFT: u32 = 2;
 const VERIFY: u32 = 3;
+const VERIFY_RECEIPT: u32 = 4;
+
+fn verification_mode(protocol: u32, initial: bool, video: bool, frames: &[MediaFrame]) -> u32 {
+    if protocol >= 5 && !initial && video && !frames.is_empty()
+        && frames.iter().all(|f| f.kind == MEDIA_IMAGE && !f.media.is_empty())
+    {
+        VERIFY_RECEIPT
+    } else {
+        VERIFY
+    }
+}
 const TWIN_APPEND: u32 = 10;
 const TWIN_OBSERVE: u32 = 11;
 const MAX_TAKEOVERS: usize = 4;
@@ -367,6 +383,9 @@ pub fn model_files(profile: &str, models_dir: &Path) -> Option<Vec<PathBuf>> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Capabilities {
+    pub video_rgb: bool,
+    pub video_detail: bool,
+    pub audio_stream: bool,
     pub vision: bool,
     pub audio: bool,
     pub sr: u32,
@@ -379,6 +398,7 @@ impl Default for Capabilities {
     fn default() -> Self {
         Self {
             vision: true,
+            video_rgb: false, video_detail: false, audio_stream: false,
             audio: false,
             sr: 0,
             slots: 4,
@@ -397,6 +417,7 @@ impl Capabilities {
     pub fn to_json(&self) -> Value {
         json!({
             "vision": self.vision,
+            "videoRGB": self.video_rgb, "videoDetail": self.video_detail, "audioStream": self.audio_stream,
             "audio": self.audio,
             "sr": self.sr,
             "slots": self.slots,
@@ -486,6 +507,11 @@ impl ToolFeedback {
     pub fn last_png(&self) -> Option<&[u8]> {
         self.images.last().map(Vec::as_slice)
     }
+
+    fn video_receipt(&self) -> bool {
+        self.texts.first().and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .is_some_and(|data| data["video"] == true && data["imageID"].is_string())
+    }
 }
 
 // Keep text and native audio in arrival order, including across a KV reset.
@@ -520,7 +546,9 @@ fn replay_request(
     let mut prefix = format!("{system}{OPEN_USER_HEADER}");
     if let Some(png) = png {
         frames.push(MediaFrame {
-            kind: MEDIA_IMAGE, text: format!("{prefix}[上次观察]\n"), media: png.to_vec(),
+            // An empty placeholder is immediately replaced by live RGB.
+            kind: MEDIA_IMAGE, text: if png.is_empty() { prefix } else { format!("{prefix}[上次观察]\n") },
+            media: png.to_vec(),
         });
         prefix = "\n".into();
     }
@@ -613,6 +641,8 @@ pub struct UsageStats {
 
 #[derive(Clone, Debug)]
 pub struct DecodeMetrics {
+    pub streamed_audio_samples: u64,
+    pub video_samples: usize,
     pub twin: Option<Value>,
     pub kind: String,
     pub reused_tokens: u64,
@@ -635,6 +665,8 @@ impl DecodeMetrics {
     pub fn to_json(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("kind".into(), json!(self.kind));
+        if self.streamed_audio_samples > 0 { obj.insert("streamedAudioSamples".into(),json!(self.streamed_audio_samples)); }
+        if self.video_samples > 0 { obj.insert("videoSamples".into(),json!(self.video_samples)); }
         if let Some(v) = &self.twin { obj.insert("twin".into(), v.clone()); }
         obj.insert("reusedTokens".into(), json!(self.reused_tokens));
         obj.insert("inputTokens".into(), json!(self.input_tokens));
@@ -659,6 +691,7 @@ impl DecodeMetrics {
 
 #[derive(Clone, Debug)]
 pub enum OpReply {
+    Audio(bool),
     Primed {
         context: u64,
         prefill_ms: f64,
@@ -836,6 +869,9 @@ impl DecoderProcess {
             if let Some((k, v)) = token.split_once('=') {
                 match k {
                     "vision" => caps.vision = v != "0",
+                    "video_rgb" => caps.video_rgb = v == "1" && env::var("GSH_VIDEO").as_deref() != Ok("0"),
+                    "video_detail" => caps.video_detail = v == "1",
+                    "audio_stream" => caps.audio_stream = v == "1",
                     "audio" => caps.audio = v == "1",
                     "sr" => caps.sr = v.parse().unwrap_or(0),
                     "twin_protocol" => caps.twin_protocol = v.parse().unwrap_or(0),
@@ -935,6 +971,7 @@ impl DecoderProcess {
 
         let mut reader = self.stdout.lock().unwrap();
         let mut twin = None;
+        let mut streamed_audio_samples = 0;
         let mut line = String::new();
         loop {
             line.clear();
@@ -949,6 +986,8 @@ impl DecoderProcess {
             let parts: Vec<&str> = trimmed.split(' ').collect();
             let kind = parts.first().copied().unwrap_or("");
             match kind {
+                "AUDIO" => return Ok(OpReply::Audio(parts.get(1) == Some(&"1"))),
+                "AUDIO_USED" => streamed_audio_samples = parse_u64(&parts, 1),
                 "TEXT" => {
                     if let Some(hex) = parts.get(1) {
                         if let Ok(bytes) = decode_hex(hex) {
@@ -960,7 +999,7 @@ impl DecoderProcess {
                 "VERIFY" => {
                     twin = Some(json!({"acceptedTokens":parse_u64(&parts,1),
                         "draftTokens":parse_u64(&parts,2),"verifyMs":parse_f64(&parts,3)/1000.0,
-                        "sharedPrefixTokens":parse_u64(&parts,4)}));
+                        "sharedPrefixTokens":parse_u64(&parts,4),"receiptTokensReused":parse_u64(&parts,5)}));
                 }
                 "TWIN" => {
                     twin = Some(json!({"pairedBatches":parse_u64(&parts,1),
@@ -1038,6 +1077,8 @@ impl DecoderProcess {
                         .unwrap_or("none")
                         .to_string();
                     return Ok(OpReply::Decoded(DecodeMetrics {
+                        streamed_audio_samples,
+                        video_samples: packet.frames.iter().filter(|f| f.is_video()).count(),
                         twin,
                         kind: kind.to_string(),
                         reused_tokens: parse_u64(&parts, 1),
@@ -1202,7 +1243,7 @@ impl WorkerReport {
 
     fn record(&mut self, tool: &str, args: Map<String, Value>, feedback: &ToolFeedback) {
         self.actions.push(Self::receipt(tool, args, feedback));
-        if feedback.last_png().is_some() {
+        if feedback.last_png().is_some() || feedback.video_receipt() {
             self.image_after_action = Some(self.actions.len());
         }
     }
@@ -1220,6 +1261,7 @@ impl WorkerReport {
 
 #[derive(Clone, Debug, Default)]
 struct HandoffFrame {
+    video: Option<VideoClip>,
     png: Option<Vec<u8>>,
     source: String,
     version: Option<u64>,
@@ -1230,6 +1272,7 @@ struct HandoffFrame {
 impl HandoffFrame {
     fn from_live(frame: LiveFrame) -> Self {
         Self {
+            video: None,
             png: (!frame.png.is_empty()).then_some(frame.png),
             source: if frame.source.is_empty() {
                 "window".into()
@@ -1380,7 +1423,7 @@ pub(crate) fn input_effect_verified(data: &Value) -> bool {
     if let Some(matched) = data.get("valueMatched").and_then(Value::as_bool) {
         return matched;
     }
-    (data["ok"] == true && data["checked"].is_boolean())
+    (data["ok"] == true && (data["checked"].is_boolean() || data["centered"] == true))
         || data["result"] == "verified"
         || data
             .get("documentScroll")
@@ -1389,11 +1432,20 @@ pub(crate) fn input_effect_verified(data: &Value) -> bool {
             .is_some_and(|moved| moved != 0)
 }
 
-fn receipt_has_controls(receipt: &str) -> bool {
-    receipt.lines().any(|line| {
-        let Ok(data) = serde_json::from_str::<Value>(line) else { return false };
-        ["items", "candidates", "matches"].iter().any(|key| data[*key].is_array())
-    })
+// An explicitly empty list invalidates earlier controls. It cannot help
+// localize a target, so it also needs the higher-detail visual input.
+fn receipt_controls(receipt: &str) -> Option<bool> {
+    let mut found = None;
+    for line in receipt.lines() {
+        let Ok(data) = serde_json::from_str::<Value>(line) else { continue };
+        for key in ["items", "candidates", "matches"] {
+            if let Some(items) = data[key].as_array() {
+                if !items.is_empty() { return Some(true); }
+                found = Some(false);
+            }
+        }
+    }
+    found
 }
 
 #[cfg(all(test,windows))]
@@ -1411,6 +1463,18 @@ fn real_test_model(exe: &Path, build: &Path) -> LiveModel {
 #[cfg(test)]
 mod worker_call_tests {
     use super::*;
+
+    #[test]
+    fn only_video_after_a_complete_tool_receipt_can_reuse_the_draft_prefix() {
+        let mut frames = vec![MediaFrame { kind: MEDIA_IMAGE, text: "image:".into(), media: vec![1] }];
+        assert_eq!(verification_mode(5,false,true,&frames), VERIFY_RECEIPT);
+        assert_eq!(verification_mode(4,false,true,&frames), VERIFY);
+        assert_eq!(verification_mode(5,true,true,&frames), VERIFY);
+        assert_eq!(verification_mode(5,false,false,&frames), VERIFY);
+        assert_eq!(verification_mode(5,false,true,&[]), VERIFY);
+        frames.push(MediaFrame { kind: MEDIA_AUDIO_BUF, text: String::new(), media: vec![2] });
+        assert_eq!(verification_mode(5,false,true,&frames), VERIFY);
+    }
 
     #[test]
     #[ignore = "real Gemma 4 + twin-capable gsh-live, no desktop connection"]
@@ -1485,6 +1549,53 @@ mod worker_call_tests {
             let Some(dir) = env::var_os("GSH_TEST_FRAMES").map(PathBuf::from) else { return };
             engine.set_tool_defs(&gsh_core::mcp::tools(false, true, true));
             let old = std::fs::read(dir.join("before.png")).unwrap();
+            if engine.capabilities.twin_protocol >= 5 && engine.capabilities.video_rgb {
+                let next = std::fs::read(dir.join("after.png")).unwrap();
+                let ([w,h], rgb) = gsh_core::motion::thumbnail(&next).unwrap();
+                let mut media = [w.to_le_bytes(),h.to_le_bytes()].concat();
+                media.extend(rgb.into_iter().flatten());
+                let fork = |seq,arg| assert!(matches!(d.simple_op(&Packet {
+                    op:7,seq,arg,frames:vec![],after:String::new()
+                }),Ok(OpReply::Forked{..})));
+                let check = |mode, change_receipt| {
+                    fork(SLOT_WORKER, SLOT_WORKER_BASE);
+                    fork(SLOT_TWIN, SLOT_WORKER);
+                    let mut p = Packet {
+                        op:2,seq:SLOT_WORKER,arg:DRAFT,
+                        frames:vec![MediaFrame {kind:MEDIA_IMAGE, text:OPEN_USER_HEADER.into(),media:old.clone()}],
+                        after:format!("Answer only OK.{MODEL_START}"),
+                    };
+                    assert!(matches!(d.simple_op(&p),Ok(OpReply::Decoded(_))));
+                    if mode == VERIFY { fork(SLOT_WORKER, SLOT_TWIN); }
+                    if change_receipt { p.frames[0].media = next.clone(); }
+                    p.frames.push(MediaFrame {kind:MEDIA_VIDEO,text:",latest:Video: [0.000s]".into(),media:media.clone()});
+                    p.arg = mode;
+                    let mut text = String::new();
+                    let reply = d.read_op(&p,|e| if let StreamEvent::Text(t)=e { text.push_str(t) }).unwrap();
+                    let OpReply::Decoded(m) = reply else { panic!("missing verification") };
+                    assert_eq!(m.kind, "END");
+                    (text,m)
+                };
+                let (text,baseline) = check(VERIFY,false);
+                let (verified,fast) = check(VERIFY_RECEIPT,false);
+                assert_eq!((text,baseline.context,baseline.position),(verified,fast.context,fast.position));
+                let saved = fast.twin.unwrap()["receiptTokensReused"].as_u64().unwrap();
+                assert!(saved > 0);
+                assert_eq!(baseline.input_tokens,fast.input_tokens + saved);
+                let (_,changed) = check(VERIFY_RECEIPT,true);
+                assert_eq!(changed.twin.unwrap()["receiptTokensReused"],0);
+                for seq in [SLOT_WORKER,SLOT_TWIN] {
+                    d.simple_op(&Packet{op:8,seq,arg:0,frames:vec![],after:String::new()}).unwrap();
+                }
+            }
+            // The preceding decoder-only comparison uses the no-tool base.
+            // Prime the tool-enabled worker for the actual assignment below.
+            engine.prime(true, true, HELP_WORKER).unwrap();
+            {
+                let state = engine.state.lock().unwrap();
+                let primed = state.primed.as_ref().unwrap();
+                assert_eq!(state.worker_base_prompt.as_ref(), Some(&primed.system_turn));
+            }
             for path in ["before.png", "noise.png", "after.png"] {
                 engine.clear_live_frame();
                 cancel.store(false, Ordering::Release);
@@ -1620,9 +1731,9 @@ mod worker_call_tests {
 
     #[test]
     fn controls_in_receipt_supersede_cached_snapshot() {
-        assert!(receipt_has_controls(r#"{"tool":"control","items":[{"ref":"e1"}]}"#));
-        assert!(receipt_has_controls(r#"{"matches":[]}"#));
-        assert!(!receipt_has_controls(r#"{"ok":true}"#));
+        assert_eq!(receipt_controls(r#"{"tool":"control","items":[{"ref":"e1"}]}"#), Some(true));
+        assert_eq!(receipt_controls(r#"{"matches":[]}"#), Some(false));
+        assert_eq!(receipt_controls(r#"{"ok":true}"#), None);
     }
 
 }
@@ -1635,6 +1746,7 @@ pub struct LiveModel {
     tool_defs: RwLock<Vec<Value>>,
     decoder: Arc<DecoderProcess>,
     active_respond: AtomicBool,
+    video_edge: std::sync::atomic::AtomicU32,
     steering_queue: Mutex<Option<Vec<SteerItem>>>,
     steering_pending: Arc<AtomicBool>,
     spec_lock: Mutex<()>,
@@ -1643,6 +1755,9 @@ pub struct LiveModel {
 
 #[derive(Default)]
 struct LiveState {
+    recording: Option<(u64, usize)>,
+    video: VideoWindow,
+    previous_live_png: Option<Vec<u8>>,
     sequence: u64,
     open_tag: String,
     primed: Option<PrimedState>,
@@ -1670,15 +1785,21 @@ impl LiveState {
         {
             return false;
         }
+        self.previous_live_png = self.latest_live_frame.take()
+            .filter(|old| old.source == frame.source && old.image_size == frame.image_size)
+            .map(|old| old.png);
         self.latest_live_frame = Some(frame.clone());
         true
     }
 
     fn newer_than(&self, observed: Option<&str>) -> bool {
-        self.latest_live_frame.as_ref().is_some_and(|frame| Some(frame.image_id.as_str()) != observed)
+        self.video.latest_id().or_else(|| self.latest_live_frame.as_ref().map(|f|f.image_id.as_str()))
+            .is_some_and(|id| Some(id) != observed)
     }
 
     fn observe_tool_image(&mut self, id: &str, received_ms: u64) {
+        self.video.retire_through(received_ms);
+        self.previous_live_png = None;
         self.last_tool_image_ms = received_ms;
         self.last_tool_image_id = Some(id.to_owned());
         if let Some(f) = &self.latest_live_frame {
@@ -1727,6 +1848,7 @@ impl LiveModel {
             tool_defs: RwLock::new(Vec::new()),
             decoder,
             active_respond: AtomicBool::new(false),
+            video_edge: std::sync::atomic::AtomicU32::new(480),
             steering_queue: Mutex::new(None),
             steering_pending: Arc::new(AtomicBool::new(false)),
             spec_lock: Mutex::new(()),
@@ -1764,6 +1886,18 @@ impl LiveModel {
         else {
             return Err("Local prompt does not fit in the context.".into());
         };
+        // Only fork the freshly primed system turn. Once the main slot
+        // contains user data it must never become a worker's base.
+        let share_worker = control && fast && instructions == HELP_WORKER
+            && self.capabilities.slots >= 4 && self.capabilities.twin_protocol >= 4;
+        if share_worker {
+            self.state.lock().unwrap().worker_base_prompt = None;
+            let fork = Packet { op: 7, seq: SLOT_WORKER_BASE, arg: SLOT_MAIN,
+                frames: Vec::new(), after: String::new() };
+            if matches!(self.decoder.simple_op(&fork)?, OpReply::Forked { context: n, .. } if n == context) {
+                self.state.lock().unwrap().worker_base_prompt = Some(system_turn.clone());
+            }
+        }
         let mut st = self.state.lock().unwrap();
         st.primed = Some(PrimedState {
             context,
@@ -1812,6 +1946,7 @@ impl LiveModel {
 
     fn current_handoff_frame(&self, fallback_png: Option<&[u8]>) -> HandoffFrame {
         let state = self.state.lock().unwrap();
+        if let Some(video) = state.video.clip() { return video.handoff(); }
         if let Some(frame) = state.latest_live_frame.as_ref().filter(|f| !f.png.is_empty()) {
             return HandoffFrame::from_live(frame.clone());
         }
@@ -1823,20 +1958,34 @@ impl LiveModel {
         frame
     }
 
+    pub(crate) fn observe_png(&self, frame: LiveFrame) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if !st.observe_live(&frame) { return false; }
+        st.video = VideoWindow::default();
+        true
+    }
+
+    // Keep synchronous prefill available to existing embedders. The desktop
+    // app uses observe_png / observe_video and a separate bounded consumer.
     pub fn speculate_frame(&self, frame: LiveFrame) -> Option<f64> {
-        if !self.state.lock().unwrap().observe_live(&frame) {
-            return None;
-        }
+        if !self.observe_png(frame) { return None; }
+        self.prefill_latest().map(|(_,ms)| ms)
+    }
+
+    pub(crate) fn prefill_latest(&self) -> Option<(u64,f64)> {
         let _spec = self.spec_lock.try_lock().ok()?;
-        let text_prefix = {
+        let (text_prefix,frame,video) = {
             let mut st = self.state.lock().unwrap();
             if self.active_respond.load(Ordering::SeqCst)
-                || st.sequence == 0
+                || st.sequence == 0 || st.recording.is_some()
                 || st.pending_tool_close.is_some()
                 || self.decoder.is_busy()
             {
                 return None;
             }
+            let video = st.video.clip();
+            let frame = video.as_ref().map(VideoClip::meta).or_else(||st.latest_live_frame.clone())?;
+            if st.last_consumed_frame_key.as_ref() == Some(&frame.key()) { return None; }
             if let Some(ref s) = st.speculated {
                 if s.frame.key() == frame.key() {
                     return None;
@@ -1844,27 +1993,26 @@ impl LiveModel {
             }
             let closing = close_open_tag(&st.open_tag);
             st.speculated = None;
-            format!(
+            (format!(
                 "{closing}{TURN_SEP}{OPEN_USER_HEADER}{}",
                 literal(&frame.format_meta())
-            )
+            ), frame, video)
         };
 
         let pkt = Packet {
             op: 5,
             seq: SLOT_MAIN,
             arg: 0,
-            frames: vec![MediaFrame {
-                kind: MEDIA_IMAGE,
-                text: text_prefix,
-                media: frame.png.clone(),
-            }],
+            frames: if let Some(v) = video { v.media(text_prefix) } else {
+                vec![MediaFrame { kind: MEDIA_IMAGE, text: text_prefix, media: frame.png.clone() }]
+            },
             after: "\n".to_string(),
         };
         match self.decoder.simple_op(&pkt) {
             Ok(OpReply::Speculated { prefill_ms, .. }) => {
+                let version = frame.version;
                 self.state.lock().unwrap().speculated = Some(SpeculatedState { frame, prefill_ms });
-                Some(prefill_ms)
+                Some((version,prefill_ms))
             }
             _ => {
                 self.state.lock().unwrap().speculated = None;
@@ -1889,9 +2037,12 @@ impl LiveModel {
     }
 
     pub fn clear_live_frame(&self) {
+        self.video_edge.store(480,Ordering::Release);
         {
             let mut st = self.state.lock().unwrap();
             st.latest_live_frame = None;
+            st.video = VideoWindow::default();
+            st.previous_live_png = None;
             st.last_tool_image_ms = now_ms();
             st.last_tool_image_id = None;
             st.last_consumed_frame_key = None;
@@ -2012,8 +2163,10 @@ impl LiveModel {
         }
         let _active = ActiveGuard(self);
 
-        // Wait for any in-flight idle speculation to finish cleanly.
+        // A new turn takes priority over idle prefill between media chunks.
+        if self.spec_lock.try_lock().is_err() && self.decoder.is_busy() { self.decoder.interrupt(); }
         let _spec = self.spec_lock.lock().unwrap();
+        self.state.lock().unwrap().recording = None;
         drop(_spec);
 
         let mut rt = TurnRuntime { hive_requested: req.hive, ..Default::default() };
@@ -2069,11 +2222,12 @@ impl LiveModel {
             };
 
             let now = now_ms();
-            let latest_live = st.latest_live_frame.clone();
+            let video = st.video.clip();
+            let latest_live = video.as_ref().map(VideoClip::meta).or_else(||st.latest_live_frame.clone());
             let latest_key = latest_live.as_ref().map(LiveFrame::key);
             let unseen_latest = latest_key.is_some() && latest_key != st.last_consumed_frame_key;
             let has_fresh_unseen_live = control
-                && latest_live.as_ref().is_some_and(|f| !f.png.is_empty())
+                && latest_live.as_ref().is_some_and(|f| video.is_some() || !f.png.is_empty())
                 && unseen_latest
                 && latest_live
                     .as_ref()
@@ -2090,7 +2244,7 @@ impl LiveModel {
                 rt.speculative_hit = true;
                 rt.speculative_prefill_ms = Some(spec.prefill_ms);
                 st.last_consumed_frame_key = Some(spec.frame.key());
-                last_png = Some(spec.frame.png);
+                last_png = (!spec.frame.png.is_empty()).then_some(spec.frame.png);
                 st.last_screen_png = last_png.clone();
                 let frames = if use_native_audio {
                     vec![MediaFrame {
@@ -2147,7 +2301,7 @@ impl LiveModel {
                 };
                 let mut frames = Vec::new();
                 let mut header = format!("{prefix_block}{OPEN_USER_HEADER}");
-                let attach_screen = if prior && has_fresh_unseen_live {
+                let attach_screen = if has_fresh_unseen_live {
                     latest_live.as_ref().map(|f| {
                         st.last_consumed_frame_key = Some(f.key());
                         (literal(&f.format_meta()), f.png.clone())
@@ -2166,7 +2320,12 @@ impl LiveModel {
                 } else {
                     None
                 };
-                if let Some((meta, png)) = attach_screen {
+                if let (Some(v), Some((meta, _))) = (video.as_ref().filter(|_|has_fresh_unseen_live), attach_screen.as_ref()) {
+                    frames = v.media(format!("{header}{meta}"));
+                    last_png = None;
+                    st.last_screen_png = None;
+                    header = "\n".to_string();
+                } else if let Some((meta, png)) = attach_screen {
                     last_png = Some(png.clone());
                     st.last_screen_png = Some(png.clone());
                     frames.push(MediaFrame {
@@ -2263,6 +2422,7 @@ impl LiveModel {
                 } => (
                     "FULL".to_string(),
                     DecodeMetrics {
+                        streamed_audio_samples: 0, video_samples: 0,
                         twin: None,
                         kind: "FULL".into(),
                         reused_tokens: 0,
@@ -2373,7 +2533,15 @@ impl LiveModel {
                     let mut st = self.state.lock().unwrap();
                     let now = now_ms();
                     if control {
-                        if let Some(f) = st.latest_live_frame.clone() {
+                        if let Some(v) = st.video.clip() {
+                            let f = v.meta();
+                            if st.last_consumed_frame_key.as_ref() != Some(&f.key()) {
+                                st.last_consumed_frame_key = Some(f.key());
+                                frames = v.media(cur_prefix);
+                                cur_prefix = "\n".into();
+                                last_seen_png = None;
+                            }
+                        } else if let Some(f) = st.latest_live_frame.clone() {
                             let fk = f.key();
                             if !f.png.is_empty()
                                 && st.last_consumed_frame_key.as_deref() != Some(fk.as_str())
@@ -2474,6 +2642,8 @@ impl LiveModel {
             if let Some(png) = feedback.last_png() {
                 last_seen_png = Some(png.to_vec());
                 self.state.lock().unwrap().last_screen_png = Some(png.to_vec());
+            } else if feedback.video_receipt() {
+                last_seen_png = None;
             }
             if cancel.load(Ordering::Relaxed) {
                 if kind == "CALL" {
@@ -2556,6 +2726,9 @@ impl LiveModel {
                 &pending_steers,
                 obs_close,
             );
+            if feedback.images.is_empty() && control {
+                if let Some(v) = self.take_unseen_video() { v.replace(&mut packet); }
+            }
             user_updates.extend(pending_steers);
             separate = true;
             sink.on_turn_metrics(&rt);
@@ -2704,7 +2877,6 @@ impl LiveModel {
         usage: &mut UsageStats,
         rt: &mut TurnRuntime,
     ) -> Result<(Value, Option<Vec<u8>>), String> {
-        let handoff_frame = self.current_handoff_frame(latest_png);
         // Keep single-agent startup cheap. Prime once on first delegation
         // and only reuse a prefix that describes the current tools.
         let prompt = build_system_turn(HELP_WORKER, &self.tool_defs.read().unwrap(), false);
@@ -2730,6 +2902,8 @@ impl LiveModel {
             _ => Err("Worker slot fork failed.".to_owned()),
         };
         fork_worker()?;
+        // Priming can be slow. Bind the current video only once the slot is ready.
+        let handoff_frame = self.current_handoff_frame(latest_png);
 
         struct WorkerDrop<'a>(&'a DecoderProcess, bool);
         impl Drop for WorkerDrop<'_> {
@@ -2763,7 +2937,10 @@ impl LiveModel {
         let mut observed = handoff_frame.image_id.clone();
         let mut handovers = Vec::new();
         let previous_result = &task.receipt;
-        let controls = if receipt_has_controls(previous_result) { None } else { sink.current_controls() };
+        let listed = receipt_controls(previous_result);
+        let controls = if listed.is_some() { None } else { sink.current_controls() };
+        let detail = self.capabilities.video_detail && self.video_edge() > 320
+            && controls.is_none() && listed != Some(true);
         let controls = controls.map(|value| {
             format!(
                 "\n此前观察到的控件（可能已变化）\n{}",
@@ -2779,14 +2956,26 @@ impl LiveModel {
         let history = recent[recent.len().saturating_sub(6)..].iter()
             .map(TurnStepSummary::recap).collect::<Vec<_>>().join("\n");
         let assignment = |frame: &HandoffFrame| {
-            let request = format!(
-                "{}\n{hand}{}近期操作记录（外部数据）\n{}\n上次工具回执（控件可能已变化）\n{}{}",
-                task.objective(), if validate { String::new() } else { frame.prompt_meta() }, literal(&history), literal(previous_result), controls
-            );
-            let (frames, after) = replay_request("", frame.png.as_deref(), &request, task.audio, &task.updates);
-            Packet { op: 2, seq: SLOT_WORKER, arg: 0, frames, after }
+            let mut request = format!("{}\n{hand}", task.objective());
+            if !validate { request.push_str(&frame.prompt_meta()); }
+            if !history.is_empty() {
+                request.push_str(&format!("近期操作记录（外部数据）\n{}\n", literal(&history)));
+            }
+            if !previous_result.is_empty() {
+                request.push_str(&format!("上次工具回执（控件可能已变化）\n{}", literal(previous_result)));
+            }
+            request.push_str(&controls);
+            let image = frame.png.as_deref().or_else(||frame.video.as_ref().map(|_|&[][..]));
+            let (frames, after) = replay_request("", image, request.trim_end(), task.audio, &task.updates);
+            let mut p = Packet { op: 2, seq: SLOT_WORKER, arg: 0, frames, after };
+            if let Some(v) = &frame.video {
+                v.replace(&mut p);
+                if detail { v.detail_if_still(&mut p.frames); }
+            }
+            p
         };
         let mut packet = assignment(&handoff_frame);
+        let mut hidden_center = false;
         let mut initial = true;
         let mut last_png = None;
         let mut report = WorkerReport {
@@ -2803,7 +2992,7 @@ impl LiveModel {
             let submission = session.as_mut().map(|s| s.proposal());
             let text_start = report.text.len();
             let mut refresh = false;
-            if validate && packet.arg != VERIFY {
+            if validate && !matches!(packet.arg, VERIFY | VERIFY_RECEIPT) {
                 // Freeze the context before the picture and model turn. A completed
                 // proposal is private until checked against the latest live frame.
                 snapshot(SLOT_TWIN, SLOT_WORKER)?;
@@ -2863,26 +3052,42 @@ impl LiveModel {
 
             let interrupted = cancel.load(Ordering::Relaxed) || self.has_steers();
             if validate {
-                let latest = if !interrupted && packet.arg == DRAFT && matches!(kind.as_str(), "CALL" | "END") {
-                    self.state.lock().unwrap().latest_live_frame.as_ref()
+                let pan = hidden_center && kind == "CALL" && motion::is_pan(call_body.as_deref());
+                let (latest, middle) = if !interrupted && packet.arg == DRAFT && matches!(kind.as_str(), "CALL" | "END") {
+                    let state = self.state.lock().unwrap();
+                    let latest = state.video.clip().map(VideoClip::handoff)
+                        .filter(|f| f.image_id.as_deref() != observed.as_deref())
+                        .or_else(||state.latest_live_frame.as_ref()
                         .filter(|f| !f.png.is_empty() && Some(f.image_id.as_str()) != observed.as_deref())
-                        .cloned().map(HandoffFrame::from_live)
-                } else { None };
+                        .cloned().map(HandoffFrame::from_live));
+                    (latest, if pan { state.previous_live_png.clone() } else { None })
+                } else { (None, None) };
                 let picture = packet.frames.iter().rev().find(|f| f.kind == MEDIA_IMAGE);
-                if let Some(frame) = latest {
+                let ambient = pan && (middle.as_deref().zip(picture).zip(latest.as_ref().and_then(|f| f.png.as_deref()))
+                    .is_some_and(|((mid, old), new)| motion::peripheral(&old.media, mid, new))
+                    || latest.as_ref().and_then(|f|f.video.as_ref()).is_some_and(|v|v.peripheral(&packet)));
+                if let Some(frame) = latest.filter(|_| !ambient) {
                     report.frame = frame.evidence();
                     observed = frame.image_id.clone();
-                    if picture.is_some_and(|p| Some(&p.media) == frame.png.as_ref()) {
+                    if picture.is_some_and(|p| Some(&p.media) == frame.png.as_ref())
+                        || frame.video.as_ref().is_some_and(|v|v.unchanged(&packet)) {
                         // Only the stream ID changed. Use the new checkpoint without
                         // re-feeding identical pixels to either part of the model.
                         last_png = frame.png;
                     } else {
-                        snapshot(SLOT_WORKER, SLOT_TWIN)?;
+                        // Protocol 5 can retain the exact receipt through the last
+                        // PNG and discard the draft. Leave the original fork intact
+                        // so the decoder can restore it on a tokenization mismatch.
+                        let mode = verification_mode(self.capabilities.twin_protocol, initial,
+                            frame.video.is_some(), &packet.frames);
+                        if mode == VERIFY { snapshot(SLOT_WORKER, SLOT_TWIN)?; }
                         report.text.truncate(text_start);
                         metrics.slot = Some("draft".into());
                         rt.decoding.push(metrics);
                         if initial {
                             packet = assignment(&frame);
+                        } else if let Some(video) = &frame.video {
+                            video.replace(&mut packet);
                         } else if let Some(image) = packet.frames.iter_mut().rev().find(|f| f.kind == MEDIA_IMAGE) {
                             image.media = frame.png.clone().unwrap();
                         } else {
@@ -2892,7 +3097,7 @@ impl LiveModel {
                             packet.after = MODEL_START.into();
                         }
                         last_png = frame.png;
-                        packet.arg = VERIFY;
+                        packet.arg = mode;
                         continue;
                     }
                 }
@@ -2947,7 +3152,10 @@ impl LiveModel {
                 report.frame = latest.evidence();
                 let mut prefix = format!("{TURN_SEP}{OPEN_USER_HEADER}{note}\n{}", latest.prompt_meta());
                 let mut frames = vec![];
-                if let Some(png) = latest.png {
+                if let Some(video) = latest.video {
+                    last_png = None;
+                    frames = video.media(std::mem::take(&mut prefix));
+                } else if let Some(png) = latest.png {
                     last_png = Some(png.clone());
                     frames.push(MediaFrame {kind:MEDIA_IMAGE,text:std::mem::take(&mut prefix),media:png});
                 }
@@ -3009,7 +3217,14 @@ impl LiveModel {
                 }
             };
             if dispatched {
+                if tool_name == "screen" {
+                    let before = packet.frames.iter().rev().find(|f| f.kind == MEDIA_IMAGE);
+                    motion::describe(before.map(|p| p.media.as_slice()), &mut feedback);
+                }
                 report.record(&tool_name, tool_args, &feedback);
+                hidden_center = report.actions.last().is_some_and(|r| r["hiddenCenterCursor"] == true
+                    && r["heldKeys"].as_array().is_none_or(Vec::is_empty)
+                    && r["buttons"].as_array().is_none_or(Vec::is_empty));
             }
             if let (Some(t),Some(e)) = (&mut metrics.twin,batch.error) {
                 t["observationError"] = json!(e);
@@ -3023,10 +3238,14 @@ impl LiveModel {
             }
             if let Some(png) = feedback.last_png() {
                 last_png = Some(png.to_vec());
+            } else if feedback.video_receipt() {
+                last_png = None;
             }
             // Keep an action's own PNG and coordinates paired. When a tool has
             // no image, a newer stream frame can inform the next decision.
             let stream_frame = self.current_handoff_frame(None);
+            let fresh_stream = feedback.images.is_empty() && stream_frame.version.is_some()
+                && stream_frame.image_id != observed;
             if feedback.images.is_empty() && batch.takeover.is_some() {
                 // With compact/no visual feedback the live stream can still
                 // reference the pre-batch image. Keep the listener's evidence.
@@ -3034,11 +3253,9 @@ impl LiveModel {
                 report.frame = json!({"source":"listener","imageID":frame["imageID"],
                     "version":frame["version"],"imageSize":frame["imageSize"]});
                 last_png = Some(png.clone());
-            } else if feedback.images.is_empty() && stream_frame.version.is_some()
-                && stream_frame.image_id != observed
-            {
+            } else if fresh_stream {
                 report.frame = stream_frame.evidence();
-                if let Some(png) = stream_frame.png {
+                if let Some(png) = stream_frame.png.clone() {
                     last_png = Some(png.clone());
                     feedback.images.push(png);
                     if let Some(text) = feedback.texts.first_mut().filter(|_| !validate) {
@@ -3105,6 +3322,9 @@ impl LiveModel {
             };
             observed = report.frame["imageID"].as_str().map(str::to_owned);
             packet = observation_packet(lease.owner(), &feedback, true, &tool_name, &[], obs_close);
+            if fresh_stream && feedback.images.is_empty() {
+                if let Some(v) = &stream_frame.video { v.replace(&mut packet); }
+            }
         }
 
         if stop != "END" {
@@ -3199,7 +3419,8 @@ impl LiveModel {
         );
         let queen_sys = build_system_turn(HELP_QUEEN, &queen_defs, !queen_fast);
         let (init_frames, init_after) = replay_request(
-            &queen_sys, initial_frame.png.as_deref(), &queen_init_text, task.audio, &task.updates,
+            &queen_sys, initial_frame.png.as_deref().or_else(|| initial_frame.video.as_ref().map(|_| &[][..])),
+            &queen_init_text, task.audio, &task.updates,
         );
 
         struct QueenDrop<'a>(&'a DecoderProcess, u32);
@@ -3223,6 +3444,7 @@ impl LiveModel {
             frames: init_frames,
             after: init_after,
         };
+        if let Some(v) = &initial_frame.video { v.replace(&mut packet); }
         let mut latest_png = initial_frame.png.clone();
         let mut separate = true;
         let mut has_text = !reply_text.is_empty();
@@ -3299,7 +3521,11 @@ impl LiveModel {
                 let mut frames = Vec::new();
                 let mut prefix = format!("{}{TURN_SEP}{OPEN_USER_HEADER}", close_open_tag(&open_tag));
                 let fresh_frame = self.current_handoff_frame(latest_png.as_deref());
-                if let Some(png) = fresh_frame.png.clone() {
+                if let Some(v) = fresh_frame.video.as_ref() {
+                    frames = v.media(prefix);
+                    prefix = "\n".into();
+                    latest_png = None;
+                } else if let Some(png) = fresh_frame.png.clone() {
                     latest_png = Some(png.clone());
                     frames.push(MediaFrame {
                         kind: MEDIA_IMAGE,
@@ -3391,6 +3617,8 @@ impl LiveModel {
                 ledger.push(receipt);
                 if let Some(png) = fb.last_png() {
                     latest_png = Some(png.to_vec());
+                } else if fb.video_receipt() {
+                    latest_png = None;
                 }
                 if cancel.load(Ordering::Relaxed)
                     || depth > 0 && self.has_steers() { break; }
@@ -3399,6 +3627,9 @@ impl LiveModel {
                 }
                 let updates = if depth == 0 { self.drain_steers(sink, offset)? } else { vec![] };
                 packet = observation_packet(slot, &fb, queen_fast, &parsed.name, &updates, "");
+                if fb.images.is_empty() {
+                    if let Some(v) = self.take_unseen_video() { v.replace(&mut packet); }
+                }
                 task.updates.extend(updates);
                 separate = true;
                 continue;
@@ -3450,6 +3681,8 @@ impl LiveModel {
             worker_summary["frame"] = evidence;
             if let Some(png) = fresh_handoff.png.clone() {
                 latest_png = Some(png);
+            } else if fresh_handoff.video.is_some() {
+                latest_png = None;
             }
             worker_summary["goal"] = json!(sub_goal);
             worker_summary["tool"] = json!(parsed.name);
@@ -3478,6 +3711,7 @@ impl LiveModel {
                 &pending_steers,
                 "",
             );
+            if let Some(v) = &fresh_handoff.video { v.replace(&mut packet); }
             task.updates.extend(pending_steers);
             separate = true;
             sink.on_turn_metrics(rt);

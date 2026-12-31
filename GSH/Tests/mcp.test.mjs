@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {rpc} from './rpc.mjs'
 import {copyFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {dirname,join} from 'node:path'
 import {fileURLToPath} from 'node:url'
 const root=new URL('../../',import.meta.url)
 const binary=process.env.GSH_MCP_BIN??fileURLToPath(new URL('build/windows/gsh-mcp.exe',root))
@@ -30,6 +30,33 @@ test('Windows publication keeps the host pipe open and refreshes the idle worker
   } finally {
     await client?.close()
     rmSync(dir,{recursive:true,force:true,maxRetries:3})
+  }
+})
+test('video requires matching stdio and host capabilities and preserves the tool contract',{
+  skip:process.platform!=='win32'||!existsSync(binary)
+},async()=>{
+  const video={version:1,encoding:'rgb24',maxEdge:320}
+  const jpeg={...video,encoding:'jpeg',quality:85,subsampling:'4:4:4'}
+  const av1={...video,encoding:'av1',format:'obu-stream'}
+  let baseline
+  for(const [live,request,accepted] of [
+    [true,undefined,false], [false,video,false],
+    [true,{...video,version:2},false], [true,video,true],
+    [true,{...jpeg,quality:101},false], [true,jpeg,true],
+    [true,{...av1,format:'ivf'},false],
+    [true,av1,existsSync(join(dirname(binary),'gsh-av1.exe'))]
+  ]){
+    const client=rpc(binary,live?['--live-stream']:[])
+    try {
+      const init=await client.request('initialize',{protocolVersion:'2025-06-18',
+        capabilities:request?{experimental:{'gsh/video':request}}:{}})
+      assert.deepEqual(init.capabilities.experimental?.['gsh/video'],
+        accepted?{...request,maxFps:10,fallback:'notifications/gsh/frame'}:undefined)
+      client.notify('notifications/initialized',{})
+      const list=await client.request('tools/list',{})
+      baseline??=list
+      assert.deepEqual(list,baseline)
+    } finally { await client.close() }
   }
 })
 test('stdio discovery and validation use the shipped tool contract',async()=>{

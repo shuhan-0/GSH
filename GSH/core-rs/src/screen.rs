@@ -47,8 +47,8 @@ pub struct ScreenPlan {
     pub last_click_point: Option<[i64; 2]>,
 }
 
-/// Single actions and array entries always share the same vocabulary.
-/// Route and frame guards apply to the whole request, never just one event.
+/// Single actions and array entries share the raw event vocabulary.
+/// Closed-loop operations such as look are advertised separately.
 pub(crate) fn action_tool(name: &str, description: &str, action: Value, options: Value) -> Value {
     let mut props = action.as_object().unwrap().clone();
     props.extend(options.as_object().unwrap().clone());
@@ -69,7 +69,7 @@ pub fn make_screen_tool(page_input: bool, windows: bool) -> Value {
     if page_input { via.push("page"); }
     if windows || cfg!(target_os = "macos") { via.push("system"); }
     if windows { via.extend(["ax", "mouse"]); }
-    action_tool("screen",
+    let mut tool = action_tool("screen",
         r#"Mouse and keyboard. Supply one op or an actions array. Click a visible target with {"op":"click","x":250,"y":750} for 25% across and 75% down. Absolute x,y are 0..1000 per axis on the current image. Only drag(x,y,toX,toY) uses a destination. To focus and type use separate actions [click, type]. At focus use {"op":"type","text":"hello"}. To submit by keyboard use {"op":"key","key":"Enter"}. chord takes keys. moveBy uses relative dx,dy in device units. scroll(dy) positive down. Optional x,y for click/down/up/scroll move first, otherwise use current position. Scroll defaults to viewport center if unset. Held input persists until released. Check the returned PNG and receipts."#,
         json!({
             "op":{"type":"string","enum":["move","moveBy","down","up","click","drag","scroll","keyDown","keyUp","key","type","releaseAll","state","wait","chord"]},
@@ -87,7 +87,13 @@ pub fn make_screen_tool(page_input: bool, windows: bool) -> Value {
             "via":{"type":"string","enum":via,"description":"Default: page for temporary browsers, system on supported foreground windows, window in background. System uses real keyboard and mouse. ax forces accessibility click; mouse forces the native window mouse route."},
 
             "waitMs":{"type":"integer","minimum":0,"description":"Pause after dispatch before sampling."}
-        }))
+        }));
+    if windows {
+        let props = &mut tool["inputSchema"]["properties"];
+        props["op"]["enum"].as_array_mut().unwrap().push(json!("look"));
+        tool["description"] = json!(format!("{} For a fixed crosshair on a foreground window with hiddenCenterCursor, use a single op look with x,y to turn toward a distinct stationary feature. It uses real relative movement, checks the view after each move and never clicks. Check centered and the returned view before further input.", tool["description"].as_str().unwrap()));
+    }
+    tool
 }
 
 pub fn make_annotate_tool() -> Value {

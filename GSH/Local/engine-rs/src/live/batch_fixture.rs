@@ -6,6 +6,250 @@ use gsh_core::{
     mcp::{execute_worker_tool_call, tools},
 };
 
+// Compile WindowsFixture.cs with /define:REALTIME to build/realtime-receiver.exe.
+// Each challenge is generated after the previous answer and scored privately.
+#[test]
+#[ignore = "requires REALTIME WindowsFixture and local model"]
+fn background_color_sequence() {
+    use crate::assistant::{add_observation_guidance, current_control_snapshot, local_tools};
+    use std::sync::atomic::AtomicUsize;
+    struct Target {
+        engine: Arc<LiveModel>,
+        client: Arc<GshClient>,
+        since: Instant,
+        calls: usize,
+        cancel: AtomicBool,
+        controls: Option<Value>,
+        input: std::process::ChildStdin,
+        lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
+    }
+    impl TurnSink for Target {
+        fn worker_client(&self) -> Option<Arc<GshClient>> {
+            Some(self.client.clone())
+        }
+        fn current_controls(&self) -> Option<Value> {
+            self.controls.clone()
+        }
+        fn rejected_call(&mut self, err: &str, _: usize) -> ToolFeedback {
+            ToolFeedback::error(err)
+        }
+        fn on_text(&mut self, _: &str) {}
+        fn on_stage(&mut self, _: u64, _: Option<&str>) {}
+        fn on_steer_recorded(&mut self, _: &str, _: usize, _: u64, _: Option<&str>) {}
+        fn on_turn_metrics(&mut self, _: &TurnRuntime) {}
+        fn step_summaries(&self) -> Vec<TurnStepSummary> {
+            vec![]
+        }
+        fn dispatch_tool(
+            &mut self,
+            _: Caller,
+            submission: Option<&WorkerSubmission>,
+            tool: &str,
+            args: Map<String, Value>,
+            _: usize,
+        ) -> Result<ToolFeedback, String> {
+            self.calls += 1;
+            let mut a = Value::Object(args);
+            println!("proposal {}ms {tool} {a}", self.since.elapsed().as_millis());
+            let steps = a["actions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_else(|| vec![a.clone()]);
+            let allowed = match tool {
+                "vision" => matches!(a["action"].as_str(), Some("view" | "elements" | "status")),
+                "control" => steps.iter().all(|s| s["op"] == "press"),
+                "screen" => steps
+                    .iter()
+                    .all(|s| s["op"] == "click" && s.get("via").is_none()),
+                _ => false,
+            };
+            assert!(self.calls <= 12, "worker did not finish");
+            if !allowed {
+                return Err("outside test target".into());
+            }
+            if tool == "screen" {
+                a["via"] = json!("window");
+            }
+            let (mut out, error) = execute_worker_tool_call(
+                &self.client,
+                &local_tools(true),
+                tool,
+                a.clone(),
+                &self.cancel,
+                submission,
+            );
+            self.controls = current_control_snapshot(&out.data);
+            if !error {
+                let args = a.as_object().unwrap();
+                let unverified =
+                    gsh_core::client::sends_input(tool, args) && !input_effect_verified(&out.data);
+                add_observation_guidance(tool, args, &mut out.data, unverified);
+            }
+            if out.png.is_some() || out.data["video"] == true {
+                self.engine.observe_receipt(&self.client, &out.data);
+            }
+            assert!(
+                out.png.is_none() || tool == "vision",
+                "unexpected action PNG"
+            );
+            writeln!(self.input, "stats").unwrap();
+            let state = self.lines.next().unwrap().unwrap();
+            println!(
+                "receipt {}ms {} {} controls={}",
+                self.since.elapsed().as_millis(),
+                out.data["error"],
+                state,
+                out.data["items"].as_array().map_or(0, Vec::len)
+            );
+            Ok(ToolFeedback {
+                texts: vec![out.data.to_string()],
+                images: out.png.into_iter().collect(),
+            })
+        }
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../build")
+        .canonicalize()
+        .unwrap();
+    let engine = Arc::new(real_test_model(
+        &dir.join("llama-b13368/gsh-live.exe"),
+        &dir,
+    ));
+    assert!(engine.capabilities.video_rgb);
+    engine.set_tool_defs(&local_tools(true));
+    let cancel = AtomicBool::new(false);
+    let mut receiver = Command::new(dir.join("realtime-receiver.exe"))
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(receiver.stdout.take().unwrap()).lines();
+    let window = lines.next().unwrap().unwrap().parse::<u64>().unwrap();
+    let input = receiver.stdin.take().unwrap();
+    let png = engine.clone();
+    let client = Arc::new(
+        GshClient::new(ClientConfig {
+            on_live_frame: Some(Arc::new(move |raw| {
+                png.observe_png(LiveFrame {
+                    source: raw.source,
+                    version: raw.version,
+                    image_id: raw.image_id,
+                    image_size: raw.image_size,
+                    change_rect: raw.change_rect.map(|r| json!(r)),
+                    timestamp_ms: raw.timestamp,
+                    png: raw.png,
+                });
+            })),
+            helper_home: Some(dir.join("windows")),
+            action_animations: true,
+            ..Default::default()
+        })
+        .with_control_feedback()
+        .with_video_observations(),
+    );
+    let updates = Arc::new(AtomicUsize::new(0));
+    let samples = updates.clone();
+    let video = engine.clone();
+    let start = Instant::now();
+    let fallback = engine.clone();
+    assert!(client.enable_video(gsh_core::client::VideoFeed {
+        enabled: Arc::new(|| true),
+        max_edge: Arc::new(|| 480),
+        fallback: Arc::new(move |id| fallback.end_video(id)),
+        push: Arc::new(move |s| {
+            let v = s.version;
+            if video.observe_video(s) {
+                samples.fetch_add(1, Ordering::Relaxed);
+                println!("RGB v{v} {}ms", start.elapsed().as_millis());
+            }
+            true
+        }),
+    }));
+    let view = client
+        .call(
+            "vision",
+            json!({"action":"connect","pid":receiver.id(),"window":window}),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(view.data["connected"], true, "{}", view.data);
+    assert!(view.png.is_none());
+    assert!(
+        engine.observe_receipt(&client, &view.data).is_some(),
+        "{}",
+        view.data
+    );
+    let mut sink = Target {
+        engine: engine.clone(),
+        client: client.clone(),
+        since: start,
+        calls: 0,
+        cancel: AtomicBool::new(false),
+        controls: current_control_snapshot(&view.data),
+        input,
+        lines,
+    };
+    let task=HiveTask{root:"操作已连接的窗口，按 Start 开始，观察大色块，每次按下对应颜色的英文按钮。每次按下后颜色都会随机改变，只根据新画面选下一次，直到出现 Finished。",..Default::default()};
+    let mut rt = TurnRuntime::default();
+    let result = engine.run_worker_subtask(
+        &task,
+        view.png.as_deref(),
+        &cancel,
+        &mut sink,
+        0,
+        &mut UsageStats::default(),
+        &mut rt,
+    );
+    let rgb_inputs: usize = rt.decoding.iter().map(|x| x.video_samples).sum();
+    for x in rt.decoding {
+        println!(
+            "{:?} {}ms prefill={}ms rgb={} in={} out={} thought={}",
+            x.slot,
+            x.ms.round(),
+            x.prefill_ms.round(),
+            x.video_samples,
+            x.input_tokens,
+            x.output_tokens,
+            x.thought_tokens
+        );
+    }
+    let Target {
+        mut input,
+        mut lines,
+        ..
+    } = sink;
+    writeln!(input, "stats\nscore\nhistory").unwrap();
+    let stats: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    let score = lines.next().unwrap().unwrap();
+    let history = lines.next().unwrap().unwrap();
+    println!(
+        "completed {}ms {stats} score={score} history={history}",
+        sink.since.elapsed().as_millis()
+    );
+    // A static video-backed anchor must still allow a detailed PNG on demand.
+    let detail = client
+        .call("vision", json!({"action":"view","level":3}), &cancel)
+        .unwrap();
+    assert!(detail.png.is_some());
+    client
+        .call("vision", json!({"action":"disconnect"}), &cancel)
+        .unwrap();
+    drop(input);
+    receiver.wait().unwrap();
+    engine.close();
+    println!("RGB updates {}", updates.load(Ordering::Relaxed));
+    assert!(updates.load(Ordering::Relaxed) > 0);
+    assert!(rgb_inputs >= 5);
+    assert_eq!(stats["foreground"], false);
+    let (report, _) = result.unwrap();
+    println!("worker {}", report["workerStop"]);
+    // The fixture ends after five presses including Start.
+    assert_eq!(stats["presses"], 5);
+    assert_eq!(history.len(), 4);
+    assert_eq!(score, "4");
+}
+
 struct Fixture<'a> {
     client: Arc<GshClient>,
     cancel: &'a AtomicBool,

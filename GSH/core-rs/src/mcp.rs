@@ -1,6 +1,6 @@
 //! Shared tool declarations and validation for MCP and GSH-Local.
 use crate::{
-    client::{CallOutput, ClientConfig, GshClient, LiveFrame},
+    client::{CallOutput, ClientConfig, GshClient, LiveFrame, VideoFeed, VideoSample},
     screen::{make_annotate_tool, make_screen_tool, CoreError},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -17,6 +17,9 @@ use std::{
 };
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+#[cfg(windows)]
+mod av1;
 
 fn obj_schema(properties: Value, required: &[&str]) -> Value {
     json!({
@@ -624,6 +627,107 @@ fn image_content(png: &[u8]) -> Value {
     })
 }
 
+// This is a GSH extension, not a standard MCP video content type. The host
+// must opt in to this exact wire format in addition to --live-stream.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VideoEncoding {
+    Rgb,
+    Jpeg(u8),
+    #[cfg(windows)]
+    Av1,
+}
+
+impl VideoEncoding {
+    fn describe(self, fields: &mut Value) {
+        match self {
+            Self::Rgb => fields["encoding"] = json!("rgb24"),
+            #[cfg(windows)]
+            Self::Av1 => {
+                fields["encoding"] = json!("av1");
+                fields["format"] = json!("obu-stream");
+            }
+            Self::Jpeg(quality) => {
+                fields["encoding"] = json!("jpeg");
+                fields["subsampling"] = json!("4:4:4");
+                fields["quality"] = json!(quality);
+            }
+        }
+    }
+}
+
+fn video_request(params: &Value, live: bool) -> Option<(u32, VideoEncoding)> {
+    let caps = &params["capabilities"]["experimental"]["gsh/video"];
+    if !live || caps["version"] != 1 {
+        return None;
+    }
+    let encoding = match caps["encoding"].as_str()? {
+        "rgb24" => VideoEncoding::Rgb,
+        #[cfg(windows)]
+        "av1" if caps.get("format").is_none_or(|v|v=="obu-stream") && av1::installed() => VideoEncoding::Av1,
+        "jpeg" if caps.get("subsampling").is_none_or(|v| v == "4:4:4") => {
+            let quality = match caps.get("quality") {
+                None => 85,
+                Some(n) => n.as_u64().filter(|v| (1..=100).contains(v))? as u8,
+            };
+            VideoEncoding::Jpeg(quality)
+        }
+        _ => return None,
+    };
+    let edge = match caps.get("maxEdge") {
+        None => 480,
+        Some(n) => n.as_u64().filter(|v| (128..=960).contains(v))? as u32,
+    };
+    Some((edge, encoding))
+}
+
+fn video_event(s: VideoSample, encoding: VideoEncoding) -> Option<Value> {
+    #[cfg(windows)]
+    if encoding == VideoEncoding::Av1 {
+        return av1::event(s);
+    }
+    let data = match encoding {
+        #[cfg(windows)]
+        VideoEncoding::Av1 => unreachable!(),
+        VideoEncoding::Rgb => s.rgb,
+        VideoEncoding::Jpeg(quality) => {
+            use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+            let [w,h] = s.extent;
+            let mut bytes = Vec::new();
+            let mut encoder = Encoder::new(&mut bytes, quality);
+            encoder.set_sampling_factor(SamplingFactor::R_4_4_4);
+            encoder.encode(&s.rgb, w.try_into().ok()?, h.try_into().ok()?, ColorType::Rgb).ok()?;
+            bytes
+        }
+    };
+    let mut event = json!({"jsonrpc":"2.0","method":"notifications/gsh/video","params":{
+        "connection":s.connection,"captureEpoch":s.epoch,"version":s.version,
+        "timestamp":s.timestamp_ms,"imageID":s.image_id,"imageSize":s.extent,
+        "size":s.size,"pixels":s.pixels,"data":B64.encode(data)
+    }});
+    encoding.describe(&mut event["params"]);
+    Some(event)
+}
+
+fn stdio_video(out: &Arc<Mutex<io::Stdout>>, edge: u32, encoding: VideoEncoding) -> VideoFeed {
+    let video = out.clone();
+    let fallback = out.clone();
+    VideoFeed {
+        enabled: Arc::new(||true),
+        max_edge: Arc::new(move ||edge),
+        push: Arc::new(move |sample| {
+            // Only the subscription waits. Dropping a lone update on a busy
+            // writer would leave a static window stale indefinitely.
+            let Some(event) = video_event(sample, encoding) else { return false };
+            write_json_line(&video, &event);
+            true
+        }),
+        fallback: Arc::new(move |id| write_json_line(&fallback,&json!({
+            "jsonrpc":"2.0","method":"notifications/gsh/stream",
+            "params":{"connection":id,"mode":"frame","encoding":"png"}
+        }))),
+    }
+}
+
 pub fn run_stdio(opts: McpServerOptions) {
     let windows = cfg!(windows);
     let page_input = windows && !opts.native_input && !opts.isolated_browser;
@@ -720,6 +824,16 @@ pub fn run_stdio(opts: McpServerOptions) {
         match method {
             "ping" => send_reply(&stdout, &id, json!({})),
             "initialize" => {
+                let mut capabilities = json!({"tools":{"listChanged":windows}});
+                if let Some((edge, encoding)) = video_request(&params, windows && opts.live_stream) {
+                    if client.enable_video(stdio_video(&stdout, edge, encoding)) {
+                        capabilities["experimental"] = json!({"gsh/video":{
+                            "version":1,"maxEdge":edge,"maxFps":10,
+                            "fallback":"notifications/gsh/frame"
+                        }});
+                        encoding.describe(&mut capabilities["experimental"]["gsh/video"]);
+                    }
+                }
                 let requested = params.get("protocolVersion").and_then(Value::as_str);
                 let proto = requested
                     .filter(|v| VERSIONS.contains(v))
@@ -737,7 +851,7 @@ pub fn run_stdio(opts: McpServerOptions) {
                     &id,
                     json!({
                         "protocolVersion": proto,
-                        "capabilities": { "tools": { "listChanged": windows } },
+                        "capabilities": capabilities,
                         "serverInfo": { "name": "gsh", "version": "2.0.0-dev" },
                         "instructions": instructions,
                     }),
@@ -800,6 +914,46 @@ pub fn run_stdio(opts: McpServerOptions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_needs_explicit_compatible_opt_in_and_keeps_geometry() {
+        let mut request = json!({"capabilities":{"experimental":{
+            "gsh/video":{"version":1,"encoding":"rgb24","maxEdge":640}
+        }}});
+        assert_eq!(video_request(&request,true),Some((640,VideoEncoding::Rgb)));
+        assert_eq!(video_request(&request,false),None);
+        assert_eq!(video_request(&json!({}),true),None);
+        request["capabilities"]["experimental"]["gsh/video"]["version"]=json!(2);
+        assert_eq!(video_request(&request,true),None);
+        let msg=video_event(VideoSample { connection:1, epoch:2, version:8, timestamp_ms:42,
+            image_id:"v8".into(),size:[100.,80.],pixels:[20.,10.,50.,40.],
+            extent:[1,1],rgb:vec![110,40,51] }, VideoEncoding::Rgb).unwrap();
+        assert_eq!(msg["method"],"notifications/gsh/video");
+        assert_eq!(msg["params"]["pixels"],json!([20.,10.,50.,40.]));
+        assert_eq!(B64.decode(msg["params"]["data"].as_str().unwrap()).unwrap(),[110,40,51]);
+    }
+
+    #[test]
+    fn jpeg_video_is_444_even_below_quality_90() {
+        let mut request = json!({"capabilities":{"experimental":{
+            "gsh/video":{"version":1,"encoding":"jpeg"}
+        }}});
+        let (edge, encoding) = video_request(&request, true).unwrap();
+        assert_eq!((edge,encoding),(480,VideoEncoding::Jpeg(85)));
+        let caps = &mut request["capabilities"]["experimental"]["gsh/video"];
+        caps["subsampling"] = json!("4:2:0");
+        assert!(video_request(&request, true).is_none());
+        let event = video_event(VideoSample {
+            connection:1,epoch:2,version:8,timestamp_ms:42,image_id:"v8".into(),
+            size:[32.,20.],pixels:[0.,0.,32.,20.],extent:[17,13],rgb:vec![42;17*13*3],
+        },encoding).unwrap();
+        let data = B64.decode(event["params"]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(event["params"]["subsampling"],"4:4:4");
+        let sof = data.windows(2).position(|w| w == [0xff,0xc0]).unwrap();
+        assert_eq!(&data[sof+5..sof+10], &[0,13,0,17,3]);
+        // Each component in the baseline JPEG frame has H=1 and V=1.
+        for offset in [11,14,17] { assert_eq!(data[sof+offset],0x11); }
+    }
 
     #[test]
     fn only_authorized_windows_schema_offers_system_audio() {

@@ -71,6 +71,7 @@
 |---|---|
 | `move` | 当前图的千分坐标 `x,y`，按裁剪和缩放换算。可选 `durationMs`。网页只能移动到文档区域。 |
 | `moveBy` | 有符号整数 `dx,dy`，至少提供一轴。按窗口像素或系统相对输入量移动，不按 PNG 缩放。虚拟指针尚无位置时从窗口中心起算。可选 `durationMs`。 |
+| `look` | 单独调用 `{"op":"look","x":750,"y":350}`，用真实相对鼠标移动将图中的静止特征转到窗口中心。仅适用于已在前台、指针隐藏且居中的单窗。无点击。 |
 | `down`、`up`、`click` | 在当前位置按下、释放、点击。附带 `x,y` 时先移动到该点。默认左键。`button` 可传 `left/middle/right/back/forward` 或对应编号 1 至 5。其他正整数取决于 `supportedButtons`。`click.count` 可为 1 或 2。 |
 | `scroll` | 可指定 `x,y`，否则使用当前位置。虚拟指针尚无位置时取视口中心。`dx` 正向右，`dy` 正向下。Windows 原生路径每格 120，网页用 CSS 像素。 |
 | `keyDown`、`keyUp`、`key` | `key` 是物理键名，如 `KeyA`、`ShiftLeft`、`ControlRight`、`Digit1`、`Numpad0`、`F1` 至 `F24`。也支持 `ctrl`、`shift`、`esc` 等别名。Windows 还可用扫描码 `scan:0x1E` 或虚拟键 `vk:0x41`。网页不接收这两种原始码。 |
@@ -95,6 +96,8 @@
 
 ### 相对移动的实测边界
 
+`look` 适用于视角随鼠标移动、准星固定的场景。画面中的 `hiddenCenterCursor:true` 只说明系统指针隐藏且位于前台窗口中心附近。选择有辨识度的静止特征，工具先小幅移动，再根据特征位移修正，最多移动五段。取景须覆盖窗口中心附近，否则用 `vision {"action":"view","full":true}` 重新选点。失焦、几何变化、目标丢失或移动方向不符都会停止。此时可能已经移动，先检查 `lookSteps` 和最新画面。若有 `viewError`，先重新取景。返回的 `centered:true` 只表示跟踪到的图像特征接近窗口中心。相似图案、动态物体和遮挡都可能造成误判。
+
 `window` 的 `moveBy` 更新虚拟指针并投递窗口消息。`system` 则向 Windows 发送相对鼠标输入。一次 2560×1440 的 Aimlabs Gridshot 练习场测试中，游戏在前台，系统输入连续命中 5 次，界面显示 731 分、100% 命中率，主动按 Esc 前未退回菜单。同一游戏位于前台时，窗口消息已发出，但未观察到视角转动。没有验证游戏在后台时能否转向。
 
 ### 控件与画面
@@ -118,6 +121,24 @@
 - 普通原生窗口关闭了 UIA 自动聚焦（`SetAutoSetFocus(false)`）。后台自动通道对普通左键单击优先使用命中处的可访问控件动作或设置编辑框插入点，回执的 `clickVia` 标明实际方式。`via:"ax"` 只接受无障碍动作。没有可用控件动作时，普通模式可向目标窗口定向发送鼠标消息，支持 `via:"mouse"` 和拖动。隔离浏览器禁止原生鼠标按下及拖动，返回 `background_input_only`。应用仍可能自行弹窗或改变前台，无法保证所有程序都不打断用户。
 - 单窗连接和普通临时浏览器默认 `backgroundOnly:false`，即使目标进入前台也继续操作原窗口。使用 `--isolated-browser` 或 `--page-input` 启用隔离浏览器后，`backgroundOnly:true`，目标已在前台时返回 `target_foreground`。
 - 当滚轮坐标被其他窗口遮挡时，后台自动通道对无修饰键的垂直滚动自动通过 UIA 垂直滚动比例回退（无唯一目标时明确报错）。
+
+## 可选的窗口视频
+
+启动 `gsh-mcp.exe --live-stream` 后，默认继续推送 `notifications/gsh/frame`，内容为原有的 `pngBase64`。不加该选项时不会推送。支持视频的宿主可以在 MCP 的 `initialize` 请求中传入以下 `params.capabilities`。它是 GSH 的实验扩展，需要宿主显式支持。
+
+```json
+{"experimental":{"gsh/video":{"version":1,"encoding":"jpeg","subsampling":"4:4:4","quality":85,"maxEdge":480}}}
+```
+
+仅当服务端在 `capabilities.experimental["gsh/video"]` 中确认版本和编码，才可接收 `notifications/gsh/video`。最长边可选 128 至 960，默认 480。仅推送已连接窗口的变化画面，最高 10 Hz。每条通知包含 `connection`、`captureEpoch`、`version`、`timestamp`（Unix 毫秒）、`imageID`、`imageSize`、`size`、`pixels`、`encoding` 和 `data`。视频不改写工具的坐标基准。连接、捕获代次或取景改变时应丢弃之前的缓存。
+
+对 `data` 做 Base64 解码后，`jpeg` 模式得到一张独立 JPEG，固定 4:4:4，`quality` 可选 1 至 100，默认 85。需要原始像素可改用 `"encoding":"rgb24"` 并省略质量和采样参数，按 `imageSize` 的宽高读取 RGB 三字节像素，无行填充。两种模式都保留原来的 PNG 工具截图，精细观察可调用 `vision view`。本地 Engine 直接使用 RGB，不经此编码器。
+
+带宽受限且客户端能连续解码 AV1 时，可请求 `{"version":1,"encoding":"av1","format":"obu-stream"}`。请将 `gsh-av1.exe` 保留在服务端同一目录。编码器通过 Windows Media Foundation 使用硬件编码，启动需要额外时间。协商成功只表示服务端支持该协议，驱动或尺寸不受支持时会切回 PNG 实时帧。
+
+每条 AV1 通知的 `data` 解码后是一段裸 OBU 数据。按 `index` 递增送入同一个解码器。首条从 0 开始且 `keyFrame` 为真。序号重置时重新初始化解码器，丢包后等待关键帧。编码采用 4:2:0，奇数宽高在右侧或底部补齐。将解码结果从 `codedSize` 裁回 `imageSize` 后再映射坐标。精细任务仍可使用 PNG 工具截图。
+
+已协商视频但助手缺少支持、取景过窄或传输失败时，会收到 `notifications/gsh/stream`，其中 `mode` 为 `frame`，随后沿用实时帧订阅。视频和工具消息共用 stdio，宿主应持续读取。视频推理、画质选择和 API 适配由消费端负责。音频权限和原有工具接口不变。
 
 ## 构建、测试与注册
 

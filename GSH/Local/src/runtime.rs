@@ -2,7 +2,7 @@
 //! Keeps inference orchestration, MCP I/O, and PNG decoding off the window thread
 //! with zero Node worker process or base64 screenshot IPC overhead.
 use base64::{engine::general_purpose::STANDARD, Engine};
-use gsh_local_engine::assistant::{Assistant, EnginePaths};
+use gsh_local_engine::assistant::{Assistant, EnginePaths, NativeRecording};
 use serde_json::{json, Value};
 use std::{
     env, io,
@@ -201,6 +201,10 @@ impl Runtime {
 
     pub fn input_sender(&self) -> Sender<Value> {
         self.input.clone()
+    }
+
+    pub fn start_native_recording(&self, session: &str, model: &str) -> Option<NativeRecording> {
+        self.assistant.start_native_recording(session, model)
     }
 }
 

@@ -30,6 +30,9 @@ use std::{
 };
 
 mod actions;
+mod look;
+mod video;
+pub use video::{VideoFeed, VideoSample};
 mod worker;
 pub use actions::uncertain_dispatch;
 pub use worker::{WorkerSession, WorkerSubmission, WorkerWatch};
@@ -647,6 +650,9 @@ struct PageSession {
 
 struct Connection {
     id: u64,
+    observations: Option<video::Observations>,
+    video_rgb: bool,
+    video_delta: bool,
     sync: Arc<(Mutex<SyncState>, Condvar)>,
     channel: Arc<NativeChannel>,
     session: String,
@@ -767,6 +773,7 @@ impl Drop for StreamSamplingGuard<'_> {
 }
 
 struct FirstFeedbackOpts {
+    opportunistic: bool,
     filter: Option<Value>,
     context: Option<Value>,
     include_image: bool,
@@ -803,6 +810,9 @@ struct BrowserPrepared {
 
 pub struct GshClient {
     config: ClientConfig,
+    control_feedback: bool,
+    video_observations: bool,
+    video: std::sync::OnceLock<VideoFeed>,
     action_animations: AtomicBool,
     helper: PathBuf,
     job: Option<JobGroup>,
@@ -818,6 +828,9 @@ impl GshClient {
         let job = JobGroup::new().ok();
         Self {
             config,
+            control_feedback: false,
+            video_observations: false,
+            video: std::sync::OnceLock::new(),
             action_animations: AtomicBool::new(anim),
             helper,
             job,
@@ -834,6 +847,19 @@ impl GshClient {
         self
     }
 
+    /// Include controls with the initial image and after semantic actions or
+    /// point clicks. Existing feedback options take precedence.
+    pub fn with_control_feedback(mut self) -> Self {
+        self.control_feedback = true;
+        self
+    }
+
+    /// Opt into RGB delivery for subsequent connections. The original live
+    /// frame callback remains the fallback for older or unavailable helpers.
+    pub fn enable_video(&self, feed: VideoFeed) -> bool {
+        WINDOWS && self.config.on_live_frame.is_some() && self.video.set(feed).is_ok()
+    }
+
     pub fn set_action_animations(&self, enabled: bool) {
         self.action_animations.store(WINDOWS && enabled, Ordering::Relaxed);
     }
@@ -844,6 +870,16 @@ impl GshClient {
 
     pub fn is_connected(&self) -> bool {
         self.current.lock().unwrap().is_some()
+    }
+
+    /// Use with enable_video for an embedded consumer that reads RGB receipts.
+    pub fn with_video_observations(mut self) -> Self {
+        self.video_observations = true;
+        self
+    }
+
+    pub fn video_observation(&self, id: &str) -> Option<Arc<VideoSample>> {
+        self.current_conn()?.observations.as_ref()?.get(id)
     }
 
     /// Fire-and-forget overlay animation / HUD banner on the connected window.
@@ -1176,11 +1212,17 @@ impl GshClient {
         let explicit_wait = tool == "screen" && args.get("waitMs").is_some();
         let mut screen_plan = None;
         let mut actions = None;
+        let mut clicked = false;
         if tool == "screen" {
             let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
             let input = normalize_call("screen", &args)?;
+            clicked = input["actions"].as_array().is_some_and(|steps|
+                steps.iter().any(|s|s["op"]=="click" && s["x"].is_number() && s["y"].is_number()));
 
             let has_page = c.page_session.lock().unwrap().is_some();
+            if input["actions"].as_array().is_some_and(|a| a.iter().any(|e| e["op"] == "look")) {
+                return look::run(&c, &input, has_page, cancel);
+            }
             let frame_meta = c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta);
             let frame = frame_meta.as_ref();
             let direct = matches!(input["via"].as_str(), Some("ax"))
@@ -1375,11 +1417,13 @@ impl GshClient {
 
         // Keep the image contract independent of the caller. Semantic adapters
         // are requested explicitly, including by the embedded local model.
-        let first_controls = if connection && (compact || matches!(feedback_str, Some("controls" | "both"))) {
+        let implicit_controls = self.control_feedback && feedback_val.is_none();
+        let first_controls = if connection && (implicit_controls || compact || matches!(feedback_str, Some("controls" | "both"))) {
             Some(FirstFeedbackOpts {
+                opportunistic: implicit_controls && !compact,
                 filter: filter.clone(),
                 context: if compact { Some(options.clone()) } else { None },
-                include_image: feedback_str == Some("both"),
+                include_image: implicit_controls || feedback_str == Some("both"),
                 document: options.get("document").and_then(Value::as_bool),
             })
         } else {
@@ -1433,12 +1477,29 @@ impl GshClient {
         }
         {
             c.needs_view.store(true, Ordering::Relaxed);
-            match sample_conn(&c, cancel, true) {
+            let shot = if feedback_val.is_none() {
+                video::observation(&c, cancel)
+            } else {
+                sample_conn(&c, cancel, true)
+            };
+            match shot {
                 Ok(shot) => {
                     let frame_meta = c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta);
                     let change_rect = raw_change
                         .and_then(|rc| frame_meta.as_ref().and_then(|fm| source_rect_to_image_units(rc, fm)));
                     result.merge_output(shot);
+                    if implicit_controls && (tool == "control" || clicked && result.data["hiddenCenterCursor"] != true)
+                        && (result.png.is_some() || result.data["video"] == true) && !cancel.load(Ordering::Relaxed)
+                    {
+                        // Keep the original action outcome intact even if a
+                        // transient accessibility provider fails after input.
+                        if let Ok(ctrl) = controls_conn(&c, None, cancel, None) {
+                            if let Some(items) = ctrl["items"].as_array() {
+                                result.data["items"] = json!(items);
+                                result.data["controlsComplete"] = json!(ctrl["complete"] == true && ctrl["omitted"] == 0);
+                            }
+                        }
+                    }
                     project_image_bounds(&mut result, frame_meta.as_ref());
                     if let Some(cr) = change_rect {
                         result.merge_json(json!({ "changeRect": cr }));
@@ -1604,6 +1665,9 @@ impl GshClient {
             }
             if WINDOWS {
                 out.insert("backgroundOnly".into(), json!(c.background_only));
+                if info["hiddenCenterCursor"] == true {
+                    out.insert("hiddenCenterCursor".into(), json!(true));
+                }
                 if let Some(v) = info.get("foreground") {
                     out.insert("foreground".into(), v.clone());
                 }
@@ -1932,6 +1996,10 @@ impl GshClient {
             let init_size = parse_f64_2(&st["size"]);
             Ok(Arc::new(Connection {
                 id: conn_id,
+                video_rgb: video::supported(&st),
+                video_delta: st["features"].as_array().is_some_and(|v|v.iter().any(|s|s=="video-rgb-golden.v1")),
+                observations: self.video.get().filter(|_| self.video_observations && video::supported(&st))
+                    .cloned().map(video::Observations::new),
                 sync: self.sync.clone(),
                 channel: Arc::clone(&channel),
                 session,
@@ -2025,10 +2093,11 @@ impl GshClient {
                 next.document.store(document, Ordering::Relaxed);
                 // Image-only clients do not need control enumeration or a
                 // successful accessibility tree to see a rendered webpage.
-                if first_controls.is_none() && !prep.same_tab {
+                let require_controls = first_controls.is_some_and(|o| !o.opportunistic);
+                if !require_controls && !prep.same_tab {
                     sleep_until_cancel(80, cancel, Some(&next.abort))?;
                 }
-                while first_controls.is_some() {
+                while require_controls {
                     match next.read(json!({ "op": "ax", "document":document }), cancel) {
                         Ok(s) => {
                             if cancel.load(Ordering::Relaxed) {
@@ -2168,6 +2237,8 @@ impl GshClient {
         };
         let current = Arc::clone(&self.current);
         let sync = Arc::clone(&self.sync);
+        let video = self.video.get().cloned();
+        if let Some(obs) = &c.observations { obs.start(); }
         thread::spawn(move || {
             let is_current = || {
                 current
@@ -2185,6 +2256,16 @@ impl GshClient {
                 .map(|r| r.version).unwrap_or(0);
             let mut last_pushed_at: Option<Instant> = None;
             let cancel = Arc::clone(&c.abort);
+            let mut switching = video.is_some();
+            let mut baseline = None;
+            if let Some(feed) = video {
+                if c.video_rgb {
+                    if video::pump(&c, &feed, &is_current) { return; }
+                    if cancel.load(Ordering::Relaxed) || !is_current() { return; }
+                }
+                if let Some(obs) = &c.observations { obs.stop(); }
+                (feed.fallback)(c.id);
+            }
 
             while !cancel.load(Ordering::Relaxed) && is_current() {
                 let want_rect = c.tail.lock().unwrap().rect;
@@ -2205,6 +2286,12 @@ impl GshClient {
                     }
                     if let Ok(r) = c.read(req, &cancel) {
                         subscription = r["subscription"].as_str().map(str::to_string);
+                        if switching && subscription.is_some() {
+                            // A repaint between video failure and subscribe is
+                            // already in the baseline. It may be the last one.
+                            baseline = r["baseline"].as_u64().filter(|&v| v > last_pushed_version);
+                            switching = false;
+                        }
                         cursor = 0;
                         renew_at = Instant::now() + Duration::from_secs(100);
                         subscribed_rect = want_rect;
@@ -2220,8 +2307,13 @@ impl GshClient {
                     }
                 }
                 let sub_id = subscription.clone().unwrap();
+                if baseline.is_some() && is_busy() {
+                    let _ = sleep_until_cancel(25, &cancel, None);
+                    continue;
+                }
                 let batch = c.read(
-                    json!({ "op": "next", "subscription": sub_id, "since": cursor, "waitMs": 2000 }),
+                    json!({ "op": "next", "subscription": sub_id, "since": cursor,
+                        "waitMs": if baseline.is_some() { 0 } else { 2000 } }),
                     &cancel,
                 );
                 if cancel.load(Ordering::Relaxed) || !is_current() {
@@ -2237,7 +2329,7 @@ impl GshClient {
                     continue;
                 };
                 let next_cursor = batch["cursor"].as_u64().unwrap_or(cursor);
-                if next_cursor == cursor {
+                if next_cursor == cursor && baseline.is_none() {
                     continue;
                 }
                 cursor = next_cursor;
@@ -2246,11 +2338,12 @@ impl GshClient {
                     .as_array()
                     .and_then(|a| a.last())
                     .and_then(|e| e["version"].as_u64())
+                    .or(baseline)
                     .unwrap_or(0);
 
                 // Coalesce burst repaints (e.g. scrolling/animation) with a short quiet window.
                 let settle_until = Instant::now() + Duration::from_millis(360);
-                while Instant::now() < settle_until && !cancel.load(Ordering::Relaxed) && is_current() {
+                while baseline.is_none() && Instant::now() < settle_until && !cancel.load(Ordering::Relaxed) && is_current() {
                     let Ok(more) = c.read(
                         json!({ "op": "next", "subscription": sub_id, "since": cursor, "waitMs": 120 }),
                         &cancel,
@@ -2290,6 +2383,7 @@ impl GshClient {
                 if cancel.load(Ordering::Relaxed) || !is_current() || is_busy() {
                     continue;
                 }
+                let catch_up = baseline.take();
                 let observed_version = c
                     .tail
                     .lock()
@@ -2314,6 +2408,7 @@ impl GshClient {
                 {
                     let mut st = sync.0.lock().unwrap();
                     if st.busy || cancel.load(Ordering::Relaxed) || !is_current() {
+                        baseline = catch_up;
                         continue;
                     }
                     st.stream_sampling = true;
@@ -2390,6 +2485,9 @@ fn sample_conn(c: &Connection, cancel: &AtomicBool, refresh: bool) -> Result<Cal
     }
     c.needs_view.store(false, Ordering::Relaxed);
     let mut m = Map::new();
+    if out.hidden_center_cursor {
+        m.insert("hiddenCenterCursor".into(), json!(true));
+    }
     if let Some(id) = out.image_id {
         m.insert("imageID".into(), json!(id));
     }
@@ -3571,9 +3669,8 @@ impl ConnProgramIo<'_> {
                         format!("{verb} · {short_name}")
                     };
                     if let Some(r) = norm_rect {
-                        let center = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
-                        glide_to_target(self.conn, true, center, Some(r), None, cancel)
-                            .map_err(|e| ProgramStepError::code(e.code))?;
+                        // The overlay animates approach and impact together on
+                        // the receipt. Do not sleep on the control input path.
                         pending_fx = Some(json!({ "kind": if is_chk { "check" } else { "click" }, "rect": r, "label": label }));
                     } else {
                         pending_fx = Some(json!({ "kind": "banner", "text": label }));
@@ -3730,12 +3827,12 @@ fn find_labels(scan: &Value, query: &str, filter: Option<&Value>) -> Value {
 }
 
 fn add_image_bounds(out: &mut CallOutput, c: &Connection) {
-    let frame = out.png.as_ref().and_then(|_| c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta));
+    let frame = c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta);
     project_image_bounds(out, frame.as_ref());
 }
 
 fn project_image_bounds(out: &mut CallOutput, frame: Option<&FrameMeta>) {
-    let frame = frame.filter(|frame| out.png.is_some() && out.data["imageID"] == frame.image_id);
+    let frame = frame.filter(|frame| (out.png.is_some() || out.data["video"] == true) && out.data["imageID"] == frame.image_id);
     for field in ["matches", "candidates", "items"] {
         let Some(rows) = out.data.get_mut(field).and_then(Value::as_array_mut) else { continue };
         for row in rows {
@@ -4003,7 +4100,8 @@ fn first_feedback(
         }
     };
     if opts.include_image {
-        let mut shot = sample_conn(c, cancel, true)?;
+        let mut shot = if opts.opportunistic { video::observation(c, cancel)? }
+            else { sample_conn(c, cancel, true)? };
         shot.merge_json(data);
         Ok(shot)
     } else {

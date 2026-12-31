@@ -7,6 +7,7 @@ pub(super) struct Batch {
     steps: Vec<Vec<Value>>,
     last_click: Option<(usize, [i64; 2])>,
     wait: Option<u64>,
+    pub(super) look_epoch: Option<u64>,
 }
 
 // Native pointer state uses full-source fractions. Report it on the same
@@ -170,6 +171,7 @@ pub(super) fn check_fields(action: &Value, index: usize) -> Result<(), CoreError
     let op = action["op"].as_str().unwrap_or("");
     let allowed: &[&str] = match op {
         "move" => &["x", "y", "durationMs"],
+        "look" if WINDOWS => &["x", "y"],
         "moveBy" => &["dx", "dy", "durationMs"],
         "scroll" => &["x", "y", "dx", "dy"],
         "drag" => &["x", "y", "toX", "toY", "durationMs", "button"],
@@ -232,6 +234,7 @@ pub(super) fn compile(
         steps: vec![],
         last_click: None,
         wait: input.get("waitMs").map(|v| time(Some(v))).transpose()?,
+        look_epoch: None,
     };
     let actions = input["actions"]
         .as_array()
@@ -1062,6 +1065,14 @@ fn dispatch(c: &Connection, mut batch: Batch, animations: bool, wait: u64, cance
         let epoch = status["captureEpoch"]
             .as_u64()
             .ok_or_else(|| CoreError::new("capture_changed"))?;
+        if let Some(expected) = batch.look_epoch {
+            if status["exactForeground"] != true {
+                return Err(CoreError::new("system_foreground_required"));
+            }
+            if epoch != expected {
+                return Err(CoreError::new("capture_changed"));
+            }
+        }
         if s.route != batch.via {
             *s = State {
                 route: batch.via.clone(),
@@ -1088,6 +1099,17 @@ fn dispatch(c: &Connection, mut batch: Batch, animations: bool, wait: u64, cance
             s.sync(&r);
             r
         };
+        if batch.look_epoch.is_some() {
+            if s.held() {
+                return Err(CoreError::new("input_route_held"));
+            }
+            // The cursor may have been unlocked during image matching.
+            // The native system route also checks focus for each packet.
+            let current = c.read(json!({"op":"status"}), cancel)?;
+            if current["hiddenCenterCursor"] != true {
+                return Err(CoreError::new("center_cursor_not_detected"));
+            }
+        }
         // Resolve an unpositioned wheel only after syncing the actual route.
         // Keep the move and wheel in one logical step and expose both receipts.
         if s.pos.is_none() && s.route != "system" {
@@ -1158,7 +1180,13 @@ fn dispatch(c: &Connection, mut batch: Batch, animations: bool, wait: u64, cance
             step = i + 1;
             let point = group.first().filter(|e| e["op"] == "move" && group.len() > 1)
                 .map(|e| [e["x"].as_f64().unwrap(), e["y"].as_f64().unwrap()]);
-            if let Some(p) = point.filter(|_| animations && !s.held()) {
+            let system_pointer = WINDOWS && s.route == "system";
+            // A system pointer may be captured by the application. Never
+            // simulate a flight to an absolute target or add movement packets.
+            // A Windows click receipt already animates the approach and impact.
+            // Drags still need the pre-positioning before button-down.
+            let click = WINDOWS && group.get(1).is_some_and(|e| e["op"] == "click");
+            if let Some(p) = point.filter(|_| animations && !click && !s.held() && !system_pointer) {
                 glide_to_target(c, true, p, None, None, cancel)?;
             }
             for (event_index, e) in group.iter().enumerate() {
@@ -1211,6 +1239,7 @@ fn dispatch(c: &Connection, mut batch: Batch, animations: bool, wait: u64, cance
                         _ => None,
                     };
                     if let Some(mut fx) = fx {
+                        if system_pointer { fx["systemPointer"] = json!(true); }
                         if let Some([x,y]) = s.pos {
                             fx["x"] = json!(x);
                             fx["y"] = json!(y);
@@ -1295,7 +1324,11 @@ fn dispatch(c: &Connection, mut batch: Batch, animations: bool, wait: u64, cance
             } else {
                 Value::Null
             };
-            out["hint"] = json!("Input may be incomplete. Check the target before repeating any action.");
+            out["hint"] = if err.code == "system_foreground_required" {
+                json!("System input requires the connected window in the foreground. Input may be incomplete. Recheck vision status and the current frame before retrying.")
+            } else {
+                json!("Input may be incomplete. Check the target before repeating any action.")
+            };
         }
         // A handover transfers the same connection and its held gesture.
         // A user interruption, cancellation or delivery error still releases.

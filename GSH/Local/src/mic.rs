@@ -202,20 +202,37 @@ impl Recorder {
                     }
                 }
 
+                let append = |slice: &[u8]| {
+                    let (n, full) = {
+                        let mut pcm = pcm_c.lock().unwrap();
+                        let n = slice.len().min(MAX_PCM_BYTES - pcm.len());
+                        pcm.extend_from_slice(&slice[..n]);
+                        (n, pcm.len() == MAX_PCM_BYTES)
+                    };
+                    if let Some(callback) = callback_c.as_ref().filter(|_| n > 0) {
+                        callback(&slice[..n]);
+                    }
+                    full
+                };
+                // Completion events can coalesce. The oldest queued buffer may
+                // be the last array element even when buffer zero is ready.
+                let mut next = 0;
                 let mut idle_ticks = 0u32;
                 while fail_msg.is_none() && !stop_c.load(Ordering::Acquire) {
                     WaitForSingleObject(ev, 100);
                     let mut full = false;
                     let mut got_audio = false;
-                    for i in 0..NUM_BUFS {
+                    for _ in 0..NUM_BUFS {
+                        let i = next;
                         if !queued[i] {
-                            continue;
+                            break;
                         }
                         let p = hdr_ptrs[i];
                         let flags = ptr::read_volatile(ptr::addr_of!((*p).dw_flags));
                         if (flags & WHDR_DONE) == 0 {
-                            continue;
+                            break;
                         }
+                        next = (next + 1) % NUM_BUFS;
                         queued[i] = false;
                         let n = (ptr::read_volatile(ptr::addr_of!((*p).dw_bytes_recorded)) as usize)
                             .min(BUF_BYTES);
@@ -226,17 +243,9 @@ impl Recorder {
                             let data_ptr = ptr::read_volatile(ptr::addr_of!((*p).lp_data));
                             let slice = std::slice::from_raw_parts(data_ptr, n);
                             level_c.store(rms_level(slice), Ordering::Relaxed);
-                            if let Some(callback) = callback_c.as_ref() {
-                                callback(slice);
-                            }
-                            if let Ok(mut guard) = pcm_c.lock() {
-                                let room = MAX_PCM_BYTES.saturating_sub(guard.len());
-                                if room > 0 {
-                                    guard.extend_from_slice(&slice[..n.min(room)]);
-                                }
-                                if guard.len() >= MAX_PCM_BYTES {
-                                    full = true;
-                                }
+                            full = append(slice);
+                            if full {
+                                break;
                             }
                         }
                         if !stop_c.load(Ordering::Acquire) && !full {
@@ -264,7 +273,8 @@ impl Recorder {
                 let _ = waveInStop(hwi);
                 let _ = waveInReset(hwi);
                 // Drain only buffers that were still queued when waveInReset returned them.
-                for i in 0..NUM_BUFS {
+                for offset in 0..NUM_BUFS {
+                    let i = (next + offset) % NUM_BUFS;
                     let p = hdr_ptrs[i];
                     if queued[i] {
                         let flags = ptr::read_volatile(ptr::addr_of!((*p).dw_flags));
@@ -273,15 +283,7 @@ impl Recorder {
                         if n > 0 && (flags & WHDR_DONE) != 0 {
                             let data_ptr = ptr::read_volatile(ptr::addr_of!((*p).lp_data));
                             let slice = std::slice::from_raw_parts(data_ptr, n);
-                            if let Some(callback) = callback_c.as_ref() {
-                                callback(slice);
-                            }
-                            if let Ok(mut guard) = pcm_c.lock() {
-                                let room = MAX_PCM_BYTES.saturating_sub(guard.len());
-                                if room > 0 {
-                                    guard.extend_from_slice(&slice[..n.min(room)]);
-                                }
-                            }
+                            append(slice);
                         }
                         queued[i] = false;
                     }
@@ -321,13 +323,11 @@ impl Recorder {
         self.finished.load(Ordering::Acquire)
     }
 
-    pub fn take_error(&self) -> Option<String> {
-        self.error.lock().ok().and_then(|mut g| g.take())
-    }
-
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(mut self) -> (Vec<u8>, Option<String>) {
         self.stop_inner();
-        self.pcm.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+        let error = self.error.lock().ok().and_then(|mut g| g.take());
+        let pcm = self.pcm.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+        (pcm, error)
     }
 
     fn stop_inner(&mut self) {

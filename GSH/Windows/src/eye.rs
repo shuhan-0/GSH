@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     rc::Rc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone)]
@@ -15,6 +15,7 @@ struct Mark {
     surface: Rc<Surface>,
     version: u64,
     frame: u64,
+    timestamp_ms: u64,
 }
 
 struct Watch {
@@ -104,6 +105,15 @@ impl Eye {
     pub fn size(&self) -> Option<Size> {
         self.current.as_ref().map(|m| m.surface.size)
     }
+    pub fn video_source(&self) -> Option<(Value, &Surface)> {
+        let mark = self.current.as_ref()?;
+        let mut info = self.info(mark);
+        info["timestampMs"] = json!(mark.timestamp_ms);
+        Some((info, &mark.surface))
+    }
+    pub fn version(&self) -> u64 {
+        self.version
+    }
     pub fn clear(&mut self) {
         if self.current.take().is_some() {
             self.epoch += 1;
@@ -147,6 +157,10 @@ impl Eye {
         size: Size,
     ) -> Result<()> {
         self.frame += 1;
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
         if self.size().is_some_and(|s| s != size) {
             self.clear()
         }
@@ -170,6 +184,7 @@ impl Eye {
             surface: change.surface,
             frame: self.frame,
             version: self.version,
+            timestamp_ms,
         };
         let info = self.info(&mark);
         let mut event = info.clone();

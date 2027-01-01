@@ -7,7 +7,6 @@ pub(super) struct Batch {
     steps: Vec<Vec<Value>>,
     last_click: Option<(usize, [i64; 2])>,
     wait: Option<u64>,
-    pub(super) look_epoch: Option<u64>,
 }
 
 // Native pointer state uses full-source fractions. Report it on the same
@@ -171,7 +170,6 @@ pub(super) fn check_fields(action: &Value, index: usize) -> Result<(), CoreError
     let op = action["op"].as_str().unwrap_or("");
     let allowed: &[&str] = match op {
         "move" => &["x", "y", "durationMs"],
-        "look" if WINDOWS => &["x", "y", "trackMs"],
         "moveBy" => &["dx", "dy", "durationMs"],
         "scroll" => &["x", "y", "dx", "dy"],
         "drag" => &["x", "y", "toX", "toY", "durationMs", "button"],
@@ -234,7 +232,6 @@ pub(super) fn compile(
         steps: vec![],
         last_click: None,
         wait: input.get("waitMs").map(|v| time(Some(v))).transpose()?,
-        look_epoch: None,
     };
     let actions = input["actions"]
         .as_array()
@@ -1065,14 +1062,6 @@ fn dispatch(c: &Connection, mut batch: Batch, animations: bool, wait: u64, cance
         let epoch = status["captureEpoch"]
             .as_u64()
             .ok_or_else(|| CoreError::new("capture_changed"))?;
-        if let Some(expected) = batch.look_epoch {
-            if status["exactForeground"] != true {
-                return Err(CoreError::new("system_foreground_required"));
-            }
-            if epoch != expected {
-                return Err(CoreError::new("capture_changed"));
-            }
-        }
         if s.route != batch.via {
             *s = State {
                 route: batch.via.clone(),
@@ -1099,17 +1088,6 @@ fn dispatch(c: &Connection, mut batch: Batch, animations: bool, wait: u64, cance
             s.sync(&r);
             r
         };
-        if batch.look_epoch.is_some() {
-            if s.held() {
-                return Err(CoreError::new("input_route_held"));
-            }
-            // The cursor may have been unlocked during image matching.
-            // The native system route also checks focus for each packet.
-            let current = c.read(json!({"op":"status"}), cancel)?;
-            if current["hiddenCenterCursor"] != true {
-                return Err(CoreError::new("center_cursor_not_detected"));
-            }
-        }
         // Resolve an unpositioned wheel only after syncing the actual route.
         // Keep the move and wheel in one logical step and expose both receipts.
         if s.pos.is_none() && s.route != "system" {

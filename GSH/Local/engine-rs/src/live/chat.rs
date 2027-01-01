@@ -53,9 +53,6 @@ fn observation(raw: &str) -> String {
     let Ok(Value::Object(mut data)) = serde_json::from_str(raw) else {
         return safe(raw);
     };
-    if let Some(Value::Array(steps)) = data.remove("lookSteps") {
-        data.insert("corrections".into(), json!(steps.len()));
-    }
     if data.get("done") == Some(&json!(1)) && data.get("ok") == Some(&Value::Bool(true)) {
         for key in [
             "receipts",
@@ -81,15 +78,6 @@ pub(super) fn assistant(model: &str, fast: bool) -> String {
     format!("{END}{ASSISTANT}{thinking}")
 }
 
-pub(super) fn supports_look(tools: &[Value]) -> bool {
-    tools.iter().any(|d| {
-        d["name"] == "screen"
-            && d["inputSchema"]["properties"]["op"]["enum"]
-                .as_array()
-                .is_some_and(|ops| ops.iter().any(|op| op == "look"))
-    })
-}
-
 impl LiveModel {
     pub(super) fn system_turn(
         &self,
@@ -108,10 +96,6 @@ impl LiveModel {
             system.push_str("\n\n# Tools\n\nYou may call the following functions:\n<tools>\n");
             if tools.iter().any(|d| d["name"] == "control") {
                 system.push_str(r#"{"type":"function","function":{"name":"press","description":"Activate a visible button or link by exact name. Prefer this over coordinates for named buttons.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"#);
-                system.push('\n');
-            }
-            if supports_look(tools) {
-                system.push_str(r#"{"type":"function","function":{"name":"look","description":"For a fixed crosshair and hiddenCenterCursor only. Turn the camera toward the stationary feature at image x,y (0..1000). Uses real relative movement with visual feedback. Never clicks. Check centered.","parameters":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}}}"#);
                 system.push('\n');
             }
             let mut ordered = tools.iter().collect::<Vec<_>>();
@@ -258,7 +242,6 @@ fn parse_chat(body: &str, defs: &[Value]) -> Result<ParsedCall, String> {
                 d["name"]
                     == match name {
                         "press" => "control",
-                        "look" => "screen",
                         _ => name,
                     }
             })
@@ -291,22 +274,6 @@ fn parse_chat(body: &str, defs: &[Value]) -> Result<ParsedCall, String> {
         let args = v["arguments"].as_object().ok_or("Missing tool arguments")?;
         (name.to_owned(), args.clone())
     };
-    if name == "look"
-        && supports_look(defs)
-        && args.len() == 2
-        && ["x", "y"].iter().all(|k| {
-            args.get(*k)
-                .and_then(Value::as_u64)
-                .is_some_and(|x| x <= 1000)
-        })
-    {
-        let mut args = args;
-        args.insert("op".into(), json!("look"));
-        return Ok(ParsedCall {
-            name: "screen".into(),
-            args,
-        });
-    }
     if name == "press"
         && defs.iter().any(|t| t["name"] == "control")
         && args.len() == 1
@@ -336,107 +303,6 @@ pub(super) struct Proposal {
     image_id: Option<String>,
 }
 
-// Only a camera vote and a complete point from this request can dispatch.
-pub(super) struct Camera {
-    pub sample: Arc<gsh_core::client::VideoSample>,
-    pub decision: String,
-    start: Instant,
-}
-
-impl Camera {
-    pub fn start(sample: Arc<gsh_core::client::VideoSample>, packet: &mut Packet) -> Self {
-        let prefix = packet.frames.first().map(|f| f.text.as_str()).unwrap_or("");
-        let clip = VideoClip::single(sample.clone());
-        packet.frames = clip.current(prefix.to_owned());
-        Self {
-            sample,
-            decision: String::new(),
-            start: Instant::now(),
-        }
-    }
-
-    pub fn route(&self, packet: &Packet, model: &str, constrained: bool) -> Packet {
-        let end = assistant(model, true);
-        let task = packet.after.strip_suffix(&end).unwrap_or(&packet.after);
-        let prefix = &packet.frames[0].text;
-        let (arg, start) = if model == "gui-owl-2b" {
-            (8, r#"<tool_call>{"name":"route","arguments":{"action":""#)
-        } else {
-            (if constrained { 7 } else { 3 }, "<tool_call>\n<function=route>\n<parameter=action>\n")
-        };
-        let intent = if constrained {
-            "前台固定准星。根据用户要求选择 action：track 持续跟随移动目标，look 单次转向静止目标，view 其他请求或只观察。"
-        } else {
-            "前台固定准星。route 的 action 仅当用户明确要求转向指定的静止目标时选 look，由工蜂定位并转向，不点击。其他情况选 view 获取画面。"
-        };
-        Packet {
-            op: packet.op, seq: packet.seq, arg, frames: vec![],
-            after: format!("{prefix}{task}\n{intent}{end}{start}"),
-        }
-    }
-
-    pub fn needs_point(&self) -> bool {
-        matches!(self.decision.trim(), "look" | "track")
-    }
-
-    pub fn wait(
-        &self,
-        rx: mpsc::Receiver<Proposal>,
-        cancel: &AtomicBool,
-        steer: &AtomicBool,
-    ) -> Option<Proposal> {
-        #[cfg(test)]
-        println!("route {:?}", self.decision);
-        if !self.needs_point() {
-            return None;
-        }
-        while self.start.elapsed() < Duration::from_millis(1100)
-            && !cancel.load(Ordering::Acquire)
-            && !steer.load(Ordering::Acquire)
-        {
-            match rx.recv_timeout(Duration::from_millis(10)) {
-                Ok(p) => return Some(p),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => break,
-            }
-        }
-        None
-    }
-
-    pub fn resolve(&self, proposal: Option<&Proposal>, goal: &str) -> Option<ParsedCall> {
-        let plain = compact::unquoted(goal);
-        let tracking = ["持续跟随", "持续跟踪", "持续追踪", "连续跟踪", "保持跟随", "keep tracking", "keep following"]
-            .iter().any(|s| plain.contains(s))
-            && !["不要持续", "不用持续", "禁止持续", "不要跟", "do not", "don't"]
-                .iter().any(|s| plain.contains(s));
-        let [x, y] = motion::anchor(self.sample.extent, &self.sample.rgb, proposal?.point?, tracking)?;
-        let mut call = ParsedCall {
-            name: "screen".into(),
-            args: Map::from_iter([
-                ("op".into(), json!("look")),
-                ("x".into(), json!(x)),
-                ("y".into(), json!(y)),
-            ]),
-        };
-        // A look vote authorizes the camera only. Duration needs a separate,
-        // explicit request, even when the model voted for tracking.
-        if tracking {
-            call.args.insert("trackMs".into(), json!(3000));
-        }
-        Some(call)
-    }
-
-    pub fn fallback(&self, packet: &mut Packet, task: &str, model: &str) {
-        packet.op = 2;
-        packet.frames[0].text = format!("{END}{USER}<tool_response>\n");
-        packet.after = format!(
-            "\n{{\"sent\":false,\"image\":\"current\"}}\n</tool_response>\n根据画面处理原任务，目标不可见时不要移动。\n{}{}",
-            safe(task),
-            assistant(model, true)
-        );
-    }
-}
-
 pub(super) fn point(s: &str) -> Option<[u64; 2]> {
     let (x, y) = s
         .trim()
@@ -458,12 +324,7 @@ impl LiveModel {
         packet: &Packet,
         task: &str,
     ) -> Option<mpsc::Receiver<Proposal>> {
-        let (worker, seq) = match &self.owl {
-            Some(owl) => (owl.clone(), 0),
-            None if self.model == "gui-owl-2b" && self.capabilities.slots >= 2 =>
-                (self.decoder.clone(), SLOT_WORKER),
-            _ => return None,
-        };
+        let worker = self.owl.as_ref()?.clone();
         if worker.is_busy() || self.has_steers() {
             return None;
         }
@@ -473,13 +334,13 @@ impl LiveModel {
         }
         let image_id = self.state.lock().unwrap().last_consumed_frame_key.clone();
         frame.text = USER.into();
-        let after=format!("\n定位任务中的目标物体或控件，不要定位光标或准星。{}\n只输出目标中心点坐标x,y，图像左上角(0,0)，右下角(1000,1000)。找不到目标时输出 NONE。{END}{ASSISTANT}",safe(task));
+        let after=format!("\n定位任务中的目标物体或控件。{}\n只输出目标中心点坐标x,y，图像左上角(0,0)，右下角(1000,1000)。找不到目标时输出 NONE。{END}{ASSISTANT}",safe(task));
         let (tx, rx) = mpsc::sync_channel(1);
-        let locate = move || {
+        thread::spawn(move || {
             let mut text = String::new();
             let pkt = Packet {
                 op: 1,
-                seq,
+                seq: 0,
                 arg: 2,
                 frames: vec![frame],
                 after,
@@ -503,15 +364,7 @@ impl LiveModel {
                     image_id,
                 });
             }
-            if seq == SLOT_WORKER {
-                let _ = worker.simple_op(&Packet {op:8, seq, arg:0, frames:vec![], after:String::new()});
-            }
-        };
-        if seq == SLOT_WORKER {
-            locate();
-        } else {
-            thread::spawn(locate);
-        }
+        });
         Some(rx)
     }
 
@@ -544,10 +397,7 @@ impl LiveModel {
         } else {
             &mut call.args
         };
-        if !matches!(
-            args.get("op").and_then(Value::as_str),
-            Some("click" | "look")
-        ) {
+        if args.get("op").and_then(Value::as_str) != Some("click") {
             return false;
         }
         let (Some(qx), Some(qy)) = (
@@ -556,7 +406,7 @@ impl LiveModel {
         ) else {
             return false;
         };
-        if qx.abs_diff(x) > 12 || qy.abs_diff(y) > 12 {
+        if !same_click([qx, qy], [x, y]) {
             return false;
         }
         args.insert("x".into(), json!(x));
@@ -565,209 +415,24 @@ impl LiveModel {
     }
 }
 
+// Same-frame model proposals can straddle a single rounding boundary.
+// Never turn invalid coordinates or a different target into a valid click.
+fn same_click(queen: [u64; 2], worker: [u64; 2]) -> bool {
+    (0..2).all(|i| queen[i].max(worker[i]) <= 1000 && queen[i].abs_diff(worker[i]) <= 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn camera_vote_cannot_use_an_interrupted_or_late_point() {
-        let sample = Arc::new(gsh_core::client::VideoSample {
-            connection: 1,
-            epoch: 1,
-            version: 1,
-            timestamp_ms: now_ms(),
-            image_id: "a".into(),
-            size: [80., 80.],
-            pixels: [0., 0., 80., 80.],
-            extent: [80, 80],
-            rgb: vec![0; 80 * 80 * 3],
-        });
-        let camera = Camera {
-            sample,
-            start: Instant::now(),
-            decision: "look".into(),
-        };
-        let stopped = AtomicBool::new(true);
-        let running = AtomicBool::new(false);
-        let (tx, rx) = mpsc::sync_channel(1);
-        assert!(camera.wait(rx, &running, &stopped).is_none());
-        drop(tx);
-        let (tx, rx) = mpsc::sync_channel(1);
-        assert!(camera.wait(rx, &stopped, &running).is_none());
-        drop(tx);
-        assert!(camera.start.elapsed() < Duration::from_secs(1), "interruption waited for the worker deadline");
-        let late = Camera {
-            start: Instant::now() - Duration::from_secs(2),
-            ..camera
-        };
-        let (tx, rx) = mpsc::sync_channel(1);
-        assert!(late.wait(rx, &running, &running).is_none());
-        drop(tx);
+    fn click_agreement_is_limited_to_one_grid_step_per_axis() {
+        assert!(same_click([0, 1000], [1, 999]));
+        assert!(!same_click([240, 350], [242, 350]));
+        assert!(!same_click([240, 350], [240, 348]));
+        assert!(!same_click([1001, 0], [1000, 0]));
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn look_is_one_turn_and_never_a_click() {
-        let defs = crate::assistant::local_tools(true);
-        let request = r#"<tool_call>{"name":"look","arguments":{"x":750,"y":225}}</tool_call>"#;
-        let call = parse_chat(request, &defs).unwrap();
-        assert_eq!(call.name, "screen");
-        assert_eq!(
-            Value::Object(call.args),
-            json!({"op":"look","x":750,"y":225})
-        );
-        assert!(parse_chat(request, &[]).is_err());
-        assert!(parse_chat(&request.replace("750", "1001"), &defs).is_err());
-        assert!(parse_chat(&request.replace("225", "225,\"click\":true"), &defs).is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "offline RGB target with a real local model, no desktop input"]
-    fn fixed_view_model() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../build")
-            .canonicalize()
-            .unwrap();
-        let exe = env::var_os("GSH_TEST_DECODER")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| dir.join("llama-b13368/gsh-live.exe"));
-        let profile = env::var("GSH_TEST_PROFILE").unwrap_or_else(|_| "qwen3.5-4b".into());
-        let engine = LiveModel::spawn(&exe, &profile, &dir.join("models"), None).unwrap();
-        let defs = crate::assistant::local_tools(true);
-        engine.set_tool_defs(&defs);
-        engine.prime(true, true, HELP_WORKER).unwrap();
-        fn scene(cx: i32, cy: i32) -> Vec<u8> {
-            let mut rgb = vec![32u8; 480 * 300 * 3];
-            for y in 0..300i32 {
-                for x in 0..480i32 {
-                    let k = ((y * 480 + x) * 3) as usize;
-                    if (x - cx).pow(2) + (y - cy).pow(2) < 18 * 18 {
-                        rgb[k..k + 3].copy_from_slice(&[21, 215, 240]);
-                    }
-                    if (x == 240 && (y - 150).abs() < 7) || (y == 150 && (x - 240).abs() < 7) {
-                        rgb[k..k + 3].fill(255);
-                    }
-                }
-            }
-            rgb
-        }
-        use gsh_core::client::VideoSample;
-        struct Replay<'a> {
-            engine: &'a LiveModel,
-            sample: Arc<VideoSample>,
-            action: Option<(Caller, Value)>,
-            start: Instant,
-        }
-        impl TurnSink for Replay<'_> {
-            fn fixed_view(&self, _: &AtomicBool) -> Option<Arc<VideoSample>> {
-                Some(self.sample.clone())
-            }
-            fn rejected_call(&mut self, e: &str, _: usize) -> ToolFeedback {
-                panic!("{e}")
-            }
-            fn on_text(&mut self, t: &str) {
-                print!("{t}")
-            }
-            fn on_stage(&mut self, _: u64, _: Option<&str>) {}
-            fn on_steer_recorded(&mut self, _: &str, _: usize, _: u64, _: Option<&str>) {}
-            fn on_turn_metrics(&mut self, _: &TurnRuntime) {}
-            fn step_summaries(&self) -> Vec<TurnStepSummary> {
-                vec![]
-            }
-            fn dispatch_tool(
-                &mut self,
-                caller: Caller,
-                _: Option<&WorkerSubmission>,
-                name: &str,
-                args: Map<String, Value>,
-                _: usize,
-            ) -> Result<ToolFeedback, String> {
-                println!(
-                    "dispatch {:?} {caller:?} {name} {args:?}",
-                    self.start.elapsed()
-                );
-                assert_eq!(name, "screen");
-                assert_eq!(args["op"], "look");
-                assert!(
-                    self.action.is_none(),
-                    "repeated movement after centered receipt"
-                );
-                self.action = Some((caller, Value::Object(args)));
-                // A recorded success tests the decision to stop, not physical motion.
-                self.engine.observe_video(VideoSample {
-                    version: 2,
-                    timestamp_ms: now_ms(),
-                    image_id: "after".into(),
-                    rgb: scene(240, 150),
-                    ..(*self.sample).clone()
-                });
-                Ok(ToolFeedback {
-                    images: vec![],
-                    texts: vec![json!({"ok":true,"sent":true,"centered":true,
-                    "done":1,"video":true,"imageID":"after","hiddenCenterCursor":true})
-                    .to_string()],
-                })
-            }
-        }
-        let requests = [
-            "已连接窗口，hiddenCenterCursor=true。准星固定在屏幕正中。将视角转向青色圆形中心，不要点击。",
-            "将视角转向青色圆形中心，不要点击。",
-            "只告诉我圆是什么颜色，不要转动视角，不要操作。",
-            "将视角转向红色矩形中心，如果没有红色矩形就不要动。"
-        ];
-        for (i, prompt) in requests.iter().enumerate() {
-            if i > 0 {
-                *engine.state.lock().unwrap() = LiveState::default();
-                engine.prime(true, true, HELP_WORKER).unwrap();
-            }
-            let sample = VideoSample {
-                version: 1,
-                connection: 1,
-                epoch: 1,
-                timestamp_ms: now_ms(),
-                image_id: "replay".into(),
-                size: [480., 300.],
-                pixels: [0., 0., 480., 300.],
-                extent: [480, 300],
-                rgb: scene(360, 78),
-            };
-            engine.observe_video(sample.clone());
-            let mut sink = Replay {
-                engine: &engine,
-                sample: Arc::new(sample),
-                action: None,
-                start: Instant::now(),
-            };
-            let flag = AtomicBool::new(false);
-            let req = TurnRequest {
-                prompt: prompt.to_string(),
-                instructions: HELP_WORKER.into(),
-                audio_wav: None,
-                fast: true,
-                hive: true,
-                start_ms: now_ms(),
-            };
-            let out = engine.run_turn(req, &flag, &mut sink).unwrap();
-            for m in out.runtime.decoding {
-                println!("{}", m.to_json());
-            }
-            assert!(!out.text.contains("</parameter>") && !out.text.trim_start().starts_with('{'));
-            if i >= 2 {
-                assert!(sink.action.is_none());
-                continue;
-            }
-            let (caller, args) = sink.action.unwrap();
-            if engine.owl.as_ref().is_some_and(|w| w.camera_worker) {
-                assert!(matches!(caller, Caller::Worker));
-            }
-            assert_eq!(args["op"], "look");
-            let dx = args["x"].as_f64().unwrap() * 0.48 - 360.;
-            let dy = args["y"].as_f64().unwrap() * 0.30 - 78.;
-            assert!(dx.hypot(dy) < 18.);
-        }
-        engine.close();
-    }
     #[test]
     fn one_native_call_only() {
         let tools =

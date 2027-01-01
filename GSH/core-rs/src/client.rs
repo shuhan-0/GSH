@@ -30,7 +30,6 @@ use std::{
 };
 
 mod actions;
-mod look;
 mod video;
 pub use video::{VideoFeed, VideoSample};
 mod worker;
@@ -57,6 +56,14 @@ fn screen_actions(args: Map<String, Value>) -> Result<Value, CoreError> {
         actions::check_fields(event, index)?;
     }
     Ok(input)
+}
+
+#[test]
+fn relative_motion_preserves_the_requested_delta_and_rejects_tracking() {
+    let delta = json!({"op":"moveBy","dx":-17,"dy":31});
+    assert_eq!(normalize_call("screen", &delta).unwrap()["actions"], json!([delta]));
+    assert!(normalize_call("screen", &json!({"op":"look","x":500,"y":500})).is_err());
+    assert!(normalize_call("screen", &json!({"op":"moveBy","dx":1,"dy":2,"trackMs":500})).is_err());
 }
 
 // Normalize only the envelope. Single and batched events use the same compiler.
@@ -983,7 +990,7 @@ impl GshClient {
             {
                 return Ok(CallOutput::from_value(json!({"ok":false,"sent":false,"error":"stale_video"})));
             }
-            self.sync.0.lock().unwrap().receipt_only = args["op"] != "look";
+            self.sync.0.lock().unwrap().receipt_only = true;
         }
         let batch = tool == "screen";
         let mut output = self.call_inner(tool, args, cancel);
@@ -1233,9 +1240,6 @@ impl GshClient {
                 steps.iter().any(|s|s["op"]=="click" && s["x"].is_number() && s["y"].is_number()));
 
             let has_page = c.page_session.lock().unwrap().is_some();
-            if input["actions"].as_array().is_some_and(|a| a.iter().any(|e| e["op"] == "look")) {
-                return look::run(&c, &input, has_page, cancel);
-            }
             let frame_meta = c.tail.lock().unwrap().raw.as_ref().map(CapturedFrame::meta);
             let frame = frame_meta.as_ref();
             let direct = matches!(input["via"].as_str(), Some("ax"))
@@ -1505,7 +1509,7 @@ impl GshClient {
                     let change_rect = raw_change
                         .and_then(|rc| frame_meta.as_ref().and_then(|fm| source_rect_to_image_units(rc, fm)));
                     result.merge_output(shot);
-                    if implicit_controls && (tool == "control" || clicked && result.data["hiddenCenterCursor"] != true)
+                    if implicit_controls && (tool == "control" || clicked)
                         && (result.png.is_some() || result.data["video"] == true) && !cancel.load(Ordering::Relaxed)
                     {
                         // Keep the original action outcome intact even if a

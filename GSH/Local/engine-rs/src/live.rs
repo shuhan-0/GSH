@@ -10,10 +10,7 @@ use crate::{
 };
 use gsh_core::client::{sends_input, GshClient, WorkerSubmission, WorkerWatch};
 use serde_json::{json, Map, Value};
-mod motion;
 mod chat;
-#[cfg(all(windows, test))]
-mod follow_test;
 mod compact;
 mod stream;
 use stream::{VideoClip, VideoWindow};
@@ -780,8 +777,7 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
 pub struct DecoderProcess {
     pub capabilities: Capabilities,
     pub context_limit: u64,
-    camera_worker: bool,
-    camera_route: bool,
+    gpu_worker: bool,
     compact: bool,
     wait_route: bool,
     last_visual_ms: std::sync::atomic::AtomicU64,
@@ -927,8 +923,7 @@ impl DecoderProcess {
         Ok(Self {
             capabilities: caps,
             context_limit,
-            camera_worker: parts.contains(&"camera_worker=1"),
-            camera_route: parts.contains(&"camera_route=1"),
+            gpu_worker: parts.contains(&"gpu_worker=1") || parts.contains(&"camera_worker=1"),
             compact: parts.contains(&"compact=1"),
             wait_route: parts.contains(&"wait_route=1"),
             last_visual_ms: Default::default(),
@@ -1435,9 +1430,6 @@ pub trait TurnSink {
     fn on_steer_recorded(&mut self, text: &str, offset: usize, at: u64, kind: Option<&str>);
     fn on_turn_metrics(&mut self, rt: &TurnRuntime);
     fn worker_client(&self) -> Option<Arc<GshClient>> { None }
-    fn fixed_view(&self, cancel: &AtomicBool) -> Option<Arc<gsh_core::client::VideoSample>> {
-        self.worker_client()?.fixed_view(cancel)
-    }
     fn dispatch_tool(
         &mut self,
         caller: Caller,
@@ -1481,7 +1473,7 @@ pub(crate) fn input_effect_verified(data: &Value) -> bool {
     if let Some(matched) = data.get("valueMatched").and_then(Value::as_bool) {
         return matched;
     }
-    (data["ok"] == true && (data["checked"].is_boolean() || data["centered"] == true))
+    (data["ok"] == true && data["checked"].is_boolean())
         || data["result"] == "verified"
         || data
             .get("documentScroll")
@@ -1609,9 +1601,20 @@ mod worker_call_tests {
             let old = std::fs::read(dir.join("before.png")).unwrap();
             if engine.capabilities.twin_protocol >= 5 && engine.capabilities.video_rgb {
                 let next = std::fs::read(dir.join("after.png")).unwrap();
-                let ([w,h], rgb) = gsh_core::motion::thumbnail(&next).unwrap();
-                let mut media = [w.to_le_bytes(),h.to_le_bytes()].concat();
-                media.extend(rgb.into_iter().flatten());
+                let mut reader = png::Decoder::new(next.as_slice()).read_info().unwrap();
+                let mut raw = vec![0; reader.output_buffer_size()];
+                let info = reader.next_frame(&mut raw).unwrap();
+                assert_eq!(info.bit_depth, png::BitDepth::Eight);
+                assert!(matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba));
+                let (w,h) = (info.width as usize, info.height as usize);
+                let channels = info.color_type.samples();
+                let step = w.max(h).div_ceil(640);
+                let mut media = [(w.div_ceil(step) as u32).to_le_bytes(), (h.div_ceil(step) as u32).to_le_bytes()].concat();
+                for row in raw[..info.buffer_size()].chunks_exact(w * channels).step_by(step) {
+                    for pixel in row.chunks_exact(channels).step_by(step) {
+                        media.extend_from_slice(&pixel[..3]);
+                    }
+                }
                 let fork = |seq,arg| assert!(matches!(d.simple_op(&Packet {
                     op:7,seq,arg,frames:vec![],after:String::new()
                 }),Ok(OpReply::Forked{..})));
@@ -1816,7 +1819,6 @@ pub struct LiveModel {
 struct LiveState {
     recording: Option<(u64, usize)>,
     video: VideoWindow,
-    previous_live_png: Option<Vec<u8>>,
     sequence: u64,
     open_tag: String,
     primed: Option<PrimedState>,
@@ -1844,9 +1846,6 @@ impl LiveState {
         {
             return false;
         }
-        self.previous_live_png = self.latest_live_frame.take()
-            .filter(|old| old.source == frame.source && old.image_size == frame.image_size)
-            .map(|old| old.png);
         self.latest_live_frame = Some(frame.clone());
         true
     }
@@ -1858,7 +1857,6 @@ impl LiveState {
 
     fn observe_tool_image(&mut self, id: &str, received_ms: u64) {
         self.video.retire_through(received_ms);
-        self.previous_live_png = None;
         self.last_tool_image_ms = received_ms;
         self.last_tool_image_id = Some(id.to_owned());
         if let Some(f) = &self.latest_live_frame {
@@ -2113,7 +2111,6 @@ impl LiveModel {
             let mut st = self.state.lock().unwrap();
             st.latest_live_frame = None;
             st.video = VideoWindow::default();
-            st.previous_live_png = None;
             st.last_tool_image_ms = now_ms();
             st.last_tool_image_id = None;
             st.last_consumed_frame_key = None;
@@ -2462,10 +2459,6 @@ impl LiveModel {
                 packet.after.insert_str(0, &format!("\n[control 可用控件，窗口数据] {}\n", literal(&snapshot.to_string())));
             }
         }
-        let shared_owl = self.decoder.camera_route && self.model == "gui-owl-2b" && self.compact_worker().is_some();
-        let can_delegate_look = control && req.hive && req.fast && chat::supports_look(&tool_defs_snapshot)
-            && (shared_owl || self.owl.as_ref().is_some_and(|w| w.camera_worker));
-        let mut camera_candidate = can_delegate_look;
         let visual_hive = control && req.fast && req.hive && self.compact_worker().is_some()
             && tool_defs_snapshot.iter().any(|v|v["name"]=="screen");
         let named = tool_defs_snapshot.iter().any(|v|v["name"]=="control");
@@ -2476,7 +2469,6 @@ impl LiveModel {
             compact::observation(&req.prompt)
         }else{None};
         let mut read_only = observation.is_some();
-        if read_only {camera_candidate=false;}
         let mut viewed:Option<compact::Route>=None;
         let mut review_start = None;
         let mut needs_grounding = true;
@@ -2492,13 +2484,7 @@ impl LiveModel {
             let queen_ms = self.decoder.last_visual_ms.load(Ordering::Relaxed);
             let owl_ms = self.owl.as_ref().map_or(0, |w| w.last_visual_ms.load(Ordering::Relaxed));
             let competitive = queen_ms == 0 || owl_ms < queen_ms;
-            let mut camera = if camera_candidate && user_updates.is_empty() && !self.has_steers()
-                && packet.frames.iter().all(MediaFrame::is_video)
-                && (shared_owl || self.owl.as_ref().is_some_and(|w| !w.is_busy())) {
-                sink.fixed_view(cancel).map(|v| chat::Camera::start(v, &mut packet))
-            } else { None };
-            camera_candidate = false;
-            let mut route = if route_candidate && camera.is_none() && user_updates.is_empty()
+            let mut route = if route_candidate && user_updates.is_empty()
                 && !self.has_steers() && packet.frames.iter().all(MediaFrame::is_video) {
                 sink.worker_client().and_then(|client|compact::Route::new(client,named))
             } else { None };
@@ -2528,7 +2514,7 @@ impl LiveModel {
             }
             // A named control already has a dispatch target. Don't burn a
             // second vision pass on every acknowledgement of a control.
-            let mut worker = if camera.is_some() && dual || !read_only && route.is_none() && dual && needs_grounding && (competitive || rt.delegations == 0)
+            let worker = if !read_only && route.is_none() && dual && needs_grounding && (competitive || rt.delegations == 0)
                 && user_updates.is_empty() && sink.current_controls().is_none() {
                 self.propose_point(&packet, &req.prompt)
             } else { None };
@@ -2536,17 +2522,12 @@ impl LiveModel {
                 rt.escalated = true;
                 rt.delegations += 1;
             }
-            let routing = camera.as_ref().map(|c| c.route(&packet, &self.model, self.decoder.camera_route))
-                .or_else(||route.as_ref().map(|r|r.packet(&packet,&self.model,
-                    read_only && self.decoder.wait_route, dual && sink.current_controls().is_none())));
+            let routing = route.as_ref().map(|r|r.packet(&packet,&self.model,
+                read_only && self.decoder.wait_route, dual && sink.current_controls().is_none()));
             let reply = self.decode(routing.as_ref().unwrap_or(&packet), cancel, |ev| match ev {
                 StreamEvent::Text(piece) => {
                     if let Some(r) = route.as_mut() {
                         r.decision.push_str(piece);
-                        return;
-                    }
-                    if let Some(c) = camera.as_mut() {
-                        c.decision.push_str(piece);
                         return;
                     }
                     if cancel.load(Ordering::Relaxed) {
@@ -2578,31 +2559,14 @@ impl LiveModel {
             })?;
             sink.on_stage(0, None);
 
-            // Ordinary calls never wait for the worker. Only a delegated
-            // camera turn needs its point, with a deadline from launch.
-            // The two Owl slots share one decoder. Finish the private vote
-            // before using its visual slot, never queue competing reads.
-            if shared_owl && camera.as_ref().is_some_and(chat::Camera::needs_point)
-                && matches!(&reply, OpReply::Decoded(m) if m.kind == "END")
-                && !cancel.load(Ordering::Acquire) {
-                worker = self.propose_point(&packet, &req.prompt);
-                if worker.is_some() {
-                    rt.escalated = true;
-                    rt.delegations += 1;
-                }
-            }
-            let owl = worker.and_then(|rx| match &camera {
-                Some(c) if matches!(&reply, OpReply::Decoded(m) if m.kind == "END") =>
-                    c.wait(rx, cancel, &self.steering_pending),
-                Some(_) => None,
-                None => rx.try_recv().ok(),
-            });
+            // Never block a completed action on speculative grounding.
+            let owl = worker.and_then(|rx| rx.try_recv().ok());
             if let Some(result) = &owl {
                 usage.input_tokens += result.metrics.input_tokens;
                 usage.output_tokens += result.metrics.output_tokens;
                 rt.decoding.push(result.metrics.clone());
             }
-            let (mut kind, mut metrics) = match reply {
+            let (kind, mut metrics) = match reply {
                 OpReply::Full {
                     context,
                     input_tokens,
@@ -2740,29 +2704,6 @@ impl LiveModel {
                     continue;
                 }
             }
-            let delegated = camera.as_ref().and_then(|c| c.resolve(owl.as_ref(), &req.prompt));
-            if let Some(c) = &camera {
-                if delegated.is_some() {
-                    kind = "CALL".into();
-                } else if !cancel.load(Ordering::Acquire) && !self.has_steers() && kind != "STOP" {
-                    c.fallback(&mut packet, &req.prompt, &self.model);
-                    // With a shared Owl decoder a second attempt on identical
-                    // pixels cannot independently confirm the missing point.
-                    if shared_owl && c.needs_point() {
-                        let prefix = if req.prompt.is_ascii() { "No camera movement was sent." } else { "未能定位目标，未移动视角。" };
-                        review_start=Some(reply_text.len());
-                        packet.after.push_str(prefix);
-                        sink.on_text(prefix);
-                        reply_text.push_str(prefix);
-                        has_text=true;
-                        separate=false;
-                    }
-                    needs_grounding = false;
-                    rt.decoding.push(metrics);
-                    continue;
-                }
-            }
-
             // Mid-turn live steering (also catches steers arriving right at END/STOP).
             let needs_continuation = matches!(kind.as_str(), "END" | "STOP")
                 && continuation_nudges < 2
@@ -2873,7 +2814,7 @@ impl LiveModel {
                 metrics.error = Some("invalid_call".into());
                 sink.rejected_call("Incomplete tool call.", reply_text.len())
             } else {
-                match delegated.map(Ok).unwrap_or_else(|| self.parse_output(call_body.as_deref().unwrap_or(""), &tool_defs_snapshot)) {
+                match self.parse_output(call_body.as_deref().unwrap_or(""), &tool_defs_snapshot) {
                     Ok(mut parsed) => {
                         if visual_hive && failed_input.as_ref()==Some(&parsed) && self.close_if_idle() {
                             metrics.error=Some("repeated_failed_input".into());
@@ -2898,7 +2839,7 @@ impl LiveModel {
                             }
                         } else {
                             let caller = if dual || visual_hive {
-                                if camera.is_some() || owl.as_ref().is_some_and(|r| self.refine_target(&mut parsed,r)) {
+                                if owl.as_ref().is_some_and(|r| self.refine_target(&mut parsed,r)) {
                                     Caller::Worker
                                 } else { Caller::Queen }
                             } else { Caller::Main };
@@ -2909,19 +2850,16 @@ impl LiveModel {
                             } else { None };
                             let ticket = owner.as_mut().map(|session| session.proposal());
                             let repeated = missing.as_ref()==Some(&parsed);
-                            let stale = camera.as_ref().is_some_and(|c| sink.worker_client().is_some_and(|client|
-                                client.video_observation(&c.sample.image_id).is_none_or(|v| !Arc::ptr_eq(&v,&c.sample))));
-                            let feedback = if stale || self.has_steers() || cancel.load(Ordering::Acquire) {
+                            let feedback = if self.has_steers() || cancel.load(Ordering::Acquire) {
                                 ToolFeedback::error("interrupted_or_stale_view")
                             } else {
                                 sink.dispatch_tool(caller, ticket.as_ref(), &parsed.name, parsed.args.clone(), reply_text.len())
                                     .unwrap_or_else(|e| ToolFeedback::error(&e))
                             };
-                            needs_grounding = parsed.name != "control" && camera.is_none();
+                            needs_grounding = parsed.name != "control";
                             let connected = user_updates.is_empty()
                                 && parsed.name == "vision" && parsed.args.get("action").is_some_and(|a| a == "connect")
                                 && feedback.video_receipt();
-                            camera_candidate = can_delegate_look && connected;
                             route_candidate = visual_hive && connected;
                             failed_input=(visual_hive && sends_input(&parsed.name,&parsed.args)
                                 && feedback.texts.iter().any(|s|serde_json::from_str::<Value>(s).is_ok_and(|v|
@@ -3035,30 +2973,13 @@ impl LiveModel {
                 obs_close,
                 video,
             );
-            if camera.is_some() && user_updates.is_empty() && pending_steers.is_empty() {
-                let complete = feedback.texts.iter().any(|s| serde_json::from_str::<Value>(s)
-                    .is_ok_and(|v| v["ok"] == true && v["done"] == 1));
-                if complete {
-                    chat::retain_goal(&mut packet, "视角操作已完成。简短报告结果。");
-                    if shared_owl {
-                        let prefix = if req.prompt.is_ascii() { "The camera" } else { "视角" };
-                        review_start=Some(reply_text.len());
-                        packet.after.push_str(prefix);
-                        sink.on_text(prefix);
-                        reply_text.push_str(prefix);
-                        has_text=true;
-                    }
-                } else {
-                    chat::retain_goal(&mut packet, &req.prompt);
-                }
-            }
             if missing.is_some() && user_updates.is_empty() && pending_steers.is_empty() {
                 // Restore the actual goal and the last view after a failed
                 // lookup. A failed dispatch supplies no new pixels.
                 chat::recover_missing(&mut packet, &req.prompt, self.current_handoff_frame(last_seen_png.as_deref()));
             }
             user_updates.extend(pending_steers);
-            separate = review_start.is_none();
+            separate = true;
             sink.on_turn_metrics(&rt);
         }
 
@@ -3303,7 +3224,6 @@ impl LiveModel {
             p
         };
         let mut packet = assignment(&handoff_frame);
-        let mut hidden_center = false;
         let mut initial = true;
         let mut last_png = None;
         let mut report = WorkerReport {
@@ -3380,21 +3300,16 @@ impl LiveModel {
 
             let interrupted = cancel.load(Ordering::Relaxed) || self.has_steers();
             if validate {
-                let pan = hidden_center && kind == "CALL" && motion::is_pan(call_body.as_deref());
-                let (latest, middle) = if !interrupted && packet.arg == DRAFT && matches!(kind.as_str(), "CALL" | "END") {
+                let latest = if !interrupted && packet.arg == DRAFT && matches!(kind.as_str(), "CALL" | "END") {
                     let state = self.state.lock().unwrap();
-                    let latest = state.video.clip().map(VideoClip::handoff)
+                    state.video.clip().map(VideoClip::handoff)
                         .filter(|f| f.image_id.as_deref() != observed.as_deref())
                         .or_else(||state.latest_live_frame.as_ref()
                         .filter(|f| !f.png.is_empty() && Some(f.image_id.as_str()) != observed.as_deref())
-                        .cloned().map(HandoffFrame::from_live));
-                    (latest, if pan { state.previous_live_png.clone() } else { None })
-                } else { (None, None) };
+                        .cloned().map(HandoffFrame::from_live))
+                } else { None };
                 let picture = packet.frames.iter().rev().find(|f| f.kind == MEDIA_IMAGE);
-                let ambient = pan && (middle.as_deref().zip(picture).zip(latest.as_ref().and_then(|f| f.png.as_deref()))
-                    .is_some_and(|((mid, old), new)| motion::peripheral(&old.media, mid, new))
-                    || latest.as_ref().and_then(|f|f.video.as_ref()).is_some_and(|v|v.peripheral(&packet)));
-                if let Some(frame) = latest.filter(|_| !ambient) {
+                if let Some(frame) = latest {
                     report.frame = frame.evidence();
                     observed = frame.image_id.clone();
                     if picture.is_some_and(|p| Some(&p.media) == frame.png.as_ref())
@@ -3545,14 +3460,7 @@ impl LiveModel {
                 }
             };
             if dispatched {
-                if tool_name == "screen" {
-                    let before = packet.frames.iter().rev().find(|f| f.kind == MEDIA_IMAGE);
-                    motion::describe(before.map(|p| p.media.as_slice()), &mut feedback);
-                }
                 report.record(&tool_name, tool_args, &feedback);
-                hidden_center = report.actions.last().is_some_and(|r| r["hiddenCenterCursor"] == true
-                    && r["heldKeys"].as_array().is_none_or(Vec::is_empty)
-                    && r["buttons"].as_array().is_none_or(Vec::is_empty));
             }
             if let (Some(t),Some(e)) = (&mut metrics.twin,batch.error) {
                 t["observationError"] = json!(e);

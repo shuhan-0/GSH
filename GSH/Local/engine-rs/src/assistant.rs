@@ -143,15 +143,12 @@ pub(crate) fn add_observation_guidance(tool: &str, args: &Map<String, Value>, da
         data["inputEffect"] = json!("unverified");
         if tool == "screen" && pointer_displaced(args, data) {
             data["pointerDisplaced"] = json!(true);
-            data["hint"] = json!("The cursor differs from lastClickPoint. Check the new frame. For a fixed crosshair, turn with screen op moveBy (dx right, dy down, negative left/up). Measure target shift after a small move. Align with the center before clicking without x,y.");
+            data["hint"] = json!("The cursor differs from lastClickPoint. Check the current view before further input.");
         }
     } else if tool == "vision" && args.get("action").and_then(Value::as_str) == Some("elements")
         && data["complete"] == true && data["items"].as_array().is_some_and(Vec::is_empty)
     {
         data["hint"] = json!("No matching accessibility labels. This is not OCR. Inspect the screenshot for visible targets, or use vision view to refresh. Do not search for the task instruction as a button name.");
-    }
-    if data["hiddenCenterCursor"] == true && !data["error"].is_string() && !data["centered"].is_boolean() {
-        data["cameraHint"] = json!("Hidden cursor at center. If the view turns around a fixed focus, use screen op look with target x,y alone. Inspect centered and the image before any other action. moveBy uses raw relative counts.");
     }
 }
 
@@ -422,7 +419,6 @@ pub fn describe(tool: &str, args: &Map<String, Value>) -> String {
             }
             "click" if args.contains_key("x") && args.contains_key("y") =>
                 format!("点击 ({}, {})", args["x"], args["y"]),
-            "look" => format!("转动视角至 ({}, {})", args["x"], args["y"]),
             "moveBy" => format!("相对移动 ({}, {})", args["dx"], args["dy"]),
             "drag" => "拖动".into(),
             "type" => "输入文字".into(),
@@ -2310,8 +2306,6 @@ impl Assistant {
                     let step_obs = if is_error {
                         Some(json!({"hint":out.data["hint"], "fields":args.keys().collect::<Vec<_>>(),
                             "done":out.data["done"], "step":out.data["step"], "sent":out.data["sent"]}))
-                    } else if out.data["centered"].is_boolean() {
-                        Some(json!({"centered":out.data["centered"], "trackedPoint":out.data["trackedPoint"]}))
                     } else if out.data["valueMatched"].is_boolean() {
                         Some(json!({ "valueMatched": out.data["valueMatched"] }))
                     } else if out.data["checked"].is_boolean() {

@@ -894,11 +894,9 @@ public:
                 // can dispatch. Rust validates the family-specific payload.
                 // Close a one-token private vote on the next append, including
                 // after an interruption or a fallback to full vision.
-                const bool camera = pkt.arg == 7 || pkt.arg == 8;
-                const bool route = camera || pkt.arg == 4 || pkt.arg == 6;
-                const bool vote = pkt.arg == 3 || route;
-                if (pkt.arg == 3 || pkt.arg == 6 || pkt.arg == 7) slot.listener_close = "\n</parameter>\n</function>\n</tool_call>";
-                if (pkt.arg == 4 || pkt.arg == 8) slot.listener_close = "\"}}</tool_call>";
+                const bool route = pkt.arg == 4 || pkt.arg == 6;
+                if (pkt.arg == 6) slot.listener_close = "\n</parameter>\n</function>\n</tool_call>";
+                if (pkt.arg == 4) slot.listener_close = "\"}}</tool_call>";
                 string response, status = "LIMIT";
                 bool text = false, thinking = pkt.arg == 1;
                 CodeSpan chat_code;
@@ -911,9 +909,7 @@ public:
                         // longer native tool name isn't an action.
                         const auto *scores = llama_get_logits_ith(ctx, -1);
                         float best = -std::numeric_limits<float>::infinity();
-                        const std::initializer_list<const char *> camera_verbs = {"view","look","track"};
-                        const std::initializer_list<const char *> actions = {"view","wait","press","click","move","drag","type","key"};
-                        for (const char *verb : camera ? camera_verbs : actions) {
+                        for (const char *verb : {"view","wait","press","click","move","drag","type","key"}) {
                             llama_token token;
                             if (llama_tokenize(vocab,verb,int(std::strlen(verb)),&token,1,false,false) == 1
                                 && scores[token] > best) {
@@ -932,7 +928,7 @@ public:
                     // W starts a fresh visual pass. No KV or next-token
                     // logits from this worker turn are needed afterwards.
                     const bool wait = pkt.arg == 5 && !output && n == 1 && buf[0] == 'W';
-                    if (vote) slot.listener_close.insert(0, buf, n);
+                    if (route) slot.listener_close.insert(0, buf, n);
                     else if (wait) {
                         ++output;
                         std::cout << "TEXT 57" << std::endl;
@@ -972,7 +968,7 @@ public:
                         }
                     }
                     // A routing vote predicts exactly one token, never a tool call.
-                    if (vote) { status = "END"; break; }
+                    if (route) { status = "END"; break; }
                     if (pkt.arg == 5 && output >= 384) { status = "PARTIAL"; break; }
                     if (pkt.arg == 2 && output >= 48) { status = "PARTIAL"; break; }
                 }
@@ -1418,7 +1414,7 @@ int main(int argc, char **argv) try {
               << " vision=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
               << " video_rgb=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
               << " video_detail=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
-              << " camera_route=1 camera_worker=" << (worker && mp.use_gpu && model_params.n_gpu_layers > llama_model_n_layer(model.get()) ? 1 : 0)
+              << " gpu_worker=" << (worker && mp.use_gpu && model_params.n_gpu_layers > llama_model_n_layer(model.get()) ? 1 : 0)
               << " audio=" << (decoder.supports_audio() ? 1 : 0)
               << " audio_stream=" << (decoder.audio_sample_rate() == 16000 && mtmd_support_audio_stream(vision.get()) ? 1 : 0)
               << " sr=" << decoder.audio_sample_rate()

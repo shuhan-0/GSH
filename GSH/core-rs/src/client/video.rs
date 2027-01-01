@@ -36,7 +36,6 @@ impl VideoSample {
 // Only the in-process consumer can use a video sample as its tool image.
 // The asynchronous pump never changes the coordinate anchor by itself.
 pub(super) struct Observations {
-    pub(super) tracking: AtomicBool,
     feed: VideoFeed,
     latest: Mutex<Option<(Option<[f64; 4]>, u32, Arc<VideoSample>)>>,
     ready: Condvar,
@@ -47,7 +46,6 @@ pub(super) struct Observations {
 impl Observations {
     pub(super) fn new(feed: VideoFeed) -> Self {
         Self {
-            tracking: AtomicBool::new(false),
             feed,
             latest: Mutex::default(),
             ready: Condvar::new(),
@@ -72,21 +70,7 @@ impl Observations {
             .filter(|s| s.image_id == id)
             .cloned()
     }
-    pub(super) fn acquire(
-        &self,
-        c: &Connection,
-        cancel: &AtomicBool,
-        after: Option<(u64, u64)>,
-    ) -> Option<CallOutput> {
-        self.acquire_view(c, cancel, after, false)
-    }
-    fn acquire_view(
-        &self,
-        c: &Connection,
-        cancel: &AtomicBool,
-        after: Option<(u64, u64)>,
-        fixed_only: bool,
-    ) -> Option<CallOutput> {
+    fn acquire(&self, c: &Connection, cancel: &AtomicBool) -> Option<CallOutput> {
         if self.failed.load(Ordering::Acquire) || !(self.feed.enabled)() {
             return None;
         }
@@ -102,17 +86,9 @@ impl Observations {
         if state["active"] != true || state["suspended"] == true {
             return None;
         }
-        if fixed_only && (state["foreground"] != true || state["hiddenCenterCursor"] != true) {
-            return None;
-        }
         let epoch = state["captureEpoch"].as_u64()?;
         let version = state["vision"]["version"].as_u64()?;
-        let fresh = |s: &VideoSample| {
-            s.epoch == epoch
-                && s.version >= version
-                && after
-                    .is_none_or(|(previous, sent)| s.version > previous && s.timestamp_ms >= sent)
-        };
+        let fresh = |s: &VideoSample| s.epoch == epoch && s.version >= version;
         let sample = if !self.started.load(Ordering::Acquire) {
             // Before publishing a new connection there is no pump yet.
             let mut request = json!({"op":"videoNext","session":c.session,
@@ -176,7 +152,7 @@ impl Observations {
 
 pub(super) fn bind(c: &Connection, expected: &VideoSample, cancel: &AtomicBool) -> bool {
     let Some(stream) = &c.observations else { return false };
-    let Some(view) = stream.acquire(c, cancel, None) else { return false };
+    let Some(view) = stream.acquire(c, cancel) else { return false };
     view.data["imageID"].as_str().and_then(|id| stream.get(id)).is_some_and(|s|
         s.same_view(expected) && s.version >= expected.version && s.rgb == expected.rgb)
 }
@@ -213,26 +189,13 @@ impl GshClient {
         let frame = stream.latest.lock().ok()?.as_ref()?.2.clone();
         Some(frame)
     }
-    /// Pin the RGB coordinate anchor only for an active fixed-cursor view.
-    /// The live feed alone cannot authorize or rebind a camera movement.
-    pub fn fixed_view(&self, cancel: &AtomicBool) -> Option<Arc<VideoSample>> {
-        let c = self.current_conn()?;
-        if !WINDOWS || c.desktop || c.background_only || !c.system_input
-            || c.input.lock().unwrap().held()
-        {
-            return None;
-        }
-        let stream = c.observations.as_ref()?;
-        let view = stream.acquire_view(&c, cancel, None, true)?;
-        stream.get(view.data["imageID"].as_str()?)
-    }
 }
 
 pub(super) fn observation(c: &Connection, cancel: &AtomicBool) -> Result<CallOutput, CoreError> {
     if let Some(frame) = c
         .observations
         .as_ref()
-        .and_then(|o| o.acquire(c, cancel, None))
+        .and_then(|o| o.acquire(c, cancel))
     {
         return Ok(frame);
     }
@@ -361,12 +324,6 @@ pub(super) fn pump(c: &Connection, feed: &VideoFeed, current: impl Fn() -> bool)
         drop(tail);
         let mut req =
             json!({"op":"videoNext","session":c.session,"since":since,"waitMs":500,"maxEdge":edge});
-        if c.observations
-            .as_ref()
-            .is_some_and(|o| o.tracking.load(Ordering::Relaxed))
-        {
-            req["motionFeedback"] = json!(true);
-        }
         if let Some(rect) = crop {
             req["rect"] = json!(rect);
         }

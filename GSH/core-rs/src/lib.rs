@@ -6,7 +6,6 @@ pub mod client;
 pub mod context;
 pub mod job;
 pub mod mcp;
-pub mod motion;
 pub mod native;
 pub mod program;
 pub mod screen;

@@ -210,22 +210,6 @@ impl VideoClip {
         }
     }
 
-    pub(super) fn peripheral(&self, packet: &Packet) -> bool {
-        let Some(old) = packet.frames.iter().rev().find(|p| p.is_video()) else {
-            return false;
-        };
-        let [.., mid, end] = self.0.as_slice() else {
-            return false;
-        };
-        if old.media.len() != 8 + end.rgb.len()
-            || old.media[..4] != end.extent[0].to_le_bytes()
-            || old.media[4..8] != end.extent[1].to_le_bytes()
-        {
-            return false;
-        }
-        motion::peripheral_rgb(end.extent, [&old.media[8..], &mid.rgb, &end.rgb])
-    }
-
     pub(super) fn unchanged(&self, packet: &Packet) -> bool {
         let mut old = packet.frames.iter().rev().filter(|p| p.is_video());
         self.0.iter().rev().all(|last| {
@@ -255,7 +239,6 @@ impl LiveModel {
         let mut st = self.state.lock().unwrap();
         st.video.push_shared(sample.clone());
         st.latest_live_frame = None;
-        st.previous_live_png = None;
         st.last_screen_png = None;
         Some(sample)
     }
@@ -307,7 +290,6 @@ impl LiveModel {
             return false;
         }
         st.latest_live_frame = None;
-        st.previous_live_png = None;
         true
     }
 

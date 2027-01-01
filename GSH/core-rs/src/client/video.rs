@@ -74,6 +74,15 @@ impl Observations {
         cancel: &AtomicBool,
         after: Option<(u64, u64)>,
     ) -> Option<CallOutput> {
+        self.acquire_view(c, cancel, after, false)
+    }
+    fn acquire_view(
+        &self,
+        c: &Connection,
+        cancel: &AtomicBool,
+        after: Option<(u64, u64)>,
+        fixed_only: bool,
+    ) -> Option<CallOutput> {
         if self.failed.load(Ordering::Acquire) || !(self.feed.enabled)() {
             return None;
         }
@@ -87,6 +96,9 @@ impl Observations {
         };
         let state = c.read(json!({"op":"status"}), cancel).ok()?;
         if state["active"] != true || state["suspended"] == true {
+            return None;
+        }
+        if fixed_only && (state["foreground"] != true || state["hiddenCenterCursor"] != true) {
             return None;
         }
         let epoch = state["captureEpoch"].as_u64()?;
@@ -155,6 +167,22 @@ impl Observations {
         *self.pinned.lock().unwrap() = Some(sample);
         c.needs_view.store(false, Ordering::Relaxed);
         Some(CallOutput::from_value(data))
+    }
+}
+
+impl GshClient {
+    /// Pin the RGB coordinate anchor only for an active fixed-cursor view.
+    /// The live feed alone cannot authorize or rebind a camera movement.
+    pub fn fixed_view(&self, cancel: &AtomicBool) -> Option<Arc<VideoSample>> {
+        let c = self.current_conn()?;
+        if !WINDOWS || c.desktop || c.background_only || !c.system_input
+            || c.input.lock().unwrap().held()
+        {
+            return None;
+        }
+        let stream = c.observations.as_ref()?;
+        let view = stream.acquire_view(&c, cancel, None, true)?;
+        stream.get(view.data["imageID"].as_str()?)
     }
 }
 

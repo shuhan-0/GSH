@@ -90,6 +90,10 @@ impl VideoWindow {
 pub(super) struct VideoClip(Vec<Arc<VideoSample>>);
 
 impl VideoClip {
+    pub(super) fn single(sample: Arc<VideoSample>) -> Self {
+        Self(vec![sample])
+    }
+
     // A tool result describes a specific state. Earlier frames (including
     // presses and hover effects) still belong to the live history.
     pub(super) fn current(&self, prefix: String) -> Vec<MediaFrame> {

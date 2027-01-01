@@ -777,6 +777,8 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
 pub struct DecoderProcess {
     pub capabilities: Capabilities,
     pub context_limit: u64,
+    camera_worker: bool,
+    last_visual_ms: std::sync::atomic::AtomicU64,
     busy: AtomicBool,
     closed: AtomicBool,
     stdin: Mutex<Option<ChildStdin>>,
@@ -815,6 +817,11 @@ impl DecoderProcess {
         let vision_cpu = env::var("GSH_VISION_CPU").unwrap_or_else(|_| "0".into());
 
         let mut cmd = Command::new(live_exe);
+        // Each Vulkan process reserves its own suballocation blocks. With
+        // two decoders, 1 GiB granularity can push a whole block into host RAM.
+        if device.starts_with("Vulkan") && env::var_os("GGML_VK_SUBALLOCATION_BLOCK_SIZE").is_none() {
+            cmd.env("GGML_VK_SUBALLOCATION_BLOCK_SIZE", "16777216");
+        }
         for f in &files {
             cmd.arg(f);
         }
@@ -912,6 +919,8 @@ impl DecoderProcess {
         Ok(Self {
             capabilities: caps,
             context_limit,
+            camera_worker: parts.contains(&"camera_worker=1"),
+            last_visual_ms: Default::default(),
             busy: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             stdin: Mutex::new(stdin),
@@ -1103,6 +1112,14 @@ impl DecoderProcess {
                         .copied()
                         .unwrap_or("none")
                         .to_string();
+                    let ms = parse_f64(&parts, 7) / 1000.0;
+                    // Include late worker completions even after the caller
+                    // has dropped its receiver. Never compare a text-only
+                    // routing vote or final answer with a visual action.
+                    if (kind == "CALL" || kind == "END" && packet.arg == 2)
+                        && packet.frames.iter().any(MediaFrame::is_video) {
+                        self.last_visual_ms.store(ms.ceil() as u64, Ordering::Relaxed);
+                    }
                     return Ok(OpReply::Decoded(DecodeMetrics {
                         streamed_audio_samples,
                         video_samples: packet.frames.iter().filter(|f| f.is_video()).count(),
@@ -1114,7 +1131,7 @@ impl DecoderProcess {
                         context: parse_u64(&parts, 4),
                         position: parse_u64(&parts, 5),
                         prefill_ms: parse_f64(&parts, 6) / 1000.0,
-                        ms: parse_f64(&parts, 7) / 1000.0,
+                        ms,
                         thought_tokens: parse_u64(&parts, 8),
                         open_tag,
                         vit_ms: parse_f64(&parts, 10) / 1000.0,
@@ -1407,6 +1424,9 @@ pub trait TurnSink {
     fn on_steer_recorded(&mut self, text: &str, offset: usize, at: u64, kind: Option<&str>);
     fn on_turn_metrics(&mut self, rt: &TurnRuntime);
     fn worker_client(&self) -> Option<Arc<GshClient>> { None }
+    fn fixed_view(&self, cancel: &AtomicBool) -> Option<Arc<gsh_core::client::VideoSample>> {
+        self.worker_client()?.fixed_view(cancel)
+    }
     fn dispatch_tool(
         &mut self,
         caller: Caller,
@@ -2430,23 +2450,45 @@ impl LiveModel {
                 packet.after.insert_str(0, &format!("\n[control 可用控件，窗口数据] {}\n", literal(&snapshot.to_string())));
             }
         }
+        let can_delegate_look = dual && req.fast && chat::supports_look(&tool_defs_snapshot)
+            && self.owl.as_ref().is_some_and(|w| w.camera_worker);
+        let mut camera_candidate = can_delegate_look;
+        let mut needs_grounding = true;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
             let segment_start = reply_text.len();
             self.prepare_chat(&mut packet, req.fast);
+            // Compare complete visual requests, including image prefill. A
+            // slower worker can sample again on a new turn without holding
+            // up dispatch or competing on every single feedback frame.
+            let queen_ms = self.decoder.last_visual_ms.load(Ordering::Relaxed);
+            let owl_ms = self.owl.as_ref().map_or(0, |w| w.last_visual_ms.load(Ordering::Relaxed));
+            let competitive = queen_ms == 0 || owl_ms < queen_ms;
+            let mut camera = if camera_candidate && user_updates.is_empty() && !self.has_steers()
+                && competitive && packet.frames.iter().all(MediaFrame::is_video)
+                && self.owl.as_ref().is_some_and(|w| !w.is_busy()) {
+                sink.fixed_view(cancel).map(|v| chat::Camera::start(v, &mut packet))
+            } else { None };
+            camera_candidate = false;
             // A named control already has a dispatch target. Don't burn a
             // second vision pass on every acknowledgement of a control.
-            let worker = if dual && user_updates.is_empty() && sink.current_controls().is_none() {
+            let worker = if camera.is_some() || dual && needs_grounding && (competitive || rt.delegations == 0)
+                && user_updates.is_empty() && sink.current_controls().is_none() {
                 self.propose_point(&packet, &req.prompt)
             } else { None };
             if worker.is_some() {
                 rt.escalated = true;
                 rt.delegations += 1;
             }
-            let reply = self.decode(&packet, cancel, |ev| match ev {
+            let routing = camera.as_ref().map(|c| c.route(&packet));
+            let reply = self.decode(routing.as_ref().unwrap_or(&packet), cancel, |ev| match ev {
                 StreamEvent::Text(piece) => {
+                    if let Some(c) = camera.as_mut() {
+                        c.decision.push_str(piece);
+                        return;
+                    }
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
@@ -2476,14 +2518,20 @@ impl LiveModel {
             })?;
             sink.on_stage(0, None);
 
-            // Never join a slower vision model on the action path.
-            let owl = worker.and_then(|rx| rx.try_recv().ok());
+            // Ordinary calls never wait for the worker. Only a delegated
+            // camera turn needs its point, with a deadline from launch.
+            let owl = worker.and_then(|rx| match &camera {
+                Some(c) if matches!(&reply, OpReply::Decoded(m) if m.kind == "END") =>
+                    c.wait(rx, cancel, &self.steering_pending),
+                Some(_) => None,
+                None => rx.try_recv().ok(),
+            });
             if let Some(result) = &owl {
                 usage.input_tokens += result.metrics.input_tokens;
                 usage.output_tokens += result.metrics.output_tokens;
                 rt.decoding.push(result.metrics.clone());
             }
-            let (kind, mut metrics) = match reply {
+            let (mut kind, mut metrics) = match reply {
                 OpReply::Full {
                     context,
                     input_tokens,
@@ -2581,6 +2629,18 @@ impl LiveModel {
             usage.input_tokens += metrics.input_tokens;
             usage.output_tokens += metrics.output_tokens;
             usage.reasoning_tokens += metrics.thought_tokens;
+
+            let delegated = camera.as_ref().and_then(|c| c.resolve(owl.as_ref()));
+            if let Some(c) = &camera {
+                if delegated.is_some() {
+                    kind = "CALL".into();
+                } else if !cancel.load(Ordering::Acquire) && !self.has_steers() && kind != "STOP" {
+                    c.fallback(&mut packet, &req.prompt);
+                    needs_grounding = false;
+                    rt.decoding.push(metrics);
+                    continue;
+                }
+            }
 
             // Mid-turn live steering (also catches steers arriving right at END/STOP).
             let needs_continuation = matches!(kind.as_str(), "END" | "STOP")
@@ -2683,7 +2743,7 @@ impl LiveModel {
                 metrics.error = Some("invalid_call".into());
                 sink.rejected_call("Incomplete tool call.", reply_text.len())
             } else {
-                match self.parse_output(call_body.as_deref().unwrap_or(""), &tool_defs_snapshot) {
+                match delegated.map(Ok).unwrap_or_else(|| self.parse_output(call_body.as_deref().unwrap_or(""), &tool_defs_snapshot)) {
                     Ok(mut parsed) => {
                         last_call_offset = Some(reply_text.len());
                         current_tool_name = parsed.name.clone();
@@ -2696,7 +2756,7 @@ impl LiveModel {
                             }
                         } else {
                             let caller = if dual {
-                                if owl.as_ref().is_some_and(|r| self.refine_target(&mut parsed,r)) {
+                                if camera.is_some() || owl.as_ref().is_some_and(|r| self.refine_target(&mut parsed,r)) {
                                     Caller::Worker
                                 } else { Caller::Queen }
                             } else { Caller::Main };
@@ -2707,8 +2767,18 @@ impl LiveModel {
                             } else { None };
                             let ticket = owner.as_mut().map(|session| session.proposal());
                             let repeated = missing.as_ref()==Some(&parsed);
-                            let feedback = sink.dispatch_tool(caller, ticket.as_ref(), &parsed.name, parsed.args.clone(), reply_text.len())
-                                .unwrap_or_else(|e| ToolFeedback::error(&e));
+                            let stale = camera.as_ref().is_some_and(|c| sink.worker_client().is_some_and(|client|
+                                client.video_observation(&c.sample.image_id).is_none_or(|v| !Arc::ptr_eq(&v,&c.sample))));
+                            let feedback = if stale || self.has_steers() || cancel.load(Ordering::Acquire) {
+                                ToolFeedback::error("interrupted_or_stale_view")
+                            } else {
+                                sink.dispatch_tool(caller, ticket.as_ref(), &parsed.name, parsed.args.clone(), reply_text.len())
+                                    .unwrap_or_else(|e| ToolFeedback::error(&e))
+                            };
+                            needs_grounding = parsed.name != "control" && camera.is_none();
+                            camera_candidate = can_delegate_look && user_updates.is_empty()
+                                && parsed.name == "vision" && parsed.args.get("action").is_some_and(|a| a == "connect")
+                                && feedback.video_receipt();
                             missing = (!is_gemma(&self.model) && feedback.texts.iter().any(|s|
                                 serde_json::from_str::<Value>(s).is_ok_and(|v| v["error"]=="element_missing")))
                                 .then_some(parsed);
@@ -2817,6 +2887,9 @@ impl LiveModel {
                 obs_close,
                 video,
             );
+            if camera.is_some() && user_updates.is_empty() && pending_steers.is_empty() {
+                chat::retain_goal(&mut packet, &req.prompt);
+            }
             if missing.is_some() && user_updates.is_empty() && pending_steers.is_empty() {
                 // Restore the actual goal and the last view after a failed
                 // lookup. A failed dispatch supplies no new pixels.

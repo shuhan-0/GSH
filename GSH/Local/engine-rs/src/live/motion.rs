@@ -1,6 +1,56 @@
 use super::ToolFeedback;
 use serde_json::{json, Value};
 
+// A coarse grounding may land at the edge of a small feature. Only snap
+// to its centroid when the surrounding band is uniform and the feature is
+// isolated. Leave textured patches to the normal image tracker.
+pub(super) fn anchor([w, h]: [u32; 2], rgb: &[u8], point: [u64; 2]) -> Option<[u64; 2]> {
+    let (w, h) = (w as usize, h as usize);
+    if w < 64 || h < 64 || w > 1024 || h > 1024 || rgb.len() != w * h * 3 {
+        return None;
+    }
+    let x = (point[0] as usize * w / 1000).min(w - 1);
+    let y = (point[1] as usize * h / 1000).min(h - 1);
+    let r = (w.min(h) / 7)
+        .min(64)
+        .min(x)
+        .min(y)
+        .min(w - 1 - x)
+        .min(h - 1 - y);
+    if r < 6 {
+        return None;
+    }
+    let pixels = rgb.as_chunks::<3>().0;
+    let differs = |a: [u8; 3], b: [u8; 3]| (0..3).any(|c| a[c].abs_diff(b[c]) > 24);
+    let bg = pixels[(y - r) * w + x - r];
+    let mut sum = [0usize; 2];
+    let mut n = 0;
+    let mut nearest = r;
+    for j in y - r..=y + r {
+        for i in x - r..=x + r {
+            if !differs(pixels[j * w + i], bg) {
+                continue;
+            }
+            let distance = i.abs_diff(x).max(j.abs_diff(y));
+            if distance == r {
+                return Some(point);
+            }
+            nearest = nearest.min(distance);
+            sum[0] += i;
+            sum[1] += j;
+            n += 1;
+        }
+    }
+    if n < 8 || nearest > r / 4 {
+        return None;
+    }
+    let [a, b] = sum.map(|v| (v + n / 2) / n);
+    if a.abs_diff(x).max(b.abs_diff(y)) > r / 2 + 1 || !differs(pixels[b * w + a], bg) {
+        return Some(point);
+    }
+    Some([(a * 1000).div_ceil(w) as u64, (b * 1000).div_ceil(h) as u64])
+}
+
 // Only pure relative turns may share a stable central observation.
 // Buttons, typing, mixed gestures and final reports always use full validation.
 pub(super) fn is_pan(body: Option<&str>) -> bool {

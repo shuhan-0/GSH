@@ -399,7 +399,7 @@ class LiveDecoder {
         if (s.images.size() > s.ckpt_images) s.images.resize(s.ckpt_images);
     }
 
-    void warmup_shaders() {
+    void warmup_shaders(bool chatml) {
         if (warmed_media) return;
         // Never clear KV memory if any slot already holds active state (e.g. lazy Slot 2 prime
         // during Queen escalation after reset() or GSH_PRELOAD=0).
@@ -411,14 +411,20 @@ class LiveDecoder {
         }
         warmed_media = true;
         auto mem = llama_get_memory(ctx);
-        std::vector<unsigned char> rgb(64 * 64 * 3, 180);
-        auto img = owned<mtmd_bitmap_free>(mtmd_bitmap_init(64, 64, rgb.data()));
+        // Exercise the same image/prefill kernels as a normal live view.
+        const int w = chatml ? 480 : 64, h = chatml ? 300 : 64;
+        std::vector<unsigned char> rgb(w * h * 3, 180);
+        auto img = owned<mtmd_bitmap_free>(mtmd_bitmap_init(w, h, rgb.data()));
         auto chunks = owned<mtmd_input_chunks_free>(mtmd_input_chunks_init());
         mtmd_input_part part{nullptr, img.get()};
-        const mtmd_input_part *parts[] = {&part};
-        if (mtmd_tokenize_from_parts(vision, chunks.get(), parts, 1, false) == 0) {
+        const string prefix = "<|im_start|>user\n", suffix = "\nDescribe this image.<|im_end|>\n<|im_start|>assistant\n";
+        mtmd_input_text head{prefix.data(), prefix.size(), false, true};
+        mtmd_input_text tail{suffix.data(), suffix.size(), false, true};
+        mtmd_input_part before{&head, nullptr}, after{&tail, nullptr};
+        const mtmd_input_part *parts[] = {&before, &part, &after};
+        if (mtmd_tokenize_from_parts(vision, chunks.get(), chatml ? parts : parts+1, chatml ? 3 : 1, false) == 0) {
             llama_pos p = 0;
-            mtmd_helper_eval_chunks(vision, ctx, chunks.get(), 0, 0, 512, false, &p);
+            mtmd_helper_eval_chunks(vision, ctx, chunks.get(), 0, 0, 512, chatml, &p);
             llama_synchronize(ctx);
         }
         llama_memory_clear(mem, true);
@@ -558,7 +564,8 @@ public:
     int audio_sample_rate() const { return audio_sr; }
     bool supports_shift() const { return can_shift; }
 
-    void run(bool chatml) {
+    void run(bool chatml, bool warm_worker) {
+        if (warm_worker) warmup_shaders(true);
         auto batch = owned<llama_batch_ext_free>(llama_batch_ext_init(ctx));
         auto sampler = owned<llama_sampler_free>(llama_sampler_chain_init(llama_sampler_chain_default_params()));
         llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_k(20));
@@ -656,7 +663,7 @@ public:
 
             // A listener may be in a private channel when a frame arrives
             // or ownership changes. Balance the channel without losing its KV.
-            if ((pkt.op == Twin || pkt.op == Observe) && !slot.listener_close.empty()) {
+            if ((pkt.op == Twin || pkt.op == Observe || (chatml && pkt.op == Append)) && !slot.listener_close.empty()) {
                 auto &first = pkt.frames.empty() ? pkt.after : pkt.frames.front().text;
                 first.insert(0,slot.listener_close);
             }
@@ -780,7 +787,7 @@ public:
             }
 
             if (fresh) {
-                if (pkt.op == Prime) warmup_shaders();
+                if (pkt.op == Prime) warmup_shaders(chatml);
                 clear_slot(seq);
             } else if (pkt.op == Speculate) {
                 if (slot.has_ckpt) {
@@ -827,7 +834,7 @@ public:
                 check(eval_chunks_cached(seq, audio_suffix.get(), {}, true, false, vit_us, llm_us), "audio suffix prefill failed");
                 std::cout << "AUDIO_USED " << voice.prefix_samples << std::endl;
             }
-            if (pkt.op == Twin || pkt.op == Observe) slot.listener_close.clear();
+            if (pkt.op == Twin || pkt.op == Observe || chatml) slot.listener_close.clear();
             slot.used += appended;
             slot.active = true;
             const auto prefill = elapsed_us(start);
@@ -885,6 +892,9 @@ public:
             if (chatml) {
                 // Only a complete assistant turn containing exactly one call
                 // can dispatch. Rust validates the family-specific payload.
+                // Close a one-token private vote on the next append, including
+                // after an interruption or a fallback to full vision.
+                if (pkt.arg == 3) slot.listener_close = "\n</parameter>\n</function>\n</tool_call>";
                 string response, status = "LIMIT";
                 bool text = false, thinking = pkt.arg == 1;
                 CodeSpan chat_code;
@@ -897,7 +907,10 @@ public:
                     char buf[4096];
                     const int n = llama_token_to_piece(vocab, id, buf, sizeof(buf), 0, true);
                     check(n >= 0, "invalid ChatML token");
-                    advance(seq, id);
+                    // The vote has no second token. Append its text together
+                    // with the receipt instead of running an unused decode.
+                    if (pkt.arg == 3) slot.listener_close.insert(0, buf, n);
+                    else advance(seq, id);
                     ++output;
                     // Native ChatML permits a preamble before a call. Never
                     // search ordinary prose for XML or dispatch fenced examples.
@@ -929,6 +942,8 @@ public:
                             std::cout << std::endl;
                         }
                     }
+                    // A routing vote predicts exactly one token, never a tool call.
+                    if (pkt.arg == 3) { status = "END"; break; }
                     if (pkt.arg == 2 && output >= 48) { status = "PARTIAL"; break; }
                 }
                 if (!text && !thinking && status == "END" &&
@@ -1321,13 +1336,13 @@ int main(int argc, char **argv) try {
     auto model_params = llama_model_default_params();
     model_params.devices = devices;
     model_params.n_gpu_layers = string(argv[4]) == "all" ? 999 : std::stoi(argv[4]);
-    // Avoid paging two models through the same small Vulkan heap. The CPU
-    // worker can decode while the discrete GPU is evaluating the queen.
+    // Some drivers report a per-process budget that excludes the queen.
+    // Reserve room for both models on smaller adapters.
     size_t available = 0, total = 0;
     ggml_backend_dev_memory(gpu, &available, &total);
     const char *placement = std::getenv("GSH_OWL_DEVICE");
     const bool cpu_worker = worker && (placement ? string(placement) == "cpu" :
-        total <= 9ull * 1024 * 1024 * 1024 || available < 3ull * 1024 * 1024 * 1024);
+        available < (total <= 9ull * 1024 * 1024 * 1024 ? 6912ull : 3072ull) * 1024 * 1024);
     if (cpu_worker) {
         model_params.n_gpu_layers = 0;
         model_params.devices = devices + 1;
@@ -1369,13 +1384,14 @@ int main(int argc, char **argv) try {
               << " vision=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
               << " video_rgb=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
               << " video_detail=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
+              << " camera_worker=" << (worker && mp.use_gpu && model_params.n_gpu_layers > llama_model_n_layer(model.get()) ? 1 : 0)
               << " audio=" << (decoder.supports_audio() ? 1 : 0)
               << " audio_stream=" << (decoder.audio_sample_rate() == 16000 && mtmd_support_audio_stream(vision.get()) ? 1 : 0)
               << " sr=" << decoder.audio_sample_rate()
               << " twin_protocol=" << (chatml ? 0 : 5) << " slots=" << params.n_seq_max
               << " can_shift=" << (!chatml && decoder.supports_shift() ? 1 : 0)
               << std::endl;
-    decoder.run(chatml);
+    decoder.run(chatml, worker && !cpu_worker);
     vision.reset();
     ctx.reset();
     model.reset();

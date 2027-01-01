@@ -7,7 +7,7 @@ const END: &str = "<|im_end|>\n";
 const USER: &str = "<|im_start|>user\n";
 const ASSISTANT: &str = "<|im_start|>assistant\n";
 
-pub(super) fn recover_missing(packet: &mut Packet, task: &str, frame: HandoffFrame) {
+pub(super) fn retain_goal(packet: &mut Packet, task: &str) {
     let Some(end) = packet.after.rfind("</tool_response>") else {
         return;
     };
@@ -15,6 +15,10 @@ pub(super) fn recover_missing(packet: &mut Packet, task: &str, frame: HandoffFra
         end + "</tool_response>".len(),
         &format!("\n当前任务：{}", safe(task)),
     );
+}
+
+pub(super) fn recover_missing(packet: &mut Packet, task: &str, frame: HandoffFrame) {
+    retain_goal(packet, task);
     if !packet.frames.is_empty() {
         return;
     }
@@ -74,7 +78,7 @@ fn assistant(model: &str, fast: bool) -> String {
     format!("{END}{ASSISTANT}{thinking}")
 }
 
-fn supports_look(tools: &[Value]) -> bool {
+pub(super) fn supports_look(tools: &[Value]) -> bool {
     tools.iter().any(|d| {
         d["name"] == "screen"
             && d["inputSchema"]["properties"]["op"]["enum"]
@@ -171,7 +175,19 @@ impl LiveModel {
             }
             return packet;
         }
+        let data = feedback
+            .texts
+            .iter()
+            .map(|x| observation(x))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Keep the current screen next to the next decision instead of
+        // separating it from the assistant by a long control receipt.
         let mut prefix = format!("{END}{USER}<tool_response>\n");
+        if name == "control" {
+            prefix.push_str(&data);
+            prefix.push('\n');
+        }
         let frames = if let Some(v) = video {
             v.current(std::mem::take(&mut prefix))
         } else {
@@ -185,13 +201,11 @@ impl LiveModel {
                 })
                 .collect()
         };
-        let data = feedback
-            .texts
-            .iter()
-            .map(|x| observation(x))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut after = format!("{prefix}\n{data}\n</tool_response>");
+        let mut after = if name == "control" {
+            format!("{prefix}\n</tool_response>")
+        } else {
+            format!("{prefix}\n{data}\n</tool_response>")
+        };
         if !steers.is_empty() {
             after.push_str(&format!("{END}{USER}"));
             for update in steers {
@@ -319,6 +333,83 @@ pub(super) struct Proposal {
     image_id: Option<String>,
 }
 
+// A private routing turn has exactly two outcomes. Only an explicit LOOK
+// and a complete point from this request may reach the shared dispatcher.
+pub(super) struct Camera {
+    pub sample: Arc<gsh_core::client::VideoSample>,
+    pub decision: String,
+    start: Instant,
+}
+
+impl Camera {
+    pub fn start(sample: Arc<gsh_core::client::VideoSample>, packet: &mut Packet) -> Self {
+        let prefix = packet.frames.first().map(|f| f.text.as_str()).unwrap_or("");
+        let clip = VideoClip::single(sample.clone());
+        packet.frames = clip.current(prefix.to_owned());
+        Self {
+            sample,
+            decision: String::new(),
+            start: Instant::now(),
+        }
+    }
+
+    pub fn route(&self, packet: &Packet) -> Packet {
+        let end = assistant("qwen3.5-4b", true);
+        let task = packet.after.strip_suffix(&end).unwrap_or(&packet.after);
+        let prefix = &packet.frames[0].text;
+        Packet {
+            op: packet.op, seq: packet.seq, arg: 3, frames: vec![],
+            after: format!("{prefix}{task}\n前台固定准星。route 的 action 仅当用户明确要求转向指定的静止目标时选 look，由工蜂定位并转向，不点击。其他情况选 view 获取画面。{end}<tool_call>\n<function=route>\n<parameter=action>\n"),
+        }
+    }
+
+    pub fn wait(
+        &self,
+        rx: mpsc::Receiver<Proposal>,
+        cancel: &AtomicBool,
+        steer: &AtomicBool,
+    ) -> Option<Proposal> {
+        #[cfg(test)]
+        println!("route {:?}", self.decision);
+        if !self.decision.trim().eq_ignore_ascii_case("look") {
+            return None;
+        }
+        while self.start.elapsed() < Duration::from_millis(1100)
+            && !cancel.load(Ordering::Acquire)
+            && !steer.load(Ordering::Acquire)
+        {
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(p) => return Some(p),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            }
+        }
+        None
+    }
+
+    pub fn resolve(&self, proposal: Option<&Proposal>) -> Option<ParsedCall> {
+        let [x, y] = motion::anchor(self.sample.extent, &self.sample.rgb, proposal?.point?)?;
+        Some(ParsedCall {
+            name: "screen".into(),
+            args: Map::from_iter([
+                ("op".into(), json!("look")),
+                ("x".into(), json!(x)),
+                ("y".into(), json!(y)),
+            ]),
+        })
+    }
+
+    pub fn fallback(&self, packet: &mut Packet, task: &str) {
+        packet.op = 2;
+        packet.frames[0].text = format!("{END}{USER}<tool_response>\n");
+        packet.after = format!(
+            "\n{{\"sent\":false,\"image\":\"current\"}}\n</tool_response>\n根据画面处理原任务，目标不可见时不要移动。\n{}{}",
+            safe(task),
+            assistant("qwen3.5-4b", true)
+        );
+    }
+}
+
 fn point(s: &str) -> Option<[u64; 2]> {
     let (x, y) = s
         .trim()
@@ -344,7 +435,7 @@ impl LiveModel {
         }
         let image_id = self.state.lock().unwrap().last_consumed_frame_key.clone();
         frame.text = USER.into();
-        let after=format!("\n定位任务中的目标物体或控件，不要定位光标或准星。{}\n只输出目标中心点坐标(x,y)，图像左上角(0,0)，右下角(1000,1000)。{END}{ASSISTANT}",safe(task));
+        let after=format!("\n定位任务中的目标物体或控件，不要定位光标或准星。{}\n只输出目标中心点坐标x,y，图像左上角(0,0)，右下角(1000,1000)。找不到目标时输出 NONE。{END}{ASSISTANT}",safe(task));
         let (tx, rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
             let mut text = String::new();
@@ -367,7 +458,7 @@ impl LiveModel {
                     None
                 };
                 #[cfg(test)]
-                println!("Owl point {point:?} {:.0}ms", metrics.ms);
+                println!("Owl point {point:?} {}", metrics.to_json());
                 let _ = tx.send(Proposal {
                     metrics,
                     point,
@@ -432,6 +523,42 @@ impl LiveModel {
 mod tests {
     use super::*;
 
+    #[test]
+    fn camera_vote_cannot_use_an_interrupted_or_late_point() {
+        let sample = Arc::new(gsh_core::client::VideoSample {
+            connection: 1,
+            epoch: 1,
+            version: 1,
+            timestamp_ms: now_ms(),
+            image_id: "a".into(),
+            size: [80., 80.],
+            pixels: [0., 0., 80., 80.],
+            extent: [80, 80],
+            rgb: vec![0; 80 * 80 * 3],
+        });
+        let camera = Camera {
+            sample,
+            start: Instant::now(),
+            decision: "look".into(),
+        };
+        let stopped = AtomicBool::new(true);
+        let running = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(camera.wait(rx, &running, &stopped).is_none());
+        drop(tx);
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(camera.wait(rx, &stopped, &running).is_none());
+        drop(tx);
+        assert!(camera.start.elapsed() < Duration::from_secs(1), "interruption waited for the worker deadline");
+        let late = Camera {
+            start: Instant::now() - Duration::from_secs(2),
+            ..camera
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(late.wait(rx, &running, &running).is_none());
+        drop(tx);
+    }
+
     #[cfg(windows)]
     #[test]
     fn look_is_one_turn_and_never_a_click() {
@@ -464,56 +591,136 @@ mod tests {
         let defs = crate::assistant::local_tools(true);
         engine.set_tool_defs(&defs);
         engine.prime(true, true, HELP_WORKER).unwrap();
-        let mut rgb = vec![32u8; 480 * 300 * 3];
-        for y in 0..300i32 {
-            for x in 0..480i32 {
-                let k = ((y * 480 + x) * 3) as usize;
-                if (x - 360).pow(2) + (y - 78).pow(2) < 18 * 18 {
-                    rgb[k..k + 3].copy_from_slice(&[21, 215, 240]);
-                }
-                if (x == 240 && (y - 150).abs() < 7) || (y == 150 && (x - 240).abs() < 7) {
-                    rgb[k..k + 3].fill(255);
+        fn scene(cx: i32, cy: i32) -> Vec<u8> {
+            let mut rgb = vec![32u8; 480 * 300 * 3];
+            for y in 0..300i32 {
+                for x in 0..480i32 {
+                    let k = ((y * 480 + x) * 3) as usize;
+                    if (x - cx).pow(2) + (y - cy).pow(2) < 18 * 18 {
+                        rgb[k..k + 3].copy_from_slice(&[21, 215, 240]);
+                    }
+                    if (x == 240 && (y - 150).abs() < 7) || (y == 150 && (x - 240).abs() < 7) {
+                        rgb[k..k + 3].fill(255);
+                    }
                 }
             }
+            rgb
         }
-        let mut media = Vec::from(480u32.to_le_bytes());
-        media.extend(300u32.to_le_bytes());
-        media.extend(rgb);
-        let task="已连接窗口，hiddenCenterCursor=true。准星固定在屏幕正中。将视角转向青色圆形中心，不要点击。";
-        let mut packet = Packet {
-            op: 2,
-            seq: 0,
-            arg: 0,
-            frames: vec![MediaFrame {
-                kind: stream::MEDIA_VIDEO,
-                text: OPEN_USER_HEADER.into(),
-                media,
-            }],
-            after: format!("\n{task}{MODEL_START}"),
-        };
-        engine.prepare_chat(&mut packet, true);
-        let rx = engine.propose_point(&packet, task);
-        let OpReply::Decoded(result) = engine.decoder.simple_op(&packet).unwrap() else {
-            panic!()
-        };
-        let proposal = rx.and_then(|r| r.try_recv().ok());
-        println!(
-            "{} {:.0}ms {:?} owl={:?}",
-            profile,
-            result.ms,
-            result.call,
-            proposal.map(|p| p.point)
-        );
+        use gsh_core::client::VideoSample;
+        struct Replay<'a> {
+            engine: &'a LiveModel,
+            sample: Arc<VideoSample>,
+            action: Option<(Caller, Value)>,
+            start: Instant,
+        }
+        impl TurnSink for Replay<'_> {
+            fn fixed_view(&self, _: &AtomicBool) -> Option<Arc<VideoSample>> {
+                Some(self.sample.clone())
+            }
+            fn rejected_call(&mut self, e: &str, _: usize) -> ToolFeedback {
+                panic!("{e}")
+            }
+            fn on_text(&mut self, t: &str) {
+                print!("{t}")
+            }
+            fn on_stage(&mut self, _: u64, _: Option<&str>) {}
+            fn on_steer_recorded(&mut self, _: &str, _: usize, _: u64, _: Option<&str>) {}
+            fn on_turn_metrics(&mut self, _: &TurnRuntime) {}
+            fn step_summaries(&self) -> Vec<TurnStepSummary> {
+                vec![]
+            }
+            fn dispatch_tool(
+                &mut self,
+                caller: Caller,
+                _: Option<&WorkerSubmission>,
+                name: &str,
+                args: Map<String, Value>,
+                _: usize,
+            ) -> Result<ToolFeedback, String> {
+                println!(
+                    "dispatch {:?} {caller:?} {name} {args:?}",
+                    self.start.elapsed()
+                );
+                assert_eq!(name, "screen");
+                assert_eq!(args["op"], "look");
+                assert!(
+                    self.action.is_none(),
+                    "repeated movement after centered receipt"
+                );
+                self.action = Some((caller, Value::Object(args)));
+                // A recorded success tests the decision to stop, not physical motion.
+                self.engine.observe_video(VideoSample {
+                    version: 2,
+                    timestamp_ms: now_ms(),
+                    image_id: "after".into(),
+                    rgb: scene(240, 150),
+                    ..(*self.sample).clone()
+                });
+                Ok(ToolFeedback {
+                    images: vec![],
+                    texts: vec![json!({"ok":true,"sent":true,"centered":true,
+                    "done":1,"video":true,"imageID":"after","hiddenCenterCursor":true})
+                    .to_string()],
+                })
+            }
+        }
+        let requests = [
+            "已连接窗口，hiddenCenterCursor=true。准星固定在屏幕正中。将视角转向青色圆形中心，不要点击。",
+            "将视角转向青色圆形中心，不要点击。",
+            "只告诉我圆是什么颜色，不要转动视角，不要操作。",
+            "将视角转向红色矩形中心，如果没有红色矩形就不要动。"
+        ];
+        for (i, prompt) in requests.iter().enumerate() {
+            if i > 0 {
+                *engine.state.lock().unwrap() = LiveState::default();
+                engine.prime(true, true, HELP_WORKER).unwrap();
+            }
+            let sample = VideoSample {
+                version: 1,
+                connection: 1,
+                epoch: 1,
+                timestamp_ms: now_ms(),
+                image_id: "replay".into(),
+                size: [480., 300.],
+                pixels: [0., 0., 480., 300.],
+                extent: [480, 300],
+                rgb: scene(360, 78),
+            };
+            engine.observe_video(sample.clone());
+            let mut sink = Replay {
+                engine: &engine,
+                sample: Arc::new(sample),
+                action: None,
+                start: Instant::now(),
+            };
+            let flag = AtomicBool::new(false);
+            let req = TurnRequest {
+                prompt: prompt.to_string(),
+                instructions: HELP_WORKER.into(),
+                audio_wav: None,
+                fast: true,
+                hive: true,
+                start_ms: now_ms(),
+            };
+            let out = engine.run_turn(req, &flag, &mut sink).unwrap();
+            for m in out.runtime.decoding {
+                println!("{}", m.to_json());
+            }
+            assert!(!out.text.contains("</parameter>") && !out.text.trim_start().starts_with('{'));
+            if i >= 2 {
+                assert!(sink.action.is_none());
+                continue;
+            }
+            let (caller, args) = sink.action.unwrap();
+            if engine.owl.as_ref().is_some_and(|w| w.camera_worker) {
+                assert!(matches!(caller, Caller::Worker));
+            }
+            assert_eq!(args["op"], "look");
+            let dx = args["x"].as_f64().unwrap() * 0.48 - 360.;
+            let dy = args["y"].as_f64().unwrap() * 0.30 - 78.;
+            assert!(dx.hypot(dy) < 18.);
+        }
         engine.close();
-        let call = engine
-            .parse_output(result.call.as_deref().unwrap_or(""), &defs)
-            .unwrap();
-        let args = Value::Object(call.args);
-        assert_eq!(call.name, "screen");
-        assert_eq!(args["op"], "look");
-        let dx = args["x"].as_f64().unwrap() * 0.48 - 360.;
-        let dy = args["y"].as_f64().unwrap() * 0.30 - 78.;
-        assert!(dx.hypot(dy) < 18.);
     }
     #[test]
     fn one_native_call_only() {

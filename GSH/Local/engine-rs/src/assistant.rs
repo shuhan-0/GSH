@@ -3,7 +3,7 @@
 use crate::{
     job::JobGroup,
     live::{
-        input_effect_verified, model_files, Caller, LiveFrame, LiveModel, ToolFeedback, TurnRequest, TurnRuntime, TurnSink,
+        input_effect_verified, model_files, Caller, DecodeMetrics, LiveFrame, LiveModel, ToolFeedback, TurnRequest, TurnRuntime, TurnSink,
         TurnStepSummary, PROFILE_KEYS,
     },
     voice::{pcm16_to_wav, transcribe_audio},
@@ -569,6 +569,7 @@ pub struct TurnRecord {
     pub steps: Vec<StepRecord>,
     pub steers: Vec<SteerRecord>,
     pub last_context: Option<u64>,
+    pub decoding: Vec<Value>,
 }
 
 fn agent_path(hive_requested: bool, escalated: bool) -> &'static str {
@@ -722,6 +723,9 @@ impl TurnRecord {
         }
         if let Some(ctx) = self.last_context {
             obj.insert("context".into(), json!(ctx));
+        }
+        if !self.decoding.is_empty() {
+            obj.insert("decoding".into(), Value::Array(self.decoding.clone()));
         }
         Value::Object(obj)
     }
@@ -1879,6 +1883,7 @@ impl Assistant {
                 steps: Vec::new(),
                 steers: Vec::new(),
                 last_context: None,
+                decoding: Vec::new(),
             });
             st.phase = if has_gsh { "thinking" } else { "loading" }.into();
             *self.cancel.lock().unwrap() = Some(Arc::clone(&cancel));
@@ -2172,6 +2177,7 @@ impl Assistant {
                                 t.error = Some(e.clone());
                             }
                             t.last_context = rt.decoding.last().map(|d| d.context);
+                            t.decoding = rt.decoding.iter().map(DecodeMetrics::to_json).collect();
                         }
                     }
                     self.app.publish_throttled();
@@ -2447,6 +2453,7 @@ impl Assistant {
                                         format!("{}（输入已派发，效果未核实）", s.label)
                                     } else { s.label.clone() },
                                     ok: s.ok.unwrap_or(false),
+                                    unverified: s.unverified,
                                     error: s.error.clone(),
                                     observation: s.observation.clone(),
                                 })

@@ -1406,6 +1406,7 @@ pub struct TurnRuntime {
 pub struct TurnStepSummary {
     pub label: String,
     pub ok: bool,
+    pub unverified: bool,
     pub error: Option<String>,
     pub observation: Option<Value>,
 }
@@ -2451,6 +2452,7 @@ impl LiveModel {
         let mut final_reply = String::new();
         let mut last_call_offset: Option<usize> = None;
         let mut continuation_nudges = 0u8;
+        let mut verification_nudges = 0u8;
         let mut missing: Option<crate::parse::ParsedCall> = None;
         let mut failed_input: Option<crate::parse::ParsedCall> = None;
 
@@ -2762,6 +2764,46 @@ impl LiveModel {
             }
 
             if cancel.load(Ordering::Relaxed) || kind == "END" || kind == "STOP" {
+                let unverified = sink
+                    .step_summaries()
+                    .into_iter()
+                    .filter(|step| step.ok && step.unverified)
+                    .map(|step| step.label)
+                    .collect::<Vec<_>>();
+                if !cancel.load(Ordering::Relaxed)
+                    && matches!(kind.as_str(), "END" | "STOP")
+                    && verification_nudges == 0
+                    && !unverified.is_empty()
+                {
+                    // An input receipt can mean that the event was sent while
+                    // still leaving its effect unknown. Give the model one
+                    // explicit evidence check before it declares the task
+                    // complete. The engine supplies no target or replacement
+                    // action here.
+                    verification_nudges += 1;
+                    let frame = self.current_handoff_frame(last_seen_png.as_deref());
+                    let verification_close = close_open_tag(&metrics.open_tag);
+                    let feedback = ToolFeedback {
+                        texts: vec![json!({
+                            "verificationRequired": true,
+                            "unverifiedSteps": unverified,
+                            "instruction": "Use the latest attached frame and receipts to decide whether the requested effect is visible. Continue with a model-chosen tool call if needed, otherwise answer with the verified uncertainty."
+                        }).to_string()],
+                        images: frame.png.clone().into_iter().collect(),
+                    };
+                    rt.decoding.push(metrics);
+                    packet = self.receipt_packet(
+                        &feedback,
+                        req.fast,
+                        "verification",
+                        &[],
+                        &verification_close,
+                        frame.video.clone(),
+                    );
+                    separate = true;
+                    sink.on_turn_metrics(&rt);
+                    continue;
+                }
                 if !cancel.load(Ordering::Relaxed) && needs_continuation {
                     // A tool call followed by an empty stop is usually an
                     // incomplete local-model turn. Ask the model to reassess

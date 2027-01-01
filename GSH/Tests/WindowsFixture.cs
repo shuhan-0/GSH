@@ -59,7 +59,14 @@ class Receiver : Form {
     }
     int target=-1, correct;
     string history="";
-    readonly Random random = new Random();
+    // Reproduce a failed sequence without exposing future targets to the
+    // engine. Normal trials still use independent random draws.
+    static Random ChallengeRandom() {
+        int seed;
+        return int.TryParse(Environment.GetEnvironmentVariable("GSH_FIXTURE_SEED"),out seed)
+            ? new Random(seed) : new Random();
+    }
+    readonly Random random = ChallengeRandom();
     void SetupChallenge(){
         Controls.Clear();
         indicator.Bounds=new Rectangle(120,38,560,308);
@@ -189,6 +196,25 @@ class Receiver : Form {
                     case "caret": Console.WriteLine(field.SelectionStart);break;
                     case "events": Console.WriteLine("["+String.Join(",",trace)+"]");break;
 #if REALTIME
+                    case "form":
+                        Controls.Clear();
+                        Controls.Add(new Label{Text="Input",Font=new Font("Segoe UI",18),Bounds=new Rectangle(120,200,300,48)});
+                        Controls.Add(field);
+                        Controls.Add(button);
+                        Console.WriteLine("form");break;
+                    case "pending":
+                        Controls.Clear();
+                        result.Bounds=new Rectangle(150,150,500,130);
+                        result.Font=new Font("Segoe UI",36);
+                        result.Text="Loading...";
+                        Controls.Add(result);
+                        Console.WriteLine("pending");break;
+                    case "completeLater":
+                        var code=random.Next(1000,10000).ToString();
+                        var timer=new System.Windows.Forms.Timer{Interval=650};
+                        timer.Tick+=(s,e)=>{timer.Stop();result.Text=code;timer.Dispose();};
+                        timer.Start();
+                        Console.WriteLine(code);break;
                     case "score": Console.WriteLine(correct);break;
                     case "history": Console.WriteLine(history);break;
 #endif

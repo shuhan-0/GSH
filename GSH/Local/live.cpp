@@ -894,14 +894,31 @@ public:
                 // can dispatch. Rust validates the family-specific payload.
                 // Close a one-token private vote on the next append, including
                 // after an interruption or a fallback to full vision.
-                if (pkt.arg == 3) slot.listener_close = "\n</parameter>\n</function>\n</tool_call>";
+                const bool route = pkt.arg == 4 || pkt.arg == 6;
+                const bool vote = pkt.arg == 3 || route;
+                if (pkt.arg == 3 || pkt.arg == 6) slot.listener_close = "\n</parameter>\n</function>\n</tool_call>";
+                if (pkt.arg == 4) slot.listener_close = "\"}}</tool_call>";
                 string response, status = "LIMIT";
                 bool text = false, thinking = pkt.arg == 1;
                 CodeSpan chat_code;
                 bool new_line = true;
-                while (fits(slot.used, 1, 0)) {
+                while (fits(pool_used(), 1, 0)) {
                     if (stdin_interrupted()) { status = "STOP"; break; }
-                    const auto id = greedy();
+                    auto id = greedy();
+                    if (route) {
+                        // Choose one complete verb. An arbitrary prefix of a
+                        // longer native tool name isn't an action.
+                        const auto *scores = llama_get_logits_ith(ctx, -1);
+                        float best = -std::numeric_limits<float>::infinity();
+                        for (const char *verb : {"view","wait","press","click","move","drag","type","key"}) {
+                            llama_token token;
+                            if (llama_tokenize(vocab,verb,int(std::strlen(verb)),&token,1,false,false) == 1
+                                && scores[token] > best) {
+                                best = scores[token];
+                                id = token;
+                            }
+                        }
+                    }
                     if (!output) std::cout << "FIRST " << elapsed_us(start) << std::endl;
                     if (llama_vocab_is_eog(vocab, id)) { status = "END"; break; }
                     char buf[4096];
@@ -909,7 +926,16 @@ public:
                     check(n >= 0, "invalid ChatML token");
                     // The vote has no second token. Append its text together
                     // with the receipt instead of running an unused decode.
-                    if (pkt.arg == 3) slot.listener_close.insert(0, buf, n);
+                    // W starts a fresh visual pass. No KV or next-token
+                    // logits from this worker turn are needed afterwards.
+                    const bool wait = pkt.arg == 5 && !output && n == 1 && buf[0] == 'W';
+                    if (vote) slot.listener_close.insert(0, buf, n);
+                    else if (wait) {
+                        ++output;
+                        std::cout << "TEXT 57" << std::endl;
+                        status = "END";
+                        break;
+                    }
                     else advance(seq, id);
                     ++output;
                     // Native ChatML permits a preamble before a call. Never
@@ -943,7 +969,8 @@ public:
                         }
                     }
                     // A routing vote predicts exactly one token, never a tool call.
-                    if (pkt.arg == 3) { status = "END"; break; }
+                    if (vote) { status = "END"; break; }
+                    if (pkt.arg == 5 && output >= 384) { status = "PARTIAL"; break; }
                     if (pkt.arg == 2 && output >= 48) { status = "PARTIAL"; break; }
                 }
                 if (!text && !thinking && status == "END" &&
@@ -1323,7 +1350,8 @@ public:
 
 int main(int argc, char **argv) try {
     const bool worker = argc == 9 && string(argv[8]) == "chatml-worker";
-    const bool chatml = worker || (argc == 9 && string(argv[8]) == "chatml");
+    const bool owl = argc == 9 && string(argv[8]) == "chatml-owl";
+    const bool chatml = worker || owl || (argc == 9 && string(argv[8]) == "chatml");
     check(argc == 8 || chatml, "expected model projector device layers context image_tokens cpu_vision [chatml]");
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
@@ -1354,7 +1382,7 @@ int main(int argc, char **argv) try {
     params.n_ubatch = 1024;
     char flag[2] = {};
     const bool twins = !(GetEnvironmentVariableA("GSH_TWINS", flag, sizeof(flag)) == 1 && flag[0] == '0');
-    params.n_seq_max = chatml ? 1 : twins ? MAX_SLOTS : 4;
+    params.n_seq_max = owl ? 2 : chatml ? 1 : twins ? MAX_SLOTS : 4;
     if (chatml) {
         params.n_batch = 512;
         params.n_ubatch = 128;
@@ -1379,7 +1407,10 @@ int main(int argc, char **argv) try {
     mp.warmup = true;
     auto vision = owned<mtmd_free>(mtmd_init_from_file(argv[2], model.get(), mp));
     LiveDecoder decoder(ctx.get(), model.get(), llama_model_get_vocab(model.get()), vision.get(), image_floor);
+    llama_token wait_token[4];
+    const bool compact = chatml && llama_tokenize(llama_model_get_vocab(model.get()),"W",1,wait_token,4,false,false)==1;
     std::cout << "READY " << llama_n_ctx(ctx.get()) << " live-v3"
+              << " compact=" << compact << " wait_route=" << compact
               << " image_min=" << image_floor << " video_min=" << mp.image_min_tokens << " image_max=" << mp.image_max_tokens
               << " vision=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
               << " video_rgb=" << (mtmd_support_vision(vision.get()) ? 1 : 0)

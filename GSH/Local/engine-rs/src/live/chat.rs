@@ -69,7 +69,7 @@ fn observation(raw: &str) -> String {
     safe(&Value::Object(data).to_string())
 }
 
-fn assistant(model: &str, fast: bool) -> String {
+pub(super) fn assistant(model: &str, fast: bool) -> String {
     let thinking = match (model, fast) {
         ("qwen3.5-4b", true) => "<think>\n\n</think>\n\n",
         ("qwen3.5-4b", false) => "<think>\n",
@@ -410,13 +410,19 @@ impl Camera {
     }
 }
 
-fn point(s: &str) -> Option<[u64; 2]> {
+pub(super) fn point(s: &str) -> Option<[u64; 2]> {
     let (x, y) = s
         .trim()
         .trim_matches(['(', ')', '[', ']'])
         .split_once(',')?;
     let p = [x.trim().parse().ok()?, y.trim().parse().ok()?];
     p.iter().all(|v| *v <= 1000).then_some(p)
+}
+
+pub(super) fn button(mut frame: MediaFrame, name: &str, seq: u32) -> Packet {
+    frame.text = USER.into();
+    let after=format!("\nPoint to the {} button. Output only its center coordinates (x, y) in the range 0-1000.{END}{ASSISTANT}",safe(name));
+    Packet {op:1,seq,arg:2,frames:vec![frame],after}
 }
 
 impl LiveModel {

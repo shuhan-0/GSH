@@ -12,6 +12,7 @@ use gsh_core::client::{sends_input, GshClient, WorkerSubmission, WorkerWatch};
 use serde_json::{json, Map, Value};
 mod motion;
 mod chat;
+mod compact;
 mod stream;
 use stream::{VideoClip, VideoWindow};
 #[cfg(test)]
@@ -778,6 +779,8 @@ pub struct DecoderProcess {
     pub capabilities: Capabilities,
     pub context_limit: u64,
     camera_worker: bool,
+    compact: bool,
+    wait_route: bool,
     last_visual_ms: std::sync::atomic::AtomicU64,
     busy: AtomicBool,
     closed: AtomicBool,
@@ -835,7 +838,9 @@ impl DecoderProcess {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-        if !is_gemma(model) { cmd.arg(if worker {"chatml-worker"} else {"chatml"}); }
+        if !is_gemma(model) {
+            cmd.arg(if worker {"chatml-worker"} else if model == "gui-owl-2b" && hive_default() {"chatml-owl"} else {"chatml"});
+        }
         if let Some(dir) = live_exe.parent() {
             cmd.current_dir(dir);
         }
@@ -920,6 +925,8 @@ impl DecoderProcess {
             capabilities: caps,
             context_limit,
             camera_worker: parts.contains(&"camera_worker=1"),
+            compact: parts.contains(&"compact=1"),
+            wait_route: parts.contains(&"wait_route=1"),
             last_visual_ms: Default::default(),
             busy: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -1896,7 +1903,7 @@ impl LiveModel {
                 Err(e) => { eprintln!("GUI-Owl unavailable, continuing with Qwen: {e}"); None }
             }
         } else { None };
-        capabilities.owl_worker = owl.is_some();
+        capabilities.owl_worker = owl.is_some() || model == "gui-owl-2b" && capabilities.slots >= 2 && decoder.compact;
         Ok(Self {
             model: model.to_string(),
             limit,
@@ -2444,6 +2451,7 @@ impl LiveModel {
         let mut last_call_offset: Option<usize> = None;
         let mut continuation_nudges = 0u8;
         let mut missing: Option<crate::parse::ParsedCall> = None;
+        let mut failed_input: Option<crate::parse::ParsedCall> = None;
 
         if !is_gemma(&self.model) && control {
             if let Some(snapshot) = sink.current_controls() {
@@ -2453,12 +2461,25 @@ impl LiveModel {
         let can_delegate_look = dual && req.fast && chat::supports_look(&tool_defs_snapshot)
             && self.owl.as_ref().is_some_and(|w| w.camera_worker);
         let mut camera_candidate = can_delegate_look;
+        let visual_hive = control && req.fast && req.hive && self.compact_worker().is_some()
+            && tool_defs_snapshot.iter().any(|v|v["name"]=="screen");
+        let named = tool_defs_snapshot.iter().any(|v|v["name"]=="control");
+        let mut route_candidate = visual_hive;
+        // A busy speculative worker may temporarily disable delegation.
+        // It must not change an explicit observation-only request.
+        let observation=if control && req.fast && req.hive && self.capabilities.owl_worker {
+            compact::observation(&req.prompt)
+        }else{None};
+        let mut read_only = observation.is_some();
+        if read_only {camera_candidate=false;}
+        let mut viewed:Option<compact::Route>=None;
+        let mut review_start = None;
         let mut needs_grounding = true;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let segment_start = reply_text.len();
+            let segment_start = review_start.unwrap_or(reply_text.len());
             self.prepare_chat(&mut packet, req.fast);
             // Compare complete visual requests, including image prefill. A
             // slower worker can sample again on a new turn without holding
@@ -2472,9 +2493,37 @@ impl LiveModel {
                 sink.fixed_view(cancel).map(|v| chat::Camera::start(v, &mut packet))
             } else { None };
             camera_candidate = false;
+            let mut route = if route_candidate && camera.is_none() && user_updates.is_empty()
+                && !self.has_steers() && packet.frames.iter().all(MediaFrame::is_video) {
+                sink.worker_client().and_then(|client|compact::Route::new(client,named))
+            } else { None };
+            route_candidate = false;
+            if observation==Some(compact::Observation::Current) && read_only {
+                if let Some(r)=route.take() {
+                    let clip=VideoClip::single(r.frame);
+                    if let Some(first)=packet.frames.first(){
+                        packet.frames=clip.current(first.text.clone());
+                    }else if let Some(text)=packet.after.strip_suffix(&chat::assistant(&self.model,true)){
+                        packet.frames=clip.current(format!("{text}\n"));
+                        packet.after=chat::assistant(&self.model,true);
+                    }
+                    if !packet.frames.is_empty(){
+                        self.state.lock().unwrap().last_consumed_frame_key=Some(clip.meta().key());
+                        let prefix=if req.prompt.is_ascii(){"The current view"}else{"当前画面"};
+                        packet.after.push_str(prefix);
+                        sink.on_text(prefix);
+                        reply_text.push_str(prefix);
+                        separate=false;
+                        has_text=true;
+                    }
+                }
+                needs_grounding=false;
+            }else if !read_only {
+                if let Some(r)=route.as_mut(){r.preview(self,&req.prompt);}
+            }
             // A named control already has a dispatch target. Don't burn a
             // second vision pass on every acknowledgement of a control.
-            let worker = if camera.is_some() || dual && needs_grounding && (competitive || rt.delegations == 0)
+            let worker = if camera.is_some() || !read_only && route.is_none() && dual && needs_grounding && (competitive || rt.delegations == 0)
                 && user_updates.is_empty() && sink.current_controls().is_none() {
                 self.propose_point(&packet, &req.prompt)
             } else { None };
@@ -2482,9 +2531,15 @@ impl LiveModel {
                 rt.escalated = true;
                 rt.delegations += 1;
             }
-            let routing = camera.as_ref().map(|c| c.route(&packet));
+            let routing = camera.as_ref().map(|c| c.route(&packet))
+                .or_else(||route.as_ref().map(|r|r.packet(&packet,&self.model,
+                    read_only && self.decoder.wait_route, dual && sink.current_controls().is_none())));
             let reply = self.decode(routing.as_ref().unwrap_or(&packet), cancel, |ev| match ev {
                 StreamEvent::Text(piece) => {
+                    if let Some(r) = route.as_mut() {
+                        r.decision.push_str(piece);
+                        return;
+                    }
                     if let Some(c) = camera.as_mut() {
                         c.decision.push_str(piece);
                         return;
@@ -2561,7 +2616,7 @@ impl LiveModel {
                 other => return Err(format!("unexpected op reply {other:?}")),
             };
 
-            if dual { metrics.slot = Some("queen".into()); }
+            if dual || visual_hive { metrics.slot = Some("queen".into()); }
             if (kind == "FULL" || kind == "LIMIT") && !compacted_once {
                 if kind == "LIMIT" {
                     usage.input_tokens += metrics.input_tokens;
@@ -2630,6 +2685,45 @@ impl LiveModel {
             usage.output_tokens += metrics.output_tokens;
             usage.reasoning_tokens += metrics.thought_tokens;
 
+            // A queen may ask to see the window before authorizing a click.
+            // Hand an ordinary click or press to the same visual worker.
+            if let Some(mut r)=viewed.take() {
+                if kind=="CALL" && user_updates.is_empty() && r.after_view(
+                    self.parse_output(metrics.call.as_deref().unwrap_or(""),&tool_defs_snapshot).ok()
+                ) {
+                    route=Some(r);
+                }
+            }
+            if let Some(mut r) = route {
+                if matches!(kind.as_str(),"END"|"CALL") && !cancel.load(Ordering::Acquire) && !self.has_steers() {
+                    if read_only && r.decision.trim()!="wait"{r.decision="view".into();}
+                    rt.decoding.push(metrics);
+                    let (feedback,review)=self.execute_route(&mut r,&req,sink,cancel,reply_text.len(),&mut rt,&mut usage);
+                    let steers=self.drain_steers(sink, reply_text.len())?;
+                    let clip=VideoClip::single(r.frame.clone());
+                    if !read_only && r.decision.trim()=="view" && steers.is_empty(){viewed=Some(r);}
+                    self.state.lock().unwrap().last_consumed_frame_key=Some(clip.meta().key());
+                    packet=self.receipt_packet(&feedback,req.fast,"route",&steers,"",Some(clip));
+                    if steers.is_empty(){
+                        chat::retain_goal(&mut packet,if review.is_some(){
+                            "只用一句话描述最终画面。不要复述步骤或推断操作成败。"
+                        }else{&req.prompt});
+                        let read_prefix=if req.prompt.is_ascii(){"The current view"}else{"当前画面"};
+                        if let Some(prefix)=review.or_else(||read_only.then_some(read_prefix)) {
+                            review_start=Some(reply_text.len());
+                            packet.after.push_str(prefix);
+                            sink.on_text(prefix);
+                            reply_text.push_str(prefix);
+                            separate=false;
+                            has_text=true;
+                        }
+                    }
+                    user_updates.extend(steers);
+                    needs_grounding=false;
+                    sink.on_turn_metrics(&rt);
+                    continue;
+                }
+            }
             let delegated = camera.as_ref().and_then(|c| c.resolve(owl.as_ref()));
             if let Some(c) = &camera {
                 if delegated.is_some() {
@@ -2650,8 +2744,12 @@ impl LiveModel {
             if matches!(kind.as_str(), "STOP" | "END" | "PARTIAL") && !cancel.load(Ordering::Relaxed)
                 && (self.has_steers() || !needs_continuation && !self.close_if_idle())
             {
+                review_start=None;
                 rt.decoding.push(metrics);
                 let steers = self.drain_steers(sink, reply_text.len())?;
+                if let Some(update)=steers.last(){
+                    read_only=compact::observation(&update.text).is_some();
+                }
                 if self.tape_keep > 0 {
                     self.prune_slot_images(SLOT_MAIN, self.tape_keep, &mut rt);
                 }
@@ -2732,6 +2830,11 @@ impl LiveModel {
                 rt.error = Some("生成在命令完成前结束，这条命令未发送。".into());
                 break;
             }
+            if review_start.is_some() && !self.has_steers() {
+                rt.decoding.push(metrics);
+                rt.error=Some("工蜂已停止，复核时未能确认结果。".into());
+                break;
+            }
             let call_body = metrics.call.clone();
             let open_tag_now = metrics.open_tag.clone();
             let mut current_tool_name = "tool".to_string();
@@ -2745,6 +2848,18 @@ impl LiveModel {
             } else {
                 match delegated.map(Ok).unwrap_or_else(|| self.parse_output(call_body.as_deref().unwrap_or(""), &tool_defs_snapshot)) {
                     Ok(mut parsed) => {
+                        if visual_hive && failed_input.as_ref()==Some(&parsed) && self.close_if_idle() {
+                            metrics.error=Some("repeated_failed_input".into());
+                            rt.decoding.push(metrics);
+                            rt.error=Some("上次输入失败，已拦截相同的重试。".into());
+                            break;
+                        }
+                        if read_only && (parsed.name!="vision" || !matches!(parsed.args.get("action").and_then(Value::as_str),
+                            Some("view"|"status"|"elements"|"context"))) {
+                            rt.decoding.push(metrics);
+                            rt.error=Some("当前任务只允许观察，已拦截操作。".into());
+                            break;
+                        }
                         last_call_offset = Some(reply_text.len());
                         current_tool_name = parsed.name.clone();
                         if hive {
@@ -2755,12 +2870,12 @@ impl LiveModel {
                                 images: vec![],
                             }
                         } else {
-                            let caller = if dual {
+                            let caller = if dual || visual_hive {
                                 if camera.is_some() || owl.as_ref().is_some_and(|r| self.refine_target(&mut parsed,r)) {
                                     Caller::Worker
                                 } else { Caller::Queen }
                             } else { Caller::Main };
-                            let mut owner = if dual {
+                            let mut owner = if dual || visual_hive {
                                 sink.worker_client().map(|client| client.start_worker(
                                     if matches!(caller,Caller::Worker) {SLOT_WORKER} else {SLOT_QUEEN}
                                 )).transpose().map_err(|e|e.code)?
@@ -2776,9 +2891,15 @@ impl LiveModel {
                                     .unwrap_or_else(|e| ToolFeedback::error(&e))
                             };
                             needs_grounding = parsed.name != "control" && camera.is_none();
-                            camera_candidate = can_delegate_look && user_updates.is_empty()
+                            let connected = user_updates.is_empty()
                                 && parsed.name == "vision" && parsed.args.get("action").is_some_and(|a| a == "connect")
                                 && feedback.video_receipt();
+                            camera_candidate = can_delegate_look && connected;
+                            route_candidate = visual_hive && connected;
+                            failed_input=(visual_hive && sends_input(&parsed.name,&parsed.args)
+                                && feedback.texts.iter().any(|s|serde_json::from_str::<Value>(s).is_ok_and(|v|
+                                    v["error"].is_string() && v["error"]!="element_missing")))
+                                .then(||parsed.clone());
                             missing = (!is_gemma(&self.model) && feedback.texts.iter().any(|s|
                                 serde_json::from_str::<Value>(s).is_ok_and(|v| v["error"]=="element_missing")))
                                 .then_some(parsed);

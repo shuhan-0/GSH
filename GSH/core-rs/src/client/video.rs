@@ -17,6 +17,10 @@ pub struct VideoSample {
 }
 
 impl VideoSample {
+    pub fn same_view(&self, other: &Self) -> bool {
+        self.connection == other.connection && self.epoch == other.epoch
+            && self.size == other.size && self.extent == other.extent && self.pixels == other.pixels
+    }
     /// Encode only on demand, e.g. when the user opens a saved step.
     pub fn preview_png(&self) -> Option<Vec<u8>> {
         let [w, h] = self.extent;
@@ -170,7 +174,45 @@ impl Observations {
     }
 }
 
+pub(super) fn bind(c: &Connection, expected: &VideoSample, cancel: &AtomicBool) -> bool {
+    let Some(stream) = &c.observations else { return false };
+    let Some(view) = stream.acquire(c, cancel, None) else { return false };
+    view.data["imageID"].as_str().and_then(|id| stream.get(id)).is_some_and(|s|
+        s.same_view(expected) && s.version >= expected.version && s.rgb == expected.rgb)
+}
+
 impl GshClient {
+    /// Wait on the existing subscription. Never resample, pin coordinates
+    /// or deliver a frame from a replacement window or a different crop.
+    pub fn video_after(&self, previous: &VideoSample, since_ms: u64, timeout: Duration,
+        cancel: &AtomicBool, steer: &AtomicBool) -> Option<Arc<VideoSample>> {
+        let c = self.current_conn()?;
+        let stream = c.observations.as_ref()?;
+        let start = Instant::now();
+        let mut latest = stream.latest.lock().ok()?;
+        loop {
+            if cancelled(cancel, Some(&c.abort)) || steer.load(Ordering::Acquire)
+                || stream.failed.load(Ordering::Acquire) || !(stream.feed.enabled)() {
+                return None;
+            }
+            let (_, _, sample) = latest.as_ref()?;
+            if !sample.same_view(previous) {return None;}
+            if sample.version > previous.version && sample.timestamp_ms >= since_ms {
+                return Some(sample.clone());
+            }
+            let remaining = timeout.checked_sub(start.elapsed())?;
+            latest = stream.ready.wait_timeout(latest, remaining.min(Duration::from_millis(20))).ok()?.0;
+        }
+    }
+
+    pub fn live_video(&self) -> Option<Arc<VideoSample>> {
+        let c = self.current_conn()?;
+        if c.page_session.lock().unwrap().is_some() {return None;}
+        let stream = c.observations.as_ref()?;
+        if stream.failed.load(Ordering::Acquire) || !(stream.feed.enabled)() {return None;}
+        let frame = stream.latest.lock().ok()?.as_ref()?.2.clone();
+        Some(frame)
+    }
     /// Pin the RGB coordinate anchor only for an active fixed-cursor view.
     /// The live feed alone cannot authorize or rebind a camera movement.
     pub fn fixed_view(&self, cancel: &AtomicBool) -> Option<Arc<VideoSample>> {

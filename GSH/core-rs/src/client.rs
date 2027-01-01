@@ -742,6 +742,7 @@ struct SyncState {
     retiring: bool,
     progress: Option<Value>,
     worker: Option<worker::ActiveWorker>,
+    receipt_only: bool,
     busy: bool,
     stream_sampling: bool,
     input_stop: Arc<AtomicBool>,
@@ -753,6 +754,7 @@ impl Drop for BusyGuard<'_> {
         let (mu, cv) = self.0;
         let mut st = mu.lock().unwrap();
         st.busy = false;
+        st.receipt_only = false;
         st.retiring = false;
         st.progress = None;
         // A release request raises this flag to interrupt an in-flight action.
@@ -972,6 +974,17 @@ impl GshClient {
             })));
         }
         let input = submission.filter(|_| args.as_object().is_some_and(|a| sends_input(tool, a)));
+        if let Some(expected) = input.and_then(WorkerSubmission::frame) {
+            let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
+            if !matches!(tool, "screen" | "control") || args.get("actions").is_some()
+                || args.get("waitMs").is_some() || args.get("feedback").is_some()
+                || c.page_session.lock().unwrap().is_some()
+                || !video::bind(&c, expected, cancel)
+            {
+                return Ok(CallOutput::from_value(json!({"ok":false,"sent":false,"error":"stale_video"})));
+            }
+            self.sync.0.lock().unwrap().receipt_only = args["op"] != "look";
+        }
         let batch = tool == "screen";
         let mut output = self.call_inner(tool, args, cancel);
         if batch && (output.is_err() || cancel.load(Ordering::Relaxed)) {
@@ -1469,6 +1482,10 @@ impl GshClient {
         }
         // Automatic waits follow a real main-frame navigation. A caller's
         // explicit waitMs remains authoritative, including waitMs:0.
+        if self.sync.0.lock().unwrap().receipt_only {
+            c.needs_view.store(true, Ordering::Relaxed);
+            return Ok(result);
+        }
         if !explicit_wait && result.data["ok"] == true && !cancel.load(Ordering::Relaxed) {
             if let Err(e) = wait_for_page_paint(&c, cancel) {
                 result.merge_json(json!({ "viewError": e.code }));
@@ -2822,6 +2839,9 @@ fn observe_dispatch<F>(
 where
     F: FnOnce() -> Result<Value, CoreError>,
 {
+    if c.sync.0.lock().unwrap().receipt_only {
+        return dispatch().map(|r| (r, "deferred", None));
+    }
     let rect = c.tail.lock().unwrap().rect;
     let ttl = (((opts.action_ms + opts.settle_max_ms.max(opts.exact_wait_ms)) as f64 / 1000.0)
         .ceil() as u64

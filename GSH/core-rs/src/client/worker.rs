@@ -14,6 +14,7 @@ pub struct WorkerSubmission {
     owner: Owner,
     sequence: u64,
     connection: Option<u64>,
+    frame: Option<Arc<VideoSample>>,
 }
 
 pub struct WorkerSession {
@@ -208,6 +209,16 @@ impl GshClient {
 }
 
 impl WorkerSubmission {
+    /// A host-only ticket. The caller consumes video separately and must
+    /// bind each subsequent spatial action to the image it actually saw.
+    pub fn on_video(mut self, frame: Arc<VideoSample>) -> Self {
+        self.frame = Some(frame);
+        self
+    }
+
+    pub(super) fn frame(&self) -> Option<&VideoSample> {
+        self.frame.as_deref()
+    }
     pub(super) fn matches_source(&self, connection: Option<&Connection>) -> bool {
         self.connection == connection.map(|c| c.id)
     }
@@ -304,6 +315,7 @@ impl WorkerSession {
             owner: self.owner,
             sequence: self.sequence,
             connection: connection.map(|c| c.id),
+            frame: None,
         }
     }
 

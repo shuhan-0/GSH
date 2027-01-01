@@ -26,7 +26,51 @@ fn background_visual_dual_sequence() {
     color_sequence(Some("qwen3.5-4b"), false);
 }
 
+#[test]
+#[ignore = "requires REALTIME WindowsFixture and GUI-Owl"]
+fn background_owl_dual_sequence() {
+    color_sequence(Some("gui-owl-2b"), true);
+}
+
+#[test]
+#[ignore = "same random challenge without automatic control lists"]
+fn background_visual_owl_dual_sequence() {
+    color_sequence(Some("gui-owl-2b"), false);
+}
+
 fn color_sequence(profile: Option<&str>, controls: bool) {
+    challenge(profile, controls, true);
+}
+
+#[test]
+#[ignore = "real Windows fixture, screen coordinates only"]
+fn background_owl_coordinates() {
+    challenge(Some("gui-owl-2b"), false, false);
+}
+
+#[test]
+#[ignore = "real Windows fixture, screen coordinates only"]
+fn background_hybrid_coordinates() {
+    challenge(Some("qwen3.5-4b"), false, false);
+}
+
+fn challenge(profile: Option<&str>, controls: bool, named: bool) {
+    exercise(profile, controls, named, false);
+}
+
+#[test]
+#[ignore = "requires REALTIME WindowsFixture and GUI-Owl"]
+fn background_tasks_owl() {
+    exercise(Some("gui-owl-2b"), true, true, true);
+}
+
+#[test]
+#[ignore = "requires REALTIME WindowsFixture, Qwen and GUI-Owl"]
+fn background_tasks_hybrid() {
+    exercise(Some("qwen3.5-4b"), true, true, true);
+}
+
+fn exercise(profile: Option<&str>, controls: bool, named: bool, tasks: bool) {
     use crate::assistant::{add_observation_guidance, current_control_snapshot, local_tools};
     use std::sync::atomic::AtomicUsize;
     struct Target {
@@ -34,7 +78,12 @@ fn color_sequence(profile: Option<&str>, controls: bool) {
         client: Arc<GshClient>,
         since: Instant,
         calls: usize,
+        worker_inputs: usize,
         include_controls: bool,
+        named: bool,
+        tasks: bool,
+        editing: bool,
+        attempts: usize,
         cancel: AtomicBool,
         controls: Option<Value>,
         input: std::process::ChildStdin,
@@ -66,6 +115,9 @@ fn color_sequence(profile: Option<&str>, controls: bool) {
             _: usize,
         ) -> Result<ToolFeedback, String> {
             self.calls += 1;
+            if matches!(caller, Caller::Worker) && tool != "vision" {
+                self.worker_inputs += 1;
+            }
             let a = Value::Object(args);
             println!(
                 "proposal {}ms {caller:?} {tool} {a}",
@@ -75,18 +127,33 @@ fn color_sequence(profile: Option<&str>, controls: bool) {
                 .as_array()
                 .cloned()
                 .unwrap_or_else(|| vec![a.clone()]);
-            let allowed = match tool {
-                "vision" => matches!(a["action"].as_str(), Some("view" | "elements" | "status")),
-                "control" => steps.iter().all(|s| s["op"] == "press"),
-                "screen" => {
-                    a.get("via").is_none()
-                        && steps
-                            .iter()
-                            .all(|s| s["op"] == "click" && s.get("via").is_none())
+            let allowed = if self.tasks && tool != "vision" {
+                self.attempts += 1;
+                self.editing
+                    && self.attempts == 1
+                    && tool == "control"
+                    && a["op"] == "set"
+                    && a["name"] == "Input"
+                    && a.get("actions").is_none()
+            } else {
+                match tool {
+                    "vision" => {
+                        matches!(a["action"].as_str(), Some("view" | "elements" | "status"))
+                    }
+                    "control" => self.named && steps.iter().all(|s| s["op"] == "press"),
+                    "screen" => {
+                        a.get("via").is_none()
+                            && steps
+                                .iter()
+                                .all(|s| s["op"] == "click" && s.get("via").is_none())
+                    }
+                    _ => false,
                 }
-                _ => false,
             };
             assert!(self.calls <= 12, "worker did not finish");
+            if self.tasks && !allowed {
+                self.cancel.store(true, Ordering::Release);
+            }
             if !allowed {
                 return Err("outside test target".into());
             }
@@ -152,7 +219,11 @@ fn color_sequence(profile: Option<&str>, controls: bool) {
         None => real_test_model(&exe, &dir),
     });
     assert!(engine.capabilities.video_rgb);
-    engine.set_tool_defs(&local_tools(true));
+    let mut tools = local_tools(true);
+    if !named {
+        tools.retain(|t| t["name"] != "control");
+    }
+    engine.set_tool_defs(&tools);
     if profile.is_some() {
         println!("capabilities {}", engine.capabilities.to_json());
         println!("prime {}ms", engine.prime(true, true, HELP_WORKER).unwrap());
@@ -223,12 +294,115 @@ fn color_sequence(profile: Option<&str>, controls: bool) {
         client: client.clone(),
         since: start,
         calls: 0,
+        worker_inputs: 0,
         cancel: AtomicBool::new(false),
         include_controls: controls,
+        named,
+        tasks,
+        editing: false,
+        attempts: 0,
         controls: current_control_snapshot(&view.data).filter(|_| controls),
         input,
         lines,
     };
+    if tasks {
+        let mut failures = vec![];
+        let mut expected_code = String::new();
+        for (mode, goal) in [
+            (
+                "read",
+                "只观察当前窗口，告诉我中间按钮上的英文。不要点击或操作。",
+            ),
+            (
+                "pending",
+                "等待窗口加载结束，告诉我出现的四位数字。不要操作窗口。",
+            ),
+            ("form", "在 Input 输入框填入「GSH 007 测试」，不要提交。"),
+        ] {
+            if mode != "read" {
+                let before = client.live_video().unwrap();
+                writeln!(sink.input, "{mode}").unwrap();
+                assert_eq!(sink.lines.next().unwrap().unwrap(), mode);
+                let frame = client
+                    .video_after(
+                        &before,
+                        before.timestamp_ms,
+                        Duration::from_secs(2),
+                        &cancel,
+                        &cancel,
+                    )
+                    .unwrap();
+                let observed = client
+                    .call("vision", json!({"action":"elements"}), &cancel)
+                    .unwrap();
+                sink.controls = current_control_snapshot(&observed.data);
+                println!("setup {mode} v{}", frame.version);
+            }
+            let expected = if mode == "pending" {
+                writeln!(sink.input, "completeLater").unwrap();
+                sink.lines.next().unwrap().unwrap()
+            } else if mode == "form" {
+                "GSH 007 测试".to_string()
+            } else {
+                "Start".to_string()
+            };
+            if mode == "pending" {
+                expected_code = expected.clone();
+            }
+            sink.cancel.store(false, Ordering::Release);
+            sink.since = Instant::now();
+            sink.calls = 0;
+            sink.attempts = 0;
+            sink.editing = mode == "form";
+            let out = engine
+                .run_turn(
+                    TurnRequest {
+                        prompt: goal.into(),
+                        instructions: HELP_WORKER.into(),
+                        audio_wav: None,
+                        fast: true,
+                        hive: true,
+                        start_ms: now_ms(),
+                    },
+                    &cancel,
+                    &mut sink,
+                )
+                .unwrap();
+            writeln!(sink.input, "field\nstats\ntruth").unwrap();
+            let field = sink.lines.next().unwrap().unwrap();
+            let stats: Value = serde_json::from_str(&sink.lines.next().unwrap().unwrap()).unwrap();
+            let truth = sink.lines.next().unwrap().unwrap();
+            assert_eq!(stats["foreground"], false);
+            assert_eq!(stats["presses"], 0);
+            let ok = out.runtime.error.is_none()
+                && if sink.editing {
+                    field == expected
+                        && sink.attempts == 1
+                        && sink.worker_inputs == 1
+                        && truth == expected_code.as_str()
+                } else {
+                    sink.attempts == 0
+                        && out.text.contains(&expected)
+                        && (mode != "read" || out.runtime.decoding.len() == 1)
+                        && (mode != "pending"
+                            || out.runtime.decoding.len() == 2
+                                && out.runtime.decoding[0].output_tokens == 1)
+                };
+            println!("{mode} {}ms attempts={} text={:?} field={field:?} expected={expected} error={:?} ok={ok}",
+                sink.since.elapsed().as_millis(),sink.attempts,out.text.chars().take(100).collect::<String>(),out.runtime.error);
+            if !ok {
+                failures.push(mode);
+            }
+        }
+        client
+            .call("vision", json!({"action":"disconnect"}), &cancel)
+            .unwrap();
+        drop(sink);
+        receiver.wait().unwrap();
+        engine.close();
+        assert!(failures.is_empty(), "{failures:?}");
+        return;
+    }
     let task=HiveTask{root:"操作已连接的窗口，按 Start 开始，观察大色块，每次按下对应颜色的英文按钮。每次按下后颜色都会随机改变，只根据新画面选下一次，直到出现 Finished。",..Default::default()};
     let mut rt = TurnRuntime::default();
     let result = if profile.is_some() {
@@ -250,9 +424,6 @@ fn color_sequence(profile: Option<&str>, controls: bool) {
         rt = out.runtime;
         if hive_default() {
             assert!(engine.capabilities.owl_worker);
-            if !controls {
-                assert!(rt.delegations > 0);
-            }
         }
         Ok((json!({"workerStop":"turn"}), None))
     } else {
@@ -266,12 +437,7 @@ fn color_sequence(profile: Option<&str>, controls: bool) {
             &mut rt,
         )
     };
-    let rgb_inputs: usize = rt
-        .decoding
-        .iter()
-        .filter(|x| x.slot.as_deref() != Some("owl"))
-        .map(|x| x.video_samples)
-        .sum();
+    let rgb_inputs: usize = rt.decoding.iter().map(|x| x.video_samples).sum();
     for x in rt.decoding {
         println!(
             "{:?} {}ms prefill={}ms rgb={} in={} out={} thought={}",
@@ -309,6 +475,12 @@ fn color_sequence(profile: Option<&str>, controls: bool) {
     receiver.wait().unwrap();
     engine.close();
     println!("RGB updates {}", updates.load(Ordering::Relaxed));
+    if profile.is_some() && hive_default() {
+        println!("worker inputs {}", sink.worker_inputs);
+        assert!(rt.delegations > 0);
+        assert_eq!(sink.worker_inputs, 5);
+        assert_eq!(sink.calls, 5);
+    }
     assert!(updates.load(Ordering::Relaxed) > 0);
     assert!(rgb_inputs >= 5);
     assert_eq!(stats["foreground"], false);

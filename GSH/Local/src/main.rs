@@ -642,6 +642,8 @@ impl Window {
             info(&stream_desc);
             if v.hive && !v.control {
                 info("蜂群协作     仅对话模式下暂停");
+            } else if v.hive && caps["owlWorker"] == true && v.model == "gui-owl-2b" {
+                info("蜂群协作     纯 Owl · 共享权重，独立上下文");
             } else if v.hive && caps["owlWorker"] == true {
                 info("蜂群协作     Qwen 蜂后 + Owl 视觉工蜂");
             } else if v.hive && caps["slots"].as_u64().is_some_and(|n| n < 4) {

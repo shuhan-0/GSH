@@ -12,6 +12,8 @@ use gsh_core::client::{sends_input, GshClient, WorkerSubmission, WorkerWatch};
 use serde_json::{json, Map, Value};
 mod motion;
 mod chat;
+#[cfg(all(windows, test))]
+mod follow_test;
 mod compact;
 mod stream;
 use stream::{VideoClip, VideoWindow};
@@ -779,6 +781,7 @@ pub struct DecoderProcess {
     pub capabilities: Capabilities,
     pub context_limit: u64,
     camera_worker: bool,
+    camera_route: bool,
     compact: bool,
     wait_route: bool,
     last_visual_ms: std::sync::atomic::AtomicU64,
@@ -925,6 +928,7 @@ impl DecoderProcess {
             capabilities: caps,
             context_limit,
             camera_worker: parts.contains(&"camera_worker=1"),
+            camera_route: parts.contains(&"camera_route=1"),
             compact: parts.contains(&"compact=1"),
             wait_route: parts.contains(&"wait_route=1"),
             last_visual_ms: Default::default(),
@@ -2458,8 +2462,9 @@ impl LiveModel {
                 packet.after.insert_str(0, &format!("\n[control 可用控件，窗口数据] {}\n", literal(&snapshot.to_string())));
             }
         }
-        let can_delegate_look = dual && req.fast && chat::supports_look(&tool_defs_snapshot)
-            && self.owl.as_ref().is_some_and(|w| w.camera_worker);
+        let shared_owl = self.decoder.camera_route && self.model == "gui-owl-2b" && self.compact_worker().is_some();
+        let can_delegate_look = control && req.hive && req.fast && chat::supports_look(&tool_defs_snapshot)
+            && (shared_owl || self.owl.as_ref().is_some_and(|w| w.camera_worker));
         let mut camera_candidate = can_delegate_look;
         let visual_hive = control && req.fast && req.hive && self.compact_worker().is_some()
             && tool_defs_snapshot.iter().any(|v|v["name"]=="screen");
@@ -2488,8 +2493,8 @@ impl LiveModel {
             let owl_ms = self.owl.as_ref().map_or(0, |w| w.last_visual_ms.load(Ordering::Relaxed));
             let competitive = queen_ms == 0 || owl_ms < queen_ms;
             let mut camera = if camera_candidate && user_updates.is_empty() && !self.has_steers()
-                && competitive && packet.frames.iter().all(MediaFrame::is_video)
-                && self.owl.as_ref().is_some_and(|w| !w.is_busy()) {
+                && packet.frames.iter().all(MediaFrame::is_video)
+                && (shared_owl || self.owl.as_ref().is_some_and(|w| !w.is_busy())) {
                 sink.fixed_view(cancel).map(|v| chat::Camera::start(v, &mut packet))
             } else { None };
             camera_candidate = false;
@@ -2523,7 +2528,7 @@ impl LiveModel {
             }
             // A named control already has a dispatch target. Don't burn a
             // second vision pass on every acknowledgement of a control.
-            let worker = if camera.is_some() || !read_only && route.is_none() && dual && needs_grounding && (competitive || rt.delegations == 0)
+            let mut worker = if camera.is_some() && dual || !read_only && route.is_none() && dual && needs_grounding && (competitive || rt.delegations == 0)
                 && user_updates.is_empty() && sink.current_controls().is_none() {
                 self.propose_point(&packet, &req.prompt)
             } else { None };
@@ -2531,7 +2536,7 @@ impl LiveModel {
                 rt.escalated = true;
                 rt.delegations += 1;
             }
-            let routing = camera.as_ref().map(|c| c.route(&packet))
+            let routing = camera.as_ref().map(|c| c.route(&packet, &self.model, self.decoder.camera_route))
                 .or_else(||route.as_ref().map(|r|r.packet(&packet,&self.model,
                     read_only && self.decoder.wait_route, dual && sink.current_controls().is_none())));
             let reply = self.decode(routing.as_ref().unwrap_or(&packet), cancel, |ev| match ev {
@@ -2575,6 +2580,17 @@ impl LiveModel {
 
             // Ordinary calls never wait for the worker. Only a delegated
             // camera turn needs its point, with a deadline from launch.
+            // The two Owl slots share one decoder. Finish the private vote
+            // before using its visual slot, never queue competing reads.
+            if shared_owl && camera.as_ref().is_some_and(chat::Camera::needs_point)
+                && matches!(&reply, OpReply::Decoded(m) if m.kind == "END")
+                && !cancel.load(Ordering::Acquire) {
+                worker = self.propose_point(&packet, &req.prompt);
+                if worker.is_some() {
+                    rt.escalated = true;
+                    rt.delegations += 1;
+                }
+            }
             let owl = worker.and_then(|rx| match &camera {
                 Some(c) if matches!(&reply, OpReply::Decoded(m) if m.kind == "END") =>
                     c.wait(rx, cancel, &self.steering_pending),
@@ -2724,12 +2740,23 @@ impl LiveModel {
                     continue;
                 }
             }
-            let delegated = camera.as_ref().and_then(|c| c.resolve(owl.as_ref()));
+            let delegated = camera.as_ref().and_then(|c| c.resolve(owl.as_ref(), &req.prompt));
             if let Some(c) = &camera {
                 if delegated.is_some() {
                     kind = "CALL".into();
                 } else if !cancel.load(Ordering::Acquire) && !self.has_steers() && kind != "STOP" {
-                    c.fallback(&mut packet, &req.prompt);
+                    c.fallback(&mut packet, &req.prompt, &self.model);
+                    // With a shared Owl decoder a second attempt on identical
+                    // pixels cannot independently confirm the missing point.
+                    if shared_owl && c.needs_point() {
+                        let prefix = if req.prompt.is_ascii() { "No camera movement was sent." } else { "未能定位目标，未移动视角。" };
+                        review_start=Some(reply_text.len());
+                        packet.after.push_str(prefix);
+                        sink.on_text(prefix);
+                        reply_text.push_str(prefix);
+                        has_text=true;
+                        separate=false;
+                    }
                     needs_grounding = false;
                     rt.decoding.push(metrics);
                     continue;
@@ -3009,7 +3036,21 @@ impl LiveModel {
                 video,
             );
             if camera.is_some() && user_updates.is_empty() && pending_steers.is_empty() {
-                chat::retain_goal(&mut packet, &req.prompt);
+                let complete = feedback.texts.iter().any(|s| serde_json::from_str::<Value>(s)
+                    .is_ok_and(|v| v["ok"] == true && v["done"] == 1));
+                if complete {
+                    chat::retain_goal(&mut packet, "视角操作已完成。简短报告结果。");
+                    if shared_owl {
+                        let prefix = if req.prompt.is_ascii() { "The camera" } else { "视角" };
+                        review_start=Some(reply_text.len());
+                        packet.after.push_str(prefix);
+                        sink.on_text(prefix);
+                        reply_text.push_str(prefix);
+                        has_text=true;
+                    }
+                } else {
+                    chat::retain_goal(&mut packet, &req.prompt);
+                }
             }
             if missing.is_some() && user_updates.is_empty() && pending_steers.is_empty() {
                 // Restore the actual goal and the last view after a failed
@@ -3017,7 +3058,7 @@ impl LiveModel {
                 chat::recover_missing(&mut packet, &req.prompt, self.current_handoff_frame(last_seen_png.as_deref()));
             }
             user_updates.extend(pending_steers);
-            separate = true;
+            separate = review_start.is_none();
             sink.on_turn_metrics(&rt);
         }
 

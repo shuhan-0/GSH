@@ -4,7 +4,12 @@ use serde_json::{json, Value};
 // A coarse grounding may land at the edge of a small feature. Only snap
 // to its centroid when the surrounding band is uniform and the feature is
 // isolated. Leave textured patches to the normal image tracker.
-pub(super) fn anchor([w, h]: [u32; 2], rgb: &[u8], point: [u64; 2]) -> Option<[u64; 2]> {
+pub(super) fn anchor(
+    [w, h]: [u32; 2],
+    rgb: &[u8],
+    point: [u64; 2],
+    moving: bool,
+) -> Option<[u64; 2]> {
     let (w, h) = (w as usize, h as usize);
     if w < 64 || h < 64 || w > 1024 || h > 1024 || rgb.len() != w * h * 3 {
         return None;
@@ -21,14 +26,36 @@ pub(super) fn anchor([w, h]: [u32; 2], rgb: &[u8], point: [u64; 2]) -> Option<[u
         return None;
     }
     let pixels = rgb.as_chunks::<3>().0;
-    let differs = |a: [u8; 3], b: [u8; 3]| (0..3).any(|c| a[c].abs_diff(b[c]) > 24);
+    // A faint grid or texture crossing the search boundary need not
+    // disqualify an isolated, high contrast moving foreground feature.
+    let threshold = if moving { 64 } else { 24 };
+    let differs = |a: [u8; 3], b: [u8; 3]| (0..3).any(|c| a[c].abs_diff(b[c]) > threshold);
     let bg = pixels[(y - r) * w + x - r];
     let mut sum = [0usize; 2];
     let mut n = 0;
     let mut nearest = r;
+    // On a coarse miss pick the nearest contrasting seed. Do not average
+    // unrelated foreground objects into a point between them.
+    let seed = if moving {
+        let mut best = (usize::MAX, bg);
+        for j in y - r / 4..=y + r / 4 {
+            for i in x - r / 4..=x + r / 4 {
+                let p = pixels[j * w + i];
+                let d = i.abs_diff(x).pow(2) + j.abs_diff(y).pow(2);
+                let contrast = (0..3).map(|c| p[c].abs_diff(bg[c]) as usize).sum::<usize>();
+                if differs(p, bg) && d * 16 + 765 - contrast < best.0 {
+                    best = (d * 16 + 765 - contrast, p);
+                }
+            }
+        }
+        (best.0 != usize::MAX).then_some(best.1)
+    } else {
+        None
+    };
     for j in y - r..=y + r {
         for i in x - r..=x + r {
-            if !differs(pixels[j * w + i], bg) {
+            let p = pixels[j * w + i];
+            if !differs(p, bg) || seed.is_some_and(|s| (0..3).any(|c| p[c].abs_diff(s[c]) > 112)) {
                 continue;
             }
             let distance = i.abs_diff(x).max(j.abs_diff(y));
@@ -40,6 +67,9 @@ pub(super) fn anchor([w, h]: [u32; 2], rgb: &[u8], point: [u64; 2]) -> Option<[u
             sum[1] += j;
             n += 1;
         }
+    }
+    if moving && n < 8 {
+        return anchor([w as u32, h as u32], rgb, point, false);
     }
     if n < 8 || nearest > r / 4 {
         return None;

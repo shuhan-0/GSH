@@ -171,7 +171,7 @@ pub(super) fn check_fields(action: &Value, index: usize) -> Result<(), CoreError
     let op = action["op"].as_str().unwrap_or("");
     let allowed: &[&str] = match op {
         "move" => &["x", "y", "durationMs"],
-        "look" if WINDOWS => &["x", "y"],
+        "look" if WINDOWS => &["x", "y", "trackMs"],
         "moveBy" => &["dx", "dy", "durationMs"],
         "scroll" => &["x", "y", "dx", "dy"],
         "drag" => &["x", "y", "toX", "toY", "durationMs", "button"],

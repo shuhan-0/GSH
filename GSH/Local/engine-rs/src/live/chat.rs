@@ -53,6 +53,9 @@ fn observation(raw: &str) -> String {
     let Ok(Value::Object(mut data)) = serde_json::from_str(raw) else {
         return safe(raw);
     };
+    if let Some(Value::Array(steps)) = data.remove("lookSteps") {
+        data.insert("corrections".into(), json!(steps.len()));
+    }
     if data.get("done") == Some(&json!(1)) && data.get("ok") == Some(&Value::Bool(true)) {
         for key in [
             "receipts",
@@ -333,8 +336,7 @@ pub(super) struct Proposal {
     image_id: Option<String>,
 }
 
-// A private routing turn has exactly two outcomes. Only an explicit LOOK
-// and a complete point from this request may reach the shared dispatcher.
+// Only a camera vote and a complete point from this request can dispatch.
 pub(super) struct Camera {
     pub sample: Arc<gsh_core::client::VideoSample>,
     pub decision: String,
@@ -353,14 +355,28 @@ impl Camera {
         }
     }
 
-    pub fn route(&self, packet: &Packet) -> Packet {
-        let end = assistant("qwen3.5-4b", true);
+    pub fn route(&self, packet: &Packet, model: &str, constrained: bool) -> Packet {
+        let end = assistant(model, true);
         let task = packet.after.strip_suffix(&end).unwrap_or(&packet.after);
         let prefix = &packet.frames[0].text;
+        let (arg, start) = if model == "gui-owl-2b" {
+            (8, r#"<tool_call>{"name":"route","arguments":{"action":""#)
+        } else {
+            (if constrained { 7 } else { 3 }, "<tool_call>\n<function=route>\n<parameter=action>\n")
+        };
+        let intent = if constrained {
+            "前台固定准星。根据用户要求选择 action：track 持续跟随移动目标，look 单次转向静止目标，view 其他请求或只观察。"
+        } else {
+            "前台固定准星。route 的 action 仅当用户明确要求转向指定的静止目标时选 look，由工蜂定位并转向，不点击。其他情况选 view 获取画面。"
+        };
         Packet {
-            op: packet.op, seq: packet.seq, arg: 3, frames: vec![],
-            after: format!("{prefix}{task}\n前台固定准星。route 的 action 仅当用户明确要求转向指定的静止目标时选 look，由工蜂定位并转向，不点击。其他情况选 view 获取画面。{end}<tool_call>\n<function=route>\n<parameter=action>\n"),
+            op: packet.op, seq: packet.seq, arg, frames: vec![],
+            after: format!("{prefix}{task}\n{intent}{end}{start}"),
         }
+    }
+
+    pub fn needs_point(&self) -> bool {
+        matches!(self.decision.trim(), "look" | "track")
     }
 
     pub fn wait(
@@ -371,7 +387,7 @@ impl Camera {
     ) -> Option<Proposal> {
         #[cfg(test)]
         println!("route {:?}", self.decision);
-        if !self.decision.trim().eq_ignore_ascii_case("look") {
+        if !self.needs_point() {
             return None;
         }
         while self.start.elapsed() < Duration::from_millis(1100)
@@ -387,25 +403,36 @@ impl Camera {
         None
     }
 
-    pub fn resolve(&self, proposal: Option<&Proposal>) -> Option<ParsedCall> {
-        let [x, y] = motion::anchor(self.sample.extent, &self.sample.rgb, proposal?.point?)?;
-        Some(ParsedCall {
+    pub fn resolve(&self, proposal: Option<&Proposal>, goal: &str) -> Option<ParsedCall> {
+        let plain = compact::unquoted(goal);
+        let tracking = ["持续跟随", "持续跟踪", "持续追踪", "连续跟踪", "保持跟随", "keep tracking", "keep following"]
+            .iter().any(|s| plain.contains(s))
+            && !["不要持续", "不用持续", "禁止持续", "不要跟", "do not", "don't"]
+                .iter().any(|s| plain.contains(s));
+        let [x, y] = motion::anchor(self.sample.extent, &self.sample.rgb, proposal?.point?, tracking)?;
+        let mut call = ParsedCall {
             name: "screen".into(),
             args: Map::from_iter([
                 ("op".into(), json!("look")),
                 ("x".into(), json!(x)),
                 ("y".into(), json!(y)),
             ]),
-        })
+        };
+        // A look vote authorizes the camera only. Duration needs a separate,
+        // explicit request, even when the model voted for tracking.
+        if tracking {
+            call.args.insert("trackMs".into(), json!(3000));
+        }
+        Some(call)
     }
 
-    pub fn fallback(&self, packet: &mut Packet, task: &str) {
+    pub fn fallback(&self, packet: &mut Packet, task: &str, model: &str) {
         packet.op = 2;
         packet.frames[0].text = format!("{END}{USER}<tool_response>\n");
         packet.after = format!(
             "\n{{\"sent\":false,\"image\":\"current\"}}\n</tool_response>\n根据画面处理原任务，目标不可见时不要移动。\n{}{}",
             safe(task),
-            assistant("qwen3.5-4b", true)
+            assistant(model, true)
         );
     }
 }
@@ -431,7 +458,12 @@ impl LiveModel {
         packet: &Packet,
         task: &str,
     ) -> Option<mpsc::Receiver<Proposal>> {
-        let worker = self.owl.as_ref()?.clone();
+        let (worker, seq) = match &self.owl {
+            Some(owl) => (owl.clone(), 0),
+            None if self.model == "gui-owl-2b" && self.capabilities.slots >= 2 =>
+                (self.decoder.clone(), SLOT_WORKER),
+            _ => return None,
+        };
         if worker.is_busy() || self.has_steers() {
             return None;
         }
@@ -443,11 +475,11 @@ impl LiveModel {
         frame.text = USER.into();
         let after=format!("\n定位任务中的目标物体或控件，不要定位光标或准星。{}\n只输出目标中心点坐标x,y，图像左上角(0,0)，右下角(1000,1000)。找不到目标时输出 NONE。{END}{ASSISTANT}",safe(task));
         let (tx, rx) = mpsc::sync_channel(1);
-        thread::spawn(move || {
+        let locate = move || {
             let mut text = String::new();
             let pkt = Packet {
                 op: 1,
-                seq: 0,
+                seq,
                 arg: 2,
                 frames: vec![frame],
                 after,
@@ -471,7 +503,15 @@ impl LiveModel {
                     image_id,
                 });
             }
-        });
+            if seq == SLOT_WORKER {
+                let _ = worker.simple_op(&Packet {op:8, seq, arg:0, frames:vec![], after:String::new()});
+            }
+        };
+        if seq == SLOT_WORKER {
+            locate();
+        } else {
+            thread::spawn(locate);
+        }
         Some(rx)
     }
 

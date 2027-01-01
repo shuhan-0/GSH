@@ -13,7 +13,7 @@ pub(super) enum Observation {
     Observe,
 }
 
-pub(super) fn observation(goal: &str) -> Option<Observation> {
+pub(super) fn unquoted(goal: &str) -> String {
     let mut quoted = None;
     let mut plain = String::new();
     for c in goal.chars() {
@@ -32,7 +32,11 @@ pub(super) fn observation(goal: &str) -> Option<Observation> {
             plain.push(c);
         }
     }
-    let lower = plain.to_lowercase();
+    plain.to_lowercase()
+}
+
+pub(super) fn observation(goal: &str) -> Option<Observation> {
+    let lower = unquoted(goal);
     let only = lower
         .split(['，', ',', '。', '.', '！', '!', '；', ';', '\n'])
         .any(|part| {

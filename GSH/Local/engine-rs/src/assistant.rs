@@ -150,7 +150,7 @@ pub(crate) fn add_observation_guidance(tool: &str, args: &Map<String, Value>, da
     {
         data["hint"] = json!("No matching accessibility labels. This is not OCR. Inspect the screenshot for visible targets, or use vision view to refresh. Do not search for the task instruction as a button name.");
     }
-    if data["hiddenCenterCursor"] == true && !data["error"].is_string() && data["centered"] != true {
+    if data["hiddenCenterCursor"] == true && !data["error"].is_string() && !data["centered"].is_boolean() {
         data["cameraHint"] = json!("Hidden cursor at center. If the view turns around a fixed focus, use screen op look with target x,y alone. Inspect centered and the image before any other action. moveBy uses raw relative counts.");
     }
 }

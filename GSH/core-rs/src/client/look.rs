@@ -79,6 +79,15 @@ pub(super) fn run(
         return Err(CoreError::new("input_route_held"));
     }
     let e = &input["actions"][0];
+    let tracking = e
+        .get("trackMs")
+        .map(|v| {
+            v.as_u64()
+                .filter(|ms| (1..=3000).contains(ms))
+                .map(Duration::from_millis)
+                .ok_or_else(|| CoreError::new("invalid_track_duration"))
+        })
+        .transpose()?;
     let coordinate = |key: &str| {
         e[key]
             .as_i64()
@@ -140,8 +149,13 @@ pub(super) fn run(
     let mut reason = None;
     let mut centered = false;
     let mut last_delta = None;
+    let mut follow = tracking.map(|_| crate::motion::Follow::new(target, center));
     let started = Instant::now();
     loop {
+        if cancel.load(Ordering::Acquire) {
+            reason = Some("aborted");
+            break;
+        }
         if !c.tail.lock().unwrap().raw.as_ref().is_some_and(|r| {
             r.capture_epoch == raw.capture_epoch
                 && r.size == raw.size
@@ -163,25 +177,61 @@ pub(super) fn run(
             reason = Some("invalid_image");
             break;
         };
-        if let (Some(delta), Some(step)) = (last_delta, trace.last_mut()) {
-            if let Err(e) = turn.observe(&image, delta) {
-                reason = Some(e);
-                break;
-            }
-            step["after"] = json!(turn.anchor.units(turn.point));
-        } else {
-            // Reacquire on a fresh frame before the first real movement.
-            let Some(point) = turn.anchor.locate(&image, target, target, 12) else {
-                reason = Some("tracking_lost");
-                break;
+        let next = if let Some(tracker) = follow.as_mut() {
+            let (point, delta) = match tracker.step(&turn.anchor, &image) {
+                Ok(step) => step,
+                Err(code) => {
+                    reason = Some(code);
+                    break;
+                }
             };
             turn.point = point;
-        }
-        let Some([dx, dy]) = turn.next() else {
+            if last_delta.is_some() {
+                trace.last_mut().unwrap()["after"] = json!(turn.anchor.units(point));
+            }
+            if tracking.is_some_and(|limit| started.elapsed() >= limit) {
+                centered = delta == [0, 0];
+                break;
+            }
+            if delta == [0, 0] {
+                last_delta = None;
+                thread::sleep(Duration::from_millis(12));
+                match capture(None) {
+                    Ok(next) => shot = next,
+                    Err(e) => {
+                        result["viewError"] = json!(e.code);
+                        reason = Some("capture_failed");
+                        break;
+                    }
+                }
+                continue;
+            }
+            Some(delta)
+        } else {
+            if let (Some(delta), Some(step)) = (last_delta, trace.last_mut()) {
+                if let Err(e) = turn.observe(&image, delta) {
+                    reason = Some(e);
+                    break;
+                }
+                step["after"] = json!(turn.anchor.units(turn.point));
+            } else {
+                // Reacquire on a fresh frame before the first real movement.
+                let Some(point) = turn.anchor.locate(&image, target, target, 12) else {
+                    reason = Some("tracking_lost");
+                    break;
+                };
+                turn.point = point;
+            }
+            turn.next()
+        };
+        let Some([dx, dy]) = next else {
             centered = true;
             break;
         };
-        if trace.len() >= 12 || started.elapsed() > Duration::from_millis(1200) {
+        if trace.len() >= 120
+            || tracking.is_none()
+                && (trace.len() >= 12 || started.elapsed() > Duration::from_millis(1200))
+        {
             reason = Some("correction_limit");
             break;
         }
@@ -239,8 +289,9 @@ pub(super) fn run(
         shot = CallOutput::from_value(json!({}));
     }
     result["centered"] = json!(centered);
-    result["ok"] = json!(centered);
-    result["done"] = json!(usize::from(centered));
+    let complete = reason.is_none() && (centered || tracking.is_some());
+    result["ok"] = json!(complete);
+    result["done"] = json!(usize::from(complete));
     result["centerPoint"] = json!(turn.anchor.units(turn.center));
     result["lookSteps"] = json!(trace);
     result["lookMs"] = json!(started.elapsed().as_millis() as u64);

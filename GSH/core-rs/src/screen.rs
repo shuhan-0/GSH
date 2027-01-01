@@ -91,6 +91,7 @@ pub fn make_screen_tool(page_input: bool, windows: bool) -> Value {
     if windows {
         let props = &mut tool["inputSchema"]["properties"];
         props["op"]["enum"].as_array_mut().unwrap().push(json!("look"));
+        props["trackMs"] = json!({"type":"integer","minimum":1,"maximum":3000,"description":"Only for look. Follow a distinct moving feature for this many milliseconds, including after centering. Stops on tracking loss. Never fires."});
         tool["description"] = json!(format!("{} For a fixed crosshair on a foreground window with hiddenCenterCursor, use a single op look with x,y to turn toward a distinct stationary feature. It uses real relative movement, checks the view after each move and never clicks. Check centered and the returned view before further input.", tool["description"].as_str().unwrap()));
     }
     tool

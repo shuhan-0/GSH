@@ -154,6 +154,7 @@ impl LiveModel {
         steers: &[SteerItem],
         close: &str,
         video: Option<VideoClip>,
+        action_view: Option<stream::ActionView>,
     ) -> Packet {
         if is_gemma(&self.model) {
             let mut packet = observation_packet(SLOT_MAIN, feedback, fast, name, steers, close);
@@ -175,8 +176,18 @@ impl LiveModel {
             prefix.push_str(&data);
             prefix.push('\n');
         }
-        let frames = if let Some(v) = video {
-            v.current(std::mem::take(&mut prefix))
+        let frames = if let Some(view) = &action_view {
+            view.media(
+                std::mem::take(&mut prefix),
+                &format!("{data}\n"),
+                self.capabilities.video_pairs,
+            )
+        } else if let Some(v) = video {
+            if name == "route" {
+                v.model_media(std::mem::take(&mut prefix), self.capabilities.video_pairs)
+            } else {
+                v.current(std::mem::take(&mut prefix))
+            }
         } else {
             feedback
                 .images
@@ -188,7 +199,7 @@ impl LiveModel {
                 })
                 .collect()
         };
-        let mut after = if name == "control" {
+        let mut after = if name == "control" || action_view.is_some() {
             format!("{prefix}\n</tool_response>")
         } else {
             format!("{prefix}\n{data}\n</tool_response>")
@@ -315,7 +326,13 @@ pub(super) fn point(s: &str) -> Option<[u64; 2]> {
 pub(super) fn button(mut frame: MediaFrame, name: &str, seq: u32) -> Packet {
     frame.text = USER.into();
     let after=format!("\nPoint to the {} button. Output only its center coordinates (x, y) in the range 0-1000.{END}{ASSISTANT}",safe(name));
-    Packet {op:1,seq,arg:2,frames:vec![frame],after}
+    Packet {
+        op: 1,
+        seq,
+        arg: 2,
+        frames: vec![frame],
+        after,
+    }
 }
 
 impl LiveModel {

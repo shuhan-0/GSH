@@ -12,7 +12,11 @@ use gsh_core::client::{sends_input, GshClient, WorkerSubmission, WorkerWatch};
 use serde_json::{json, Map, Value};
 mod chat;
 mod compact;
+mod motion;
+mod plan;
 mod stream;
+#[cfg(windows)]
+mod vision_pipe;
 use stream::{VideoClip, VideoWindow};
 #[cfg(test)]
 use stream::MEDIA_VIDEO;
@@ -403,6 +407,7 @@ pub fn model_files(profile: &str, models_dir: &Path) -> Option<Vec<PathBuf>> {
 pub struct Capabilities {
     pub owl_worker: bool,
     pub video_rgb: bool,
+    pub video_pairs: bool,
     pub video_detail: bool,
     pub audio_stream: bool,
     pub vision: bool,
@@ -418,7 +423,7 @@ impl Default for Capabilities {
         Self {
             owl_worker: false,
             vision: true,
-            video_rgb: false, video_detail: false, audio_stream: false,
+            video_rgb: false, video_pairs: false, video_detail: false, audio_stream: false,
             audio: false,
             sr: 0,
             slots: 4,
@@ -438,6 +443,7 @@ impl Capabilities {
         json!({
             "vision": self.vision,
             "owlWorker": self.owl_worker,
+            "videoPairs": self.video_pairs,
             "videoRGB": self.video_rgb, "videoDetail": self.video_detail, "audioStream": self.audio_stream,
             "audio": self.audio,
             "sr": self.sr,
@@ -662,8 +668,10 @@ pub struct UsageStats {
 
 #[derive(Clone, Debug)]
 pub struct DecodeMetrics {
+    pub streamed_features: usize,
     pub streamed_audio_samples: u64,
     pub video_samples: usize,
+    pub video_pairs: usize,
     pub twin: Option<Value>,
     pub kind: String,
     pub reused_tokens: u64,
@@ -687,7 +695,11 @@ impl DecodeMetrics {
         let mut obj = Map::new();
         obj.insert("kind".into(), json!(self.kind));
         if self.streamed_audio_samples > 0 { obj.insert("streamedAudioSamples".into(),json!(self.streamed_audio_samples)); }
-        if self.video_samples > 0 { obj.insert("videoSamples".into(),json!(self.video_samples)); }
+        if self.video_samples > 0 {
+            obj.insert("videoSamples".into(),json!(self.video_samples));
+            obj.insert("videoPairs".into(),json!(self.video_pairs));
+            obj.insert("streamedFeatures".into(),json!(self.streamed_features));
+        }
         if let Some(v) = &self.twin { obj.insert("twin".into(), v.clone()); }
         obj.insert("reusedTokens".into(), json!(self.reused_tokens));
         obj.insert("inputTokens".into(), json!(self.input_tokens));
@@ -775,6 +787,9 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
 }
 
 pub struct DecoderProcess {
+    cpu_planner:bool,
+    #[cfg(windows)]
+    vision_pipe: Option<vision_pipe::VisionPipe>,
     pub capabilities: Capabilities,
     pub context_limit: u64,
     gpu_worker: bool,
@@ -815,8 +830,9 @@ impl DecoderProcess {
             return Err("invalid GSH_CONTEXT or GSH_IMAGE_TOKENS".into());
         }
         let device = env::var("GSH_DEVICE").unwrap_or_else(|_| "Vulkan0".into());
-        let gpu_layers = env::var("GSH_GPU_LAYERS").unwrap_or_else(|_| "all".into());
-        let vision_cpu = env::var("GSH_VISION_CPU").unwrap_or_else(|_| "0".into());
+        let cpu_planner = model == "qwen3.5-4b" && env::var("GSH_QWEN_DEVICE").as_deref() == Ok("cpu");
+        let gpu_layers = if cpu_planner { "0".into() } else {env::var("GSH_GPU_LAYERS").unwrap_or_else(|_| "all".into())};
+        let vision_cpu = if cpu_planner { "1".into() } else {env::var("GSH_VISION_CPU").unwrap_or_else(|_| "0".into())};
 
         let mut cmd = Command::new(live_exe);
         // Each Vulkan process reserves its own suballocation blocks. With
@@ -849,7 +865,7 @@ impl DecoderProcess {
         let mut child = cmd.spawn().map_err(|e| format!("failed to spawn gsh-live: {e}"))?;
         assign_opt(job, &child);
 
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take();
         let stdout = child
             .stdout
             .take()
@@ -909,6 +925,7 @@ impl DecoderProcess {
                     "vision" => caps.vision = v != "0",
                     "video_rgb" => caps.video_rgb = v == "1" && env::var("GSH_VIDEO").as_deref() != Ok("0"),
                     "video_detail" => caps.video_detail = v == "1",
+                    "video_pairs" => caps.video_pairs = v == "1",
                     "audio_stream" => caps.audio_stream = v == "1",
                     "audio" => caps.audio = v == "1",
                     "sr" => caps.sr = v.parse().unwrap_or(0),
@@ -920,7 +937,15 @@ impl DecoderProcess {
             }
         }
 
+        #[cfg(windows)]
+        let vision_pipe = if caps.video_rgb && caps.video_pairs && parts.contains(&"async_rgb=1")
+            && env::var("GSH_ASYNC_VISION").as_deref() != Ok("0") {
+            stdin.as_mut().and_then(|pipe| vision_pipe::VisionPipe::open(&child,pipe).ok())
+        } else {None};
         Ok(Self {
+            #[cfg(windows)]
+            vision_pipe,
+            cpu_planner,
             capabilities: caps,
             context_limit,
             gpu_worker: parts.contains(&"gpu_worker=1") || parts.contains(&"camera_worker=1"),
@@ -1014,6 +1039,7 @@ impl DecoderProcess {
         let mut reader = self.stdout.lock().unwrap();
         let mut twin = None;
         let mut streamed_audio_samples = 0;
+        let mut streamed_features = 0;
         let mut line = String::new();
         loop {
             line.clear();
@@ -1030,6 +1056,7 @@ impl DecoderProcess {
             match kind {
                 "AUDIO" => return Ok(OpReply::Audio(parts.get(1) == Some(&"1"))),
                 "AUDIO_USED" => streamed_audio_samples = parse_u64(&parts, 1),
+                "VIDEO_HITS" => streamed_features = parse_u64(&parts,1) as usize,
                 "TEXT" => {
                     if let Some(hex) = parts.get(1) {
                         if let Ok(bytes) = decode_hex(hex) {
@@ -1127,8 +1154,10 @@ impl DecoderProcess {
                         self.last_visual_ms.store(ms.ceil() as u64, Ordering::Relaxed);
                     }
                     return Ok(OpReply::Decoded(DecodeMetrics {
+                        streamed_features,
                         streamed_audio_samples,
                         video_samples: packet.frames.iter().filter(|f| f.is_video()).count(),
+                        video_pairs: packet.frames.iter().filter(|f| f.kind == stream::MEDIA_VIDEO_PAIR).count()/2,
                         twin,
                         kind: kind.to_string(),
                         reused_tokens: parse_u64(&parts, 1),
@@ -1160,6 +1189,8 @@ impl DecoderProcess {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        if let Some(worker) = &self.vision_pipe { worker.stop(); }
         {
             let mut guard = self.stdin.lock().unwrap();
             guard.take();
@@ -2305,7 +2336,7 @@ impl LiveModel {
             };
 
             let now = now_ms();
-            let video = st.video.clip();
+            let video = st.video.observation(self.capabilities.video_pairs);
             let latest_live = video.as_ref().map(VideoClip::meta).or_else(||st.latest_live_frame.clone());
             let latest_key = latest_live.as_ref().map(LiveFrame::key);
             let unseen_latest = latest_key.is_some() && latest_key != st.last_consumed_frame_key;
@@ -2404,7 +2435,7 @@ impl LiveModel {
                     None
                 };
                 if let (Some(v), Some((meta, _))) = (video.as_ref().filter(|_|has_fresh_unseen_live), attach_screen.as_ref()) {
-                    frames = v.media(format!("{header}{meta}"));
+                    frames = v.model_media(format!("{header}{meta}"), self.capabilities.video_pairs);
                     last_png = None;
                     st.last_screen_png = None;
                     header = "\n".to_string();
@@ -2474,6 +2505,7 @@ impl LiveModel {
             && tool_defs_snapshot.iter().any(|v|v["name"]=="screen");
         let named = tool_defs_snapshot.iter().any(|v|v["name"]=="control");
         let mut route_candidate = visual_hive;
+        let mut reconsidered = false;
         // A busy speculative worker may temporarily disable delegation.
         // It must not change an explicit observation-only request.
         let observation=if control && req.fast && req.hive && self.capabilities.owl_worker {
@@ -2538,8 +2570,12 @@ impl LiveModel {
                 rt.escalated = true;
                 rt.delegations += 1;
             }
+            // On a split CPU/GPU placement the Owl draft already sees
+            // the window. Don't make input wait for a second CPU ViT.
             let routing = route.as_ref().map(|r|r.packet(&packet,&self.model,
-                read_only && self.decoder.wait_route, dual && sink.current_controls().is_none(),&req.prompt));
+                read_only && self.decoder.wait_route, reconsidered ||
+                dual && !self.decoder.cpu_planner && sink.current_controls().is_none(),
+                dual && self.decoder.cpu_planner, &req.prompt));
             let private_vote = routing.as_ref().is_some_and(|p|p.seq==SLOT_WORKER);
             let reply = self.decode(routing.as_ref().unwrap_or(&packet), cancel, |ev| match ev {
                 StreamEvent::Text(piece) => {
@@ -2590,7 +2626,7 @@ impl LiveModel {
                 } => (
                     "FULL".to_string(),
                     DecodeMetrics {
-                        streamed_audio_samples: 0, video_samples: 0,
+                        streamed_audio_samples: 0, video_samples: 0, video_pairs: 0, streamed_features: 0,
                         twin: None,
                         kind: "FULL".into(),
                         reused_tokens: 0,
@@ -2695,11 +2731,16 @@ impl LiveModel {
                 if matches!(kind.as_str(),"END"|"CALL") && !cancel.load(Ordering::Acquire) && !self.has_steers() {
                     if read_only && r.decision.trim()!="wait"{r.decision="view".into();}
                     rt.decoding.push(metrics);
-                    let (feedback,review)=self.execute_route(&mut r,&req,sink,cancel,reply_text.len(),&mut rt,&mut usage);
+                    let (feedback,review,action_view)=self.execute_route(&mut r,&req,sink,cancel,reply_text.len(),&mut rt,&mut usage);
                     let steers=self.drain_steers(sink, reply_text.len())?;
-                    let clip=VideoClip::single(r.frame.clone());
+                    if r.reconsider && !reconsidered && steers.is_empty() && !read_only {
+                        route_candidate = true;
+                        reconsidered = true;
+                    }
+                    let clip = self.state.lock().unwrap().video.ending_at(r.frame.clone(),
+                        self.capabilities.video_pairs && (r.decision.trim()=="view" || r.reconsider));
                     self.state.lock().unwrap().last_consumed_frame_key=Some(clip.meta().key());
-                    let mut receipt=self.receipt_packet(&feedback,req.fast,"route",&steers,"",Some(clip));
+                    let mut receipt=self.receipt_packet(&feedback,req.fast,"route",&steers,"",Some(clip),action_view);
                     if private_vote {r.record_vote(&packet,&mut receipt);}
                     packet=receipt;
                     if !read_only && r.decision.trim()=="view" && steers.is_empty(){viewed=Some(r);}
@@ -2750,11 +2791,11 @@ impl LiveModel {
                     let mut st = self.state.lock().unwrap();
                     let now = now_ms();
                     if control {
-                        if let Some(v) = st.video.clip() {
+                        if let Some(v) = st.video.observation(self.capabilities.video_pairs) {
                             let f = v.meta();
                             if st.last_consumed_frame_key.as_ref() != Some(&f.key()) {
                                 st.last_consumed_frame_key = Some(f.key());
-                                frames = v.media(cur_prefix);
+                                frames = v.model_media(cur_prefix, self.capabilities.video_pairs);
                                 cur_prefix = "\n".into();
                                 last_seen_png = None;
                             }
@@ -2803,6 +2844,7 @@ impl LiveModel {
                         "continuation",
                         &[],
                         close_open_tag(&nudge_open_tag),
+                        None,
                         None,
                     );
                     separate = true;
@@ -3013,6 +3055,7 @@ impl LiveModel {
                 &pending_steers,
                 obs_close,
                 video,
+                None,
             );
             if missing.is_some() && user_updates.is_empty() && pending_steers.is_empty() {
                 // Restore the actual goal and the last view after a failed

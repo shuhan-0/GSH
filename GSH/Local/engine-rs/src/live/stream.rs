@@ -4,10 +4,14 @@ use std::collections::VecDeque;
 
 pub(super) const MEDIA_VIDEO: u32 = 2;
 const MEDIA_VIDEO_DETAIL: u32 = 3;
+pub(super) const MEDIA_VIDEO_PAIR: u32 = 4;
 
 impl MediaFrame {
     pub(super) fn is_video(&self) -> bool {
-        matches!(self.kind, MEDIA_VIDEO | MEDIA_VIDEO_DETAIL)
+        matches!(
+            self.kind,
+            MEDIA_VIDEO | MEDIA_VIDEO_DETAIL | MEDIA_VIDEO_PAIR
+        )
     }
 }
 
@@ -57,6 +61,43 @@ impl VideoWindow {
         self.0.back().map(|s| s.image_id.as_str())
     }
 
+    pub(super) fn observation(&self, pairs: bool) -> Option<VideoClip> {
+        if pairs {
+            let recent = self.ending_at(self.0.back()?.clone(), true);
+            if recent.0.len() == 4 {
+                return Some(recent);
+            }
+        }
+        self.clip()
+    }
+
+    // Pin the worker's exact input. A newer sample arriving during routing
+    // belongs to the next decision, never to the current input ticket.
+    pub(super) fn ending_at(&self, end: Arc<VideoSample>, long: bool) -> VideoClip {
+        // Two temporal patches cost the same visual budget as two stills.
+        let mut frames = vec![end.clone()];
+        for s in self.0.iter().rev() {
+            let last = frames.last().unwrap();
+            if s.version >= last.version || s.timestamp_ms >= last.timestamp_ms {
+                continue;
+            }
+            if !s.same_view(&end) || end.timestamp_ms - s.timestamp_ms > 400 {
+                break;
+            }
+            if s.rgb != last.rgb {
+                frames.push(s.clone());
+                if frames.len() >= if long { 4 } else { 2 } {
+                    break;
+                }
+            }
+        }
+        if frames.len() == 3 {
+            frames.pop();
+        }
+        frames.reverse();
+        VideoClip(frames)
+    }
+
     pub(super) fn clip(&self) -> Option<VideoClip> {
         let end = self.0.back()?;
         let mut frames = vec![end.clone()];
@@ -89,7 +130,132 @@ impl VideoWindow {
 #[derive(Clone, Debug)]
 pub(super) struct VideoClip(Vec<Arc<VideoSample>>);
 
+// Pin the live edge at dispatch, not the (possibly much older) model ticket.
+// Keep it even if the native call outlives the subscription's ring buffer.
+pub(super) struct DispatchVideo {
+    before: VideoClip,
+    start_ms: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct ActionView {
+    before: VideoClip,
+    after: VideoClip,
+    elapsed_ms: u64,
+}
+
+impl VideoWindow {
+    pub(super) fn dispatch(&self, sample: Arc<VideoSample>, start_ms: u64) -> DispatchVideo {
+        DispatchVideo {
+            before: self.ending_at(sample, false),
+            start_ms,
+        }
+    }
+}
+
+impl DispatchVideo {
+    pub(super) fn edge(&self) -> &Arc<VideoSample> {
+        self.before.0.last().unwrap()
+    }
+
+    pub(super) fn start_ms(&self) -> u64 {
+        self.start_ms
+    }
+
+    pub(super) fn newer(&self, end: &VideoSample) -> bool {
+        let prev = self.edge();
+        prev.same_view(end)
+            && end.version > prev.version
+            && end.timestamp_ms > prev.timestamp_ms
+            && end.timestamp_ms >= self.start_ms
+    }
+
+    pub(super) fn observe(
+        &self,
+        window: &VideoWindow,
+        end: Arc<VideoSample>,
+    ) -> Option<ActionView> {
+        if !self.newer(&end) {
+            return None;
+        }
+        let elapsed_ms = end.timestamp_ms - self.start_ms;
+        let mut after = window.ending_at(end, false);
+        after.0.retain(|s| self.newer(s));
+        Some(ActionView {
+            before: self.before.clone(),
+            after,
+            elapsed_ms,
+        })
+    }
+}
+
+impl ActionView {
+    pub(super) fn latest(&self) -> Arc<VideoSample> {
+        self.after.0.last().unwrap().clone()
+    }
+
+    // Never merge across an input. Two independently sampled temporal
+    // patches keep both endpoints visible, even for a tiny UI change.
+    pub(super) fn media(&self, prefix: String, receipts: &str, pairs: bool) -> Vec<MediaFrame> {
+        let mut frames = self
+            .before
+            .model_media(format!("{prefix}上次操作前：\n"), pairs);
+        frames.extend(self.after.model_media(
+            format!("\n{receipts}当前画面（调用开始后 +{}ms）：\n", self.elapsed_ms),
+            pairs,
+        ));
+        frames
+    }
+}
+
+// A temporal patch collapses two samples into a single visual token grid.
+// Keep abrupt cuts as independent observations. Use only signal difference,
+// never content labels, coordinates or inferred targets. Bound the work for
+// full resolution inputs and sample complete RGB triplets.
+fn continuous(a: &VideoSample, b: &VideoSample) -> bool {
+    if !a.same_view(b) || a.timestamp_ms >= b.timestamp_ms || b.timestamp_ms - a.timestamp_ms > 400
+    {
+        return false;
+    }
+    // The unchanged background must not mask a switch inside a pane.
+    // Compare mean absolute signal change in each tile, with a quarter
+    // of the RGB range as the discontinuity budget.
+    let [w, h] = a.extent.map(|v| v as usize);
+    if w == 0 || h == 0 || a.rgb.len() != 3 * w * h || b.rgb.len() != a.rgb.len() {
+        return false;
+    }
+    let mut diffs = [0u32; 64];
+    let mut counts = [0u32; 64];
+    for y in (0..h).step_by(h.div_ceil(64)) {
+        for x in (0..w).step_by(w.div_ceil(64)) {
+            let i = (y * w + x) * 3;
+            let tile = (8 * y / h) * 8 + 8 * x / w;
+            for j in i..i + 3 {
+                diffs[tile] += a.rgb[j].abs_diff(b.rgb[j]) as u32;
+            }
+            counts[tile] += 3;
+        }
+    }
+    (0..64).all(|i| counts[i] == 0 || diffs[i] < 64 * counts[i])
+}
+
 impl VideoClip {
+    #[cfg(windows)]
+    pub(super) fn write_rgb(&self, pipe: &mut impl Write) -> std::io::Result<()> {
+        let frames = match self.0.as_slice() {
+            [a, b] if !continuous(a, b) => &self.0[1..],
+            all => all,
+        };
+        pipe.write_all(&(frames.len() as u32).to_le_bytes())?;
+        for sample in frames {
+            for n in sample.extent {
+                pipe.write_all(&n.to_le_bytes())?;
+            }
+            pipe.write_all(&sample.rgb)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn single(sample: Arc<VideoSample>) -> Self {
         Self(vec![sample])
     }
@@ -125,6 +291,33 @@ impl VideoClip {
             video: Some(self.clone()),
             ..HandoffFrame::from_live(self.meta())
         }
+    }
+
+    // Qwen3-VL projectors group adjacent RGB samples in pairs. Text
+    // between the two bitmaps silently turns them back into still images.
+    pub(super) fn model_media(&self, prefix: String, pairs: bool) -> Vec<MediaFrame> {
+        if !pairs || self.0.len() < 2 {
+            return self.media(prefix);
+        }
+        let mut frames = self.media(prefix.clone());
+        let start = self.0[0].timestamp_ms;
+        let offset = frames.len() % 2;
+        for i in (offset..frames.len()).step_by(2) {
+            let a = &self.0[i];
+            let b = &self.0[i + 1];
+            if !continuous(a, b) {
+                continue;
+            }
+            let seconds = ((a.timestamp_ms - start) + (b.timestamp_ms - start)) as f64 / 2000.;
+            frames[i].text = format!(
+                "{}<{seconds:.3} seconds>",
+                if i == 0 { &prefix } else { "\n" }
+            );
+            frames[i + 1].text.clear();
+            frames[i].kind = MEDIA_VIDEO_PAIR;
+            frames[i + 1].kind = MEDIA_VIDEO_PAIR;
+        }
+        frames
     }
     pub(super) fn media(&self, prefix: String) -> Vec<MediaFrame> {
         let start = self.0[0].timestamp_ms;
@@ -290,6 +483,16 @@ impl LiveModel {
             return false;
         }
         st.latest_live_frame = None;
+        #[cfg(windows)]
+        if let Some(pipe) = self
+            .owl
+            .as_ref()
+            .and_then(|o| o.vision_pipe.as_ref())
+            .or(self.decoder.vision_pipe.as_ref())
+        {
+            let end = st.video.0.back().unwrap().clone();
+            pipe.offer(st.video.ending_at(end, false));
+        }
         true
     }
 
@@ -358,6 +561,184 @@ mod tests {
             rgb: vec![v as u8; 12],
         }
     }
+    #[test]
+    fn action_video_retains_both_sides_without_crossing_the_dispatch() {
+        let mut w = VideoWindow::default();
+        for v in 1..=3 {
+            w.push(sample(v));
+        }
+        let input = w.dispatch(Arc::new(sample(3)), 450);
+        for v in 4..=16 {
+            w.push(sample(v));
+        }
+        assert!(!input.newer(&sample(4)));
+        assert!(!input.newer(&VideoSample {
+            epoch: 2,
+            ..sample(5)
+        }));
+        let view = input.observe(&w, Arc::new(sample(16))).unwrap();
+        let frames = view.media("task".into(), "receipt", true);
+        assert_eq!(
+            frames.iter().map(|f| f.media[8]).collect::<Vec<_>>(),
+            [2, 3, 15, 16]
+        );
+        assert!(frames.iter().all(|f| f.kind == MEDIA_VIDEO_PAIR));
+        assert!(frames[2].text.contains("receipt"));
+        assert!(frames[1].text.is_empty() && frames[3].text.is_empty());
+        let mut w = VideoWindow::default();
+        w.push(sample(4));
+        let view = input.observe(&w, Arc::new(sample(5))).unwrap();
+        let frames = view.media("task".into(), "receipt", false);
+        assert_eq!(
+            frames.iter().map(|f| f.media[8]).collect::<Vec<_>>(),
+            [2, 3, 5]
+        );
+        assert!(frames.iter().all(|f| f.kind == MEDIA_VIDEO));
+    }
+    #[test]
+    fn temporal_pair_ends_at_ticket_without_interleaved_text() {
+        let mut window = VideoWindow::default();
+        for i in 1..=4 {
+            window.push(sample(i));
+        }
+        let clip = window.ending_at(Arc::new(sample(3)), true);
+        let frames = clip.model_media("user".into(), true);
+        assert_eq!(frames[0].text, "user<0.050 seconds>");
+        assert_eq!(frames[1].text, "");
+        assert_eq!(
+            frames.iter().map(|f| f.media[8]).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert!(frames.iter().all(|f| f.kind == MEDIA_VIDEO_PAIR));
+        let old = clip.model_media("user".into(), false);
+        assert_eq!(old[1].text, "\n[0.100s]");
+        assert!(old.iter().all(|f| f.kind == MEDIA_VIDEO));
+        let rolling = window
+            .ending_at(Arc::new(sample(4)), true)
+            .model_media("user".into(), true);
+        assert_eq!(
+            rolling.iter().map(|f| f.media[8]).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(rolling[2].text, "\n<0.250 seconds>");
+        assert_eq!(rolling[3].text, "");
+        let replaced = VideoSample {
+            epoch: 2,
+            ..sample(5)
+        };
+        assert_eq!(window.ending_at(Arc::new(replaced), true).0.len(), 1);
+        assert_eq!(window.ending_at(Arc::new(sample(12)), true).0.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "local Qwen and GUI-Owl projectors; no desktop"]
+    fn video_order_with_identical_endpoints() {
+        let exe = PathBuf::from(env::var_os("GSH_TEST_DECODER").unwrap());
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../build/models");
+        let gray = [128, 128, 128];
+        let red = ([240, 0, 0], "red");
+        let blue = ([0, 0, 240], "blue");
+        let green = ([0, 240, 0], "green");
+        let yellow = ([240, 240, 0], "yellow");
+        let mut failures = vec![];
+        for profile in ["gui-owl-2b", "qwen3.5-4b"] {
+            let decoder = DecoderProcess::spawn(&exe, profile, &models, 4096, 1024, None).unwrap();
+            assert!(decoder.capabilities.video_pairs);
+            for ((a, expected), (b, other)) in
+                [(red, blue), (blue, red), (green, yellow), (yellow, green)]
+            {
+                let mut window = VideoWindow::default();
+                for (i, color) in [gray, a, b, gray].iter().enumerate() {
+                    window.push(VideoSample {
+                        extent: [480, 300],
+                        size: [480., 300.],
+                        pixels: [0., 0., 480., 300.],
+                        rgb: color.repeat(480 * 300),
+                        ..sample(i as u64 + 1)
+                    });
+                }
+                let clip = window.ending_at(window.0.back().unwrap().clone(), true);
+                let held = VideoClip(
+                    [a, a, b, b]
+                        .iter()
+                        .zip(&clip.0)
+                        .map(|(rgb, s)| {
+                            Arc::new(VideoSample {
+                                rgb: rgb.repeat(480 * 300),
+                                ..(**s).clone()
+                            })
+                        })
+                        .collect(),
+                );
+                let local = VideoClip(
+                    clip.0
+                        .iter()
+                        .map(|s| {
+                            let mut f = (**s).clone();
+                            for (i, px) in f.rgb.chunks_exact_mut(3).enumerate() {
+                                if !(120..360).contains(&(i % 480))
+                                    || !(75..225).contains(&(i / 480))
+                                {
+                                    px.copy_from_slice(&gray);
+                                }
+                            }
+                            Arc::new(f)
+                        })
+                        .collect(),
+                );
+                let choices = if a == red.0 || a == blue.0 {
+                    "red or blue"
+                } else {
+                    "green or yellow"
+                };
+                for (mode, view) in [("cut", clip), ("held", held), ("local", local)] {
+                    #[cfg(windows)]
+                    if let Some(pipe) = &decoder.vision_pipe {
+                        for pair in view.0.chunks_exact(2) {
+                            if !continuous(&pair[0], &pair[1]) {
+                                pipe.replay(VideoClip::single(pair[0].clone()));
+                            }
+                            pipe.replay(VideoClip(pair.to_vec()));
+                        }
+                    }
+                    let packet = Packet {
+                        op: 1,
+                        seq: 0,
+                        arg: 2,
+                        frames: view.model_media("<|im_start|>user\n".into(), true),
+                        after: format!(
+                            "\nWhich color appeared first, {choices}? Answer with one word.{}",
+                            chat::assistant(profile, true)
+                        ),
+                    };
+                    let mut answer = String::new();
+                    let reply = decoder
+                        .read_op(&packet, |e| {
+                            if let StreamEvent::Text(s) = e {
+                                answer.push_str(s);
+                            }
+                        })
+                        .unwrap();
+                    let OpReply::Decoded(m) = reply else {
+                        panic!("no decode")
+                    };
+                    println!("order {profile} {mode} expected={expected} then={other} answer={answer:?} samples={} pairs={} streamed={} tokens={}",m.video_samples,m.video_pairs,m.streamed_features,m.input_tokens);
+                    #[cfg(windows)]
+                    if decoder.vision_pipe.is_some() {
+                        assert_eq!(m.streamed_features, m.video_samples - m.video_pairs);
+                    }
+                    if m.kind != "END"
+                        || answer.trim().trim_end_matches('.').to_lowercase() != expected
+                    {
+                        failures.push((profile, mode, expected));
+                    }
+                }
+            }
+            decoder.close();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
     #[test]
     fn detailed_still_can_be_replaced_by_a_live_clip_without_duplicating_the_picture() {
         let mut window = VideoWindow::default();

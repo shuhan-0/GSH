@@ -55,22 +55,42 @@ fn background_hybrid_coordinates() {
 }
 
 fn challenge(profile: Option<&str>, controls: bool, named: bool) {
-    exercise(profile, controls, named, false);
+    exercise(profile, controls, named, Scenario::Random);
 }
 
 #[test]
 #[ignore = "requires REALTIME WindowsFixture and GUI-Owl"]
 fn background_tasks_owl() {
-    exercise(Some("gui-owl-2b"), true, true, true);
+    exercise(Some("gui-owl-2b"), true, true, Scenario::Tasks);
 }
 
 #[test]
 #[ignore = "requires REALTIME WindowsFixture, Qwen and GUI-Owl"]
 fn background_tasks_hybrid() {
-    exercise(Some("qwen3.5-4b"), true, true, true);
+    exercise(Some("qwen3.5-4b"), true, true, Scenario::Tasks);
 }
 
-fn exercise(profile: Option<&str>, controls: bool, named: bool, tasks: bool) {
+#[test]
+#[ignore = "nonactivating WindowsFixture and local Owl"]
+fn queued_steps_owl() {
+    exercise(Some("gui-owl-2b"), true, true, Scenario::Sequence);
+}
+
+#[test]
+#[ignore = "nonactivating WindowsFixture and local Qwen + Owl"]
+fn queued_steps_hybrid() {
+    exercise(Some("qwen3.5-4b"), true, true, Scenario::Sequence);
+}
+
+#[derive(PartialEq)]
+enum Scenario {
+    Random,
+    Tasks,
+    Sequence,
+}
+
+fn exercise(profile: Option<&str>, controls: bool, named: bool, scenario: Scenario) {
+    let tasks = scenario == Scenario::Tasks;
     use crate::assistant::{add_observation_guidance, current_control_snapshot, local_tools};
     use std::sync::atomic::AtomicUsize;
     struct Target {
@@ -79,6 +99,10 @@ fn exercise(profile: Option<&str>, controls: bool, named: bool, tasks: bool) {
         since: Instant,
         calls: usize,
         worker_inputs: usize,
+        pressed: Vec<String>,
+        last_input: Option<(stream::DispatchVideo, Value)>,
+        transitions: Vec<(usize, stream::ActionView, Value)>,
+        observed_after: Vec<(usize, String)>,
         include_controls: bool,
         named: bool,
         tasks: bool,
@@ -159,6 +183,19 @@ fn exercise(profile: Option<&str>, controls: bool, named: bool, tasks: bool) {
             }
             // The default background path can invoke a button through UIA.
             // Explicit window mode forces mouse messages and can steal focus.
+            let before = self
+                .client
+                .live_video()
+                .filter(|_| tool != "vision")
+                .map(|s| {
+                    let state = self.engine.state.lock().unwrap();
+                    if let Some((prev, r)) = &self.last_input {
+                        if let Some(view) = prev.observe(&state.video, s.clone()) {
+                            self.transitions.push((self.pressed.len(), view, r.clone()));
+                        }
+                    }
+                    state.video.dispatch(s, now_ms())
+                });
             let (mut out, error) = execute_worker_tool_call(
                 &self.client,
                 &local_tools(true),
@@ -176,10 +213,30 @@ fn exercise(profile: Option<&str>, controls: bool, named: bool, tasks: bool) {
             }
             self.controls = current_control_snapshot(&out.data);
             if !error {
+                if tool == "vision" && a["action"] == "elements" {
+                    if let Some(items) = out.data["items"].as_array() {
+                        for item in items {
+                            if let Some(n) = item["name"].as_str() {
+                                self.observed_after
+                                    .push((self.pressed.len(), n.to_string()));
+                            }
+                        }
+                    }
+                }
+                if tool == "control" {
+                    self.pressed.extend(
+                        steps
+                            .iter()
+                            .filter_map(|s| s["name"].as_str().map(String::from)),
+                    );
+                }
                 let args = a.as_object().unwrap();
                 let unverified =
                     gsh_core::client::sends_input(tool, args) && !input_effect_verified(&out.data);
                 add_observation_guidance(tool, args, &mut out.data, unverified);
+                if let Some(before) = before {
+                    self.last_input = Some((before, plan::receipt(args, &out.data)));
+                }
             }
             if out.png.is_some() || out.data["video"] == true {
                 self.engine.observe_receipt(&self.client, &out.data);
@@ -295,6 +352,10 @@ fn exercise(profile: Option<&str>, controls: bool, named: bool, tasks: bool) {
         since: start,
         calls: 0,
         worker_inputs: 0,
+        pressed: Vec::new(),
+        last_input: None,
+        transitions: Vec::new(),
+        observed_after: Vec::new(),
         cancel: AtomicBool::new(false),
         include_controls: controls,
         named,
@@ -404,6 +465,11 @@ fn exercise(profile: Option<&str>, controls: bool, named: bool, tasks: bool) {
         return;
     }
     let task=HiveTask{root:"操作已连接的窗口，按 Start 开始，观察大色块，每次按下对应颜色的英文按钮。每次按下后颜色都会随机改变，只根据新画面选下一次，直到出现 Finished。",..Default::default()};
+    let task = if scenario == Scenario::Sequence {
+        HiveTask{root:"点击 Start，等待 Blue 按钮出现，然后依次点击 Blue、Red、Yellow。最后确认 Green 按钮仍然可见，不要点击它。",..Default::default()}
+    } else {
+        task
+    };
     let mut rt = TurnRuntime::default();
     let result = if profile.is_some() {
         println!("turn start {}ms", sink.since.elapsed().as_millis());
@@ -464,6 +530,74 @@ fn exercise(profile: Option<&str>, controls: bool, named: bool, tasks: bool) {
         "completed {}ms {stats} score={score} history={history}",
         sink.since.elapsed().as_millis()
     );
+    // Separate, read-only diagnostic. Never dispatch the synthetic stale
+    // suffix or use it in the task timing / independent button counters.
+    if scenario == Scenario::Random && named && profile.is_some() {
+        // Replay the same transition twice with actions the model actually
+        // chose on adjacent screens. The private score is read only after
+        // inference and never passed to the engine or used to choose actions.
+        for (n, view, receipt) in sink.transitions {
+            if n < 2 || n > history.len() || n >= sink.pressed.len() {
+                continue;
+            }
+            for i in [n - 1 + n % 2, n - n % 2] {
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(format!("P {}", sink.pressed[i])).unwrap();
+                drop(tx);
+                let mut queue = plan::Queue::default();
+                queue.fill(&rx, &view.latest(), true);
+                let old = queue.snapshot();
+                let review = engine
+                    .review_plan(
+                        view.clone(),
+                        task.root,
+                        plan::recent_results(std::slice::from_ref(&receipt), &[]),
+                        old.clone(),
+                        &cancel,
+                    )
+                    .unwrap();
+                let applied = review.apply(&mut queue);
+                let wanted =
+                    ["Red", "Blue", "Green", "Yellow"][(history.as_bytes()[n - 1] - b'A') as usize];
+                let ok = applied
+                    && queue.pending.len() == 1
+                    && queue.pending[0].line == format!("P {wanted}");
+                println!("replay after={n} correct_before={} changed={} correct_after={ok} applied={applied} ms={:.0}",
+                    sink.pressed[i] == wanted, old != queue.snapshot(), review.metrics.ms);
+            }
+        }
+    }
+    if scenario == Scenario::Sequence && stats["presses"] == 4 {
+        let (before, receipt) = sink.last_input.unwrap();
+        let frame = client.live_video().unwrap();
+        let view = before.observe(&engine.state.lock().unwrap().video, frame.clone());
+        if let Some(view) = view {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for line in ["P Red", "P Green", "P Green"] {
+                tx.send(line.to_owned()).unwrap();
+            }
+            drop(tx);
+            let mut queue = plan::Queue::default();
+            queue.fill(&rx, &frame, true);
+            let review = engine
+                .review_plan(
+                    view,
+                    "从现在开始，从左到右依次按下当前一排中的所有按钮，每个只按一次。",
+                    plan::recent_results(&[receipt], &[]),
+                    queue.snapshot(),
+                    &cancel,
+                )
+                .unwrap();
+            let applied = review.apply(&mut queue);
+            let lines: Vec<_> = queue.pending.iter().map(|s| s.line.as_str()).collect();
+            println!(
+                "isolated edit applied={applied} correct={} final={lines:?}",
+                applied && lines == ["P Red", "P Blue", "P Green", "P Yellow"]
+            );
+        } else {
+            println!("isolated edit unavailable: no post-input sample");
+        }
+    }
     // A static video-backed anchor must still allow a detailed PNG on demand.
     let detail = client
         .call("vision", json!({"action":"view","level":3}), &cancel)
@@ -476,6 +610,15 @@ fn exercise(profile: Option<&str>, controls: bool, named: bool, tasks: bool) {
     receiver.wait().unwrap();
     engine.close();
     println!("RGB updates {}", updates.load(Ordering::Relaxed));
+    if scenario == Scenario::Sequence {
+        println!("sent names {:?}", sink.pressed);
+        assert_eq!(stats["foreground"], false);
+        assert_eq!(rt.error, None);
+        assert_eq!(sink.pressed, ["Start", "Blue", "Red", "Yellow"]);
+        assert!(sink.observed_after.contains(&(4, "Green".into())));
+        assert_eq!(stats["presses"], 4);
+        return;
+    }
     if profile.is_some() && hive_default() {
         println!("worker inputs {}", sink.worker_inputs);
         assert!(rt.delegations > 0);

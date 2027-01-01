@@ -13,6 +13,7 @@
 #include "mtmd-helper.h"
 #include "audio-stream.h"
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -25,9 +26,11 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #define NOMINMAX
 #include <windows.h>
@@ -113,12 +116,12 @@ enum Op {
     Rollback = 6,
     Fork = 7,
     Drop = 8,
-    PruneImages = 9, Twin = 10, Observe = 11, AudioPush = 12,
+    PruneImages = 9, Twin = 10, Observe = 11, AudioPush = 12, AttachVision = 13,
 };
 
 // Video is already decoded RGB24. Each sample follows its presentation-time
 // text in the same ordered mtmd input, with no PNG round-trip.
-enum MediaKind { MediaImage = 0, MediaAudioBuf = 1, MediaVideo = 2, MediaVideoDetail = 3 };
+enum MediaKind { MediaImage = 0, MediaAudioBuf = 1, MediaVideo = 2, MediaVideoDetail = 3, MediaVideoPair = 4 };
 
 struct Frame {
     int kind = MediaImage;
@@ -136,7 +139,7 @@ struct Packet {
     bool receive() {
         size_t count = 0, after_len = 0;
         if (!(std::cin >> op >> seq >> arg >> count >> after_len)) return false;
-        check(op >= Begin && op <= AudioPush, "invalid operation");
+        check(op >= Begin && op <= AttachVision, "invalid operation");
         check(seq >= 0 && seq < MAX_SLOTS, "invalid sequence slot");
         check(count <= 19, "too many frames"); // 16 existing entries plus one video window
         check(std::cin.get() == '\n', "invalid header");
@@ -145,7 +148,7 @@ struct Packet {
             int kind = 0;
             size_t tlen = 0, mlen = 0;
             check(bool(std::cin >> kind >> tlen >> mlen) && std::cin.get() == '\n', "invalid frame header");
-            check(kind >= MediaImage && kind <= MediaVideoDetail, "invalid media kind");
+            check(kind >= MediaImage && kind <= MediaVideoPair, "invalid media kind");
             frames.push_back({kind, read_bytes(tlen), read_bytes(mlen)});
         }
         after = read_bytes(after_len);
@@ -249,7 +252,12 @@ struct CachedEmbd {
     string key;
     size_t n_tokens = 0;
     std::vector<float> embd;
+    bool streamed = false;
 };
+
+static string pair_key(uint64_t a, uint64_t b) {
+    return "pair-" + std::to_string(a) + "-" + std::to_string(b);
+}
 
 // Speculate common tool syntax. Every token must win greedy decoding.
 struct ToolSyntax {
@@ -335,6 +343,86 @@ class LiveDecoder {
     bool warmed_media = false;
     std::array<SeqState, MAX_SLOTS> slots{};
     std::deque<CachedEmbd> embd_cache;
+    // Only the main thread owns llama_context. Serialize use of the one
+    // projector, then release it for the entire autoregressive decode.
+    std::mutex projector;
+    std::thread encoder;
+    std::atomic<bool> generating{false};
+    size_t stream_hits = 0;
+    uint64_t last_projected_frame = 0;
+
+    // Independent pipe: video arriving mid-token must never look like
+    // Interrupt on the control pipe. Ack bounds the stream to one in flight.
+    void encode_stream(HANDLE input, HANDLE ack) {
+        auto read = [&](void *out, DWORD size) {
+            auto *p = static_cast<unsigned char *>(out);
+            DWORD n = 0;
+            while (size) {
+                if (!ReadFile(input, p, size, &n, nullptr) || !n) return false;
+                p += n;
+                size -= n;
+            }
+            return true;
+        };
+        try {
+            uint32_t count;
+            while (read(&count, sizeof(count)) && (count == 1 || count == 2)) {
+                std::vector<std::unique_ptr<mtmd_bitmap, decltype(&mtmd_bitmap_free)>> bitmaps;
+                uint64_t hashes[2]{};
+                mtmd_input_part parts[2]{};
+                const mtmd_input_part *refs[] = {parts, parts+1};
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint32_t size[2];
+                    check(read(size,sizeof(size)) && size[0] && size[0]<=1024 && size[1] && size[1]<=1024,
+                          "invalid stream size");
+                    string media(8 + size[0]*size[1]*3, '\0');
+                    std::memcpy(media.data(),size,8);
+                    check(read(media.data()+8, DWORD(media.size()-8)), "stream ended");
+                    hashes[i] = fnv1a64(media.data(),media.size());
+                    auto bm = owned<mtmd_bitmap_free>(mtmd_bitmap_init(size[0],size[1],
+                        reinterpret_cast<const unsigned char *>(media.data()+8)));
+                    mtmd_bitmap_set_mergeable(bm.get(),count==2);
+                    mtmd_bitmap_set_is_video(bm.get(),count==2);
+                    parts[i] = {nullptr,bm.get()};
+                    bitmaps.push_back(std::move(bm));
+                }
+                const string key = count==2 ? pair_key(hashes[0],hashes[1]) : "rgb24-" + std::to_string(hashes[0]);
+                unsigned char result = 1;
+                {
+                    // Never queue stale projection work behind an action prefill.
+                    // Within one decision encode (A,B), (C,D) instead of
+                    // projecting B twice. A new request resets the boundary.
+                    std::unique_lock<std::mutex> lock(projector, std::try_to_lock);
+                    if (lock && !(count == 2 && last_projected_frame == hashes[0]) &&
+                        std::none_of(embd_cache.begin(),embd_cache.end(),[&](const auto &e){return e.key==key;})) {
+                        auto chunks = owned<mtmd_input_chunks_free>(mtmd_input_chunks_init());
+                        check(!mtmd_tokenize_from_parts(vision,chunks.get(),refs,count,false),"stream tokenize failed");
+                        const mtmd_input_chunk *image = nullptr;
+                        for (size_t i=0; i<mtmd_input_chunks_size(chunks.get()); ++i) {
+                            auto *chunk = mtmd_input_chunks_get(chunks.get(),i);
+                            if (mtmd_input_chunk_get_type(chunk)!=MTMD_INPUT_CHUNK_TYPE_IMAGE) continue;
+                            check(!image, "stream pair did not merge");
+                            image=chunk;
+                        }
+                        check(image && n_embd_inp>0 && !mtmd_encode_chunk(vision,image),"stream encode failed");
+                        auto *data = mtmd_get_output_embd(vision);
+                        check(data, "missing projected video");
+                        size_t n = mtmd_input_chunk_get_n_tokens(image);
+                        if (embd_cache.size()>=4) embd_cache.pop_front();
+                        embd_cache.push_back({key,n,{data,data+n*n_embd_inp},true});
+                        last_projected_frame = hashes[count-1];
+                        result = generating.load() ? 3 : 2;
+                    }
+                }
+                DWORD written;
+                if (!WriteFile(ack,&result,1,&written,nullptr)) break;
+            }
+        } catch (const std::exception &e) {
+            std::cerr << "video encoder: " << e.what() << std::endl;
+        }
+        CloseHandle(input);
+        CloseHandle(ack);
+    }
 
     // Unified KV cells count once, even when a prefix belongs to several
     // sequences. Each fork shares its source's prefix with the same ancestors.
@@ -482,6 +570,7 @@ class LiveDecoder {
                     return !key.empty() && e.key == key && e.n_tokens == n_tok;
                 });
                 if (it != embd_cache.end()) {
+                    if (it->streamed) ++stream_hits;
                     if (it + 1 != embd_cache.end()) std::rotate(it, it + 1, embd_cache.end());
                     embd_ptr = embd_cache.back().embd.data();
                 } else {
@@ -561,6 +650,10 @@ public:
     }
 
     bool supports_audio() const { return has_audio; }
+    void join_encoder() {
+        if (encoder.joinable()) encoder.join();
+    }
+    ~LiveDecoder() { join_encoder(); }
     int audio_sample_rate() const { return audio_sr; }
     bool supports_shift() const { return can_shift; }
 
@@ -592,6 +685,13 @@ public:
         PendingAudio pending_audio;
         Packet pkt;
         while (pkt.receive()) {
+            if (pkt.op == AttachVision) {
+                check(chatml && !encoder.joinable() && pkt.after.size()==2*sizeof(uintptr_t), "invalid stream handles");
+                uintptr_t handles[2];
+                std::memcpy(handles,pkt.after.data(),sizeof(handles));
+                encoder = std::thread(&LiveDecoder::encode_stream,this,HANDLE(handles[0]),HANDLE(handles[1]));
+                continue;
+            }
             const bool verify_receipt = pkt.op == Append && pkt.seq == 1 && pkt.arg == 4;
             if (!verify_receipt) receipt = {};
             if (pkt.op == Interrupt) continue;
@@ -672,6 +772,9 @@ public:
                 check(slot.active, pkt.op == Speculate ? "cannot speculate before begin or prime" : "cannot append before begin or prime");
             }
 
+            std::unique_lock<std::mutex> vision_guard(projector);
+            last_projected_frame = 0;
+            stream_hits = 0;
             auto chunks = owned<mtmd_input_chunks_free>(mtmd_input_chunks_init());
             auto audio_suffix = owned<mtmd_input_chunks_free>(mtmd_input_chunks_init());
             AudioRows voice;
@@ -689,11 +792,15 @@ public:
                 texts.push_back({s.c_str(), s.size(), false, true});
                 input.push_back({&texts.back(), nullptr});
             };
+            bool second = false;
             for (const auto &frame : pkt.frames) {
+                const bool paired = frame.kind == MediaVideoPair;
+                check(!second || (paired && frame.text.empty()), "non-adjacent video pair");
+                check(!paired || (chatml && !frame.media.empty()), "invalid video pair");
                 if (!frame.text.empty()) add_text(frame.text);
                 if (voice.count() && &frame == &pkt.frames.back()) break;
                 if (frame.media.empty()) continue;
-                if (frame.kind == MediaVideo || frame.kind == MediaVideoDetail) {
+                if (frame.kind == MediaVideo || frame.kind == MediaVideoDetail || paired) {
                     uint32_t w, h;
                     check(frame.media.size() >= 8, "short video sample");
                     std::memcpy(&w, frame.media.data(), 4);
@@ -708,14 +815,27 @@ public:
                             bm = scaled;
                         }
                     }
-                    // ChatML VLMs receive ordered RGB observations. Use their
-                    // image processor, not Gemma's temporally merged patches.
-                    mtmd_bitmap_set_mergeable(bm, !chatml);
-                    mtmd_bitmap_set_is_video(bm, !chatml);
+                    mtmd_bitmap_set_mergeable(bm, paired || !chatml);
+                    mtmd_bitmap_set_is_video(bm, paired || !chatml);
                     const auto hash = fnv1a64(frame.media.data(), frame.media.size());
-                    const char *prefix = frame.kind == MediaVideoDetail ? "rgb24-detail-" : "rgb24-";
-                    mtmd_bitmap_set_id(bm, (prefix + std::to_string(hash)).c_str());
-                    media_hashes.push_back(hash);
+                    if (paired) {
+                        if (second) {
+                            // mtmd exposes only the first ID for a temporal patch.
+                            // The cache must distinguish (A,B), (A,C) and (B,A).
+                            auto *first = bitmaps[bitmaps.size()-2].get();
+                            check(mtmd_bitmap_get_nx(first)==w && mtmd_bitmap_get_ny(first)==h,
+                                  "video pair geometry changed");
+                            string key = pair_key(media_hashes.back(),hash);
+                            mtmd_bitmap_set_id(first, key.c_str());
+                            mtmd_bitmap_set_id(bm, key.c_str());
+                            media_hashes.back() = fnv1a64(key.data(), key.size());
+                        } else media_hashes.push_back(hash);
+                        second = !second;
+                    } else {
+                        const char *prefix = frame.kind == MediaVideoDetail ? "rgb24-detail-" : "rgb24-";
+                        mtmd_bitmap_set_id(bm, (prefix + std::to_string(hash)).c_str());
+                        media_hashes.push_back(hash);
+                    }
                     input.push_back({nullptr, bm});
                     continue;
                 }
@@ -741,6 +861,7 @@ public:
                 const mtmd_input_part *tail_parts[] = { &text_part };
                 check(mtmd_tokenize_from_parts(vision, audio_suffix.get(), tail_parts, 1, false) == 0, "audio suffix failed");
             } else if (!pkt.after.empty() || input.empty()) add_text(pkt.after);
+            check(!second, "incomplete video pair");
             std::vector<const mtmd_input_part *> parts;
             parts.reserve(input.size());
             for (const auto &part : input) parts.push_back(&part);
@@ -810,8 +931,10 @@ public:
             // decoding for every prompt. Never reuse generated coordinates.
             const bool worker = pkt.op == Begin && (pkt.arg & 31) == 5;
             const bool ground = pkt.op == Begin && pkt.arg == 2;
-            const bool cache_rgb = (worker || ground) && !pkt.frames.empty() &&
-                std::all_of(pkt.frames.begin(), pkt.frames.end(), [](const auto &f) { return f.kind == MediaVideo; });
+            const bool cache_rgb = (worker || ground || encoder.joinable()) && !pkt.frames.empty() &&
+                std::all_of(pkt.frames.begin(), pkt.frames.end(), [](const auto &f) {
+                    return f.kind == MediaVideo || f.kind == MediaVideoPair;
+                });
             if (chatml && !cache_rgb) {
                 check(mtmd_helper_eval_chunks(vision, ctx, chunks.get(), slot.pos, seq, 512,
                       need_logits, &slot.pos) == 0, "ChatML prefill failed");
@@ -843,6 +966,7 @@ public:
             slot.used += appended;
             slot.active = true;
             const auto prefill = elapsed_us(start);
+            vision_guard.unlock();
 
             if (pkt.op == Fork) {
                 std::cout << "FORKED " << seq << " " << slot.used << " " << prefill << std::endl;
@@ -895,6 +1019,7 @@ public:
                 return static_cast<llama_token>(std::max_element(row, row + llama_vocab_n_tokens(vocab)) - row);
             };
             if (chatml) {
+                generating.store(true);
                 // Only a complete assistant turn containing exactly one call
                 // can dispatch. Rust validates the family-specific payload.
                 // Close a one-token private vote on the next append, including
@@ -927,8 +1052,8 @@ public:
                         // validates the complete line before dispatch.
                         const auto *scores = llama_get_logits_ith(ctx, -1);
                         float best = -std::numeric_limits<float>::infinity();
-                        for (const char verb : std::string_view("PCMDKRTSWF?")) {
-                            if (verb != 'W' && verb != 'F' && verb != '?' &&
+                        for (const char verb : std::string_view("PCMDKRTSVWF?")) {
+                            if (verb != 'V' && verb != 'W' && verb != 'F' && verb != '?' &&
                                 !(pkt.arg & (1u << (5 + verb - 'A')))) continue;
                             llama_token token;
                             if (llama_tokenize(vocab, &verb, 1, &token, 1, false, false) == 1
@@ -942,7 +1067,7 @@ public:
                         // longer native tool name isn't an action.
                         const auto *scores = llama_get_logits_ith(ctx, -1);
                         float best = -std::numeric_limits<float>::infinity();
-                        for (const char *verb : {"view","wait","press","click","move","drag","type","key"}) {
+                        for (const char *verb : {"view","wait","press","click","move","drag","type","key","plan"}) {
                             llama_token token;
                             if (llama_tokenize(vocab,verb,int(std::strlen(verb)),&token,1,false,false) == 1
                                 && scores[token] > best) {
@@ -958,10 +1083,10 @@ public:
                     check(n >= 0, "invalid ChatML token");
                     // The vote has no second token. Append its text together
                     // with the receipt instead of running an unused decode.
-                    // Wait, finish and handoff are complete instructions.
-                    // None can dispatch input or needs next-token logits.
+                    // Finish and handoff are complete instructions. W may
+                    // continue with the name of the condition to wait for.
                     const bool signal = worker && !output && n == 1 &&
-                        (buf[0] == 'W' || buf[0] == 'F' || buf[0] == '?');
+                        (buf[0] == 'F' || buf[0] == '?');
                     if (route) slot.listener_close.insert(0, buf, n);
                     else if (signal) {
                         ++output;
@@ -1008,6 +1133,8 @@ public:
                     if (worker && output >= 384) { status = "PARTIAL"; break; }
                     if (pkt.arg == 2 && output >= 48) { status = "PARTIAL"; break; }
                 }
+                generating.store(false);
+                if (stream_hits) std::cout << "VIDEO_HITS " << stream_hits << std::endl;
                 if (!text && !thinking && status == "END" &&
                     response.find_first_not_of(" \t\r\n") != string::npos) status = "CALL";
                 std::cout << status << " " << reused << " " << appended << " " << output << " "
@@ -1406,7 +1533,7 @@ int main(int argc, char **argv) try {
     const char *placement = std::getenv("GSH_OWL_DEVICE");
     const bool cpu_worker = worker && (placement ? string(placement) == "cpu" :
         available < (total <= 9ull * 1024 * 1024 * 1024 ? 6912ull : 3072ull) * 1024 * 1024);
-    if (cpu_worker) {
+    if (cpu_worker || (model_params.n_gpu_layers == 0 && string(argv[7]) == "1")) {
         model_params.n_gpu_layers = 0;
         model_params.devices = devices + 1;
     }
@@ -1451,6 +1578,9 @@ int main(int argc, char **argv) try {
               << " image_min=" << image_floor << " video_min=" << mp.image_min_tokens << " image_max=" << mp.image_max_tokens
               << " vision=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
               << " video_rgb=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
+              << " async_rgb=" << (chatml && !cpu_worker && mp.use_gpu)
+              << " video_pairs=" << (chatml && mtmd_support_vision(vision.get()) &&
+                  mtmd_get_video_config(vision.get(), 480, 300, 0, 0).tmpl == MTMD_VIDEO_TEMPLATE_QWEN3VL)
               << " video_detail=" << (mtmd_support_vision(vision.get()) ? 1 : 0)
               << " gpu_worker=" << (worker && mp.use_gpu && model_params.n_gpu_layers > llama_model_n_layer(model.get()) ? 1 : 0)
               << " audio=" << (decoder.supports_audio() ? 1 : 0)
@@ -1460,6 +1590,7 @@ int main(int argc, char **argv) try {
               << " can_shift=" << (!chatml && decoder.supports_shift() ? 1 : 0)
               << std::endl;
     decoder.run(chatml, worker && !cpu_worker);
+    decoder.join_encoder();
     vision.reset();
     ctx.reset();
     model.reset();

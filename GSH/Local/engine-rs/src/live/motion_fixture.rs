@@ -300,6 +300,22 @@ fn moving_view(profile: &str) {
                     start_ms: now_ms(),
                 };
                 let start = Instant::now();
+                let pipe = engine
+                    .owl
+                    .as_ref()
+                    .unwrap_or(&engine.decoder)
+                    .vision_pipe
+                    .as_ref();
+                let counts = || {
+                    pipe.map(|p| {
+                        (
+                            p.encoded.load(Ordering::Relaxed),
+                            p.during_decode.load(Ordering::Relaxed),
+                        )
+                    })
+                    .unwrap_or_default()
+                };
+                let (encoded, overlap) = counts();
                 trial.start = start;
                 game.js(&format!("startRound({round},true,{fixed})"));
                 let frames = trial.frame.clone();
@@ -321,6 +337,32 @@ fn moving_view(profile: &str) {
                     engine.run_turn(req, &cancel, &mut trial)
                 });
                 let result = game.js("score()");
+                if let Ok(turn) = &out {
+                    let steps = &turn.runtime.decoding;
+                    let (now, concurrent) = counts();
+                    println!(
+                        "ASYNC encoded={} during_decode={} consumed={}",
+                        now - encoded,
+                        concurrent - overlap,
+                        steps.iter().map(|m| m.streamed_features).sum::<usize>()
+                    );
+                    println!(
+                        "INPUT {profile} fixed={fixed} round={round} samples={} pairs={}",
+                        steps.iter().map(|m| m.video_samples).sum::<usize>(),
+                        steps.iter().map(|m| m.video_pairs).sum::<usize>()
+                    );
+                    for m in steps {
+                        println!(
+                            "DECODE {} {} total={:.0}ms prefill={:.0}ms tokens={} samples={}",
+                            m.slot.as_deref().unwrap_or("main"),
+                            m.kind,
+                            m.ms,
+                            m.prefill_ms,
+                            m.output_tokens,
+                            m.video_samples
+                        );
+                    }
+                }
                 let mut gaps: Vec<_> = trial.moves.windows(2).map(|w| w[1] - w[0]).collect();
                 gaps.sort();
                 println!("RESULT {profile} fixed={fixed} round={round} frames={} moves={} first={:?} medianGap={:?} game={result} error={:?}",

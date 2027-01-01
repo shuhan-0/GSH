@@ -1431,6 +1431,13 @@ pub trait TurnSink {
     fn on_steer_recorded(&mut self, text: &str, offset: usize, at: u64, kind: Option<&str>);
     fn on_turn_metrics(&mut self, rt: &TurnRuntime);
     fn worker_client(&self) -> Option<Arc<GshClient>> { None }
+    fn live_video(&self) -> Option<Arc<gsh_core::client::VideoSample>> {
+        self.worker_client()?.live_video()
+    }
+    fn video_after(&self, previous: &gsh_core::client::VideoSample, since: u64, timeout: Duration,
+                   cancel: &AtomicBool, steer: &AtomicBool) -> Option<Arc<gsh_core::client::VideoSample>> {
+        self.worker_client()?.video_after(previous, since, timeout, cancel, steer)
+    }
     fn dispatch_tool(
         &mut self,
         caller: Caller,
@@ -1501,6 +1508,8 @@ fn receipt_controls(receipt: &str) -> Option<bool> {
 
 #[cfg(all(test,windows))]
 mod batch_fixture;
+#[cfg(all(test,windows))]
+mod motion_fixture;
 
 #[cfg(test)]
 fn real_test_model(exe: &Path, build: &Path) -> LiveModel {
@@ -2493,7 +2502,7 @@ impl LiveModel {
             let competitive = queen_ms == 0 || owl_ms < queen_ms;
             let mut route = if route_candidate && user_updates.is_empty()
                 && !self.has_steers() && packet.frames.iter().all(MediaFrame::is_video) {
-                sink.worker_client().and_then(|client|compact::Route::new(client,named))
+                compact::Route::new(sink,named)
             } else { None };
             route_candidate = false;
             if observation==Some(compact::Observation::Current) && read_only {
@@ -2530,7 +2539,8 @@ impl LiveModel {
                 rt.delegations += 1;
             }
             let routing = route.as_ref().map(|r|r.packet(&packet,&self.model,
-                read_only && self.decoder.wait_route, dual && sink.current_controls().is_none()));
+                read_only && self.decoder.wait_route, dual && sink.current_controls().is_none(),&req.prompt));
+            let private_vote = routing.as_ref().is_some_and(|p|p.seq==SLOT_WORKER);
             let reply = self.decode(routing.as_ref().unwrap_or(&packet), cancel, |ev| match ev {
                 StreamEvent::Text(piece) => {
                     if let Some(r) = route.as_mut() {
@@ -2663,7 +2673,7 @@ impl LiveModel {
                 break;
             }
 
-            {
+            if !private_vote {
                 let mut st = self.state.lock().unwrap();
                 st.sequence = metrics.context;
                 st.open_tag = metrics.open_tag.clone();
@@ -2688,9 +2698,11 @@ impl LiveModel {
                     let (feedback,review)=self.execute_route(&mut r,&req,sink,cancel,reply_text.len(),&mut rt,&mut usage);
                     let steers=self.drain_steers(sink, reply_text.len())?;
                     let clip=VideoClip::single(r.frame.clone());
-                    if !read_only && r.decision.trim()=="view" && steers.is_empty(){viewed=Some(r);}
                     self.state.lock().unwrap().last_consumed_frame_key=Some(clip.meta().key());
-                    packet=self.receipt_packet(&feedback,req.fast,"route",&steers,"",Some(clip));
+                    let mut receipt=self.receipt_packet(&feedback,req.fast,"route",&steers,"",Some(clip));
+                    if private_vote {r.record_vote(&packet,&mut receipt);}
+                    packet=receipt;
+                    if !read_only && r.decision.trim()=="view" && steers.is_empty(){viewed=Some(r);}
                     if steers.is_empty(){
                         if review.is_some() {
                             chat::retain_goal(&mut packet, &format!(

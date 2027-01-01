@@ -17,6 +17,14 @@ pub struct VideoSample {
 }
 
 impl VideoSample {
+    /// Only unheld pointer motion may cross an animation update. Clicks,
+    /// drags, text and key input still require the exact image.
+    pub fn accepts_input_from(&self, previous: &Self, motion: bool) -> bool {
+        self.same_view(previous) && self.version >= previous.version &&
+            (self.rgb == previous.rgb || motion && self.version > previous.version &&
+             self.timestamp_ms.checked_sub(previous.timestamp_ms).is_some_and(|age| age <= 400))
+    }
+
     pub fn same_view(&self, other: &Self) -> bool {
         self.connection == other.connection && self.epoch == other.epoch
             && self.size == other.size && self.extent == other.extent && self.pixels == other.pixels
@@ -150,14 +158,35 @@ impl Observations {
     }
 }
 
-pub(super) fn bind(c: &Connection, expected: &VideoSample, cancel: &AtomicBool) -> bool {
+pub(super) fn bind(c: &Connection, expected: &VideoSample, motion: bool, cancel: &AtomicBool) -> bool {
     let Some(stream) = &c.observations else { return false };
     let Some(view) = stream.acquire(c, cancel) else { return false };
     view.data["imageID"].as_str().and_then(|id| stream.get(id)).is_some_and(|s|
-        s.same_view(expected) && s.version >= expected.version && s.rgb == expected.rgb)
+        s.accepts_input_from(expected, motion))
 }
 
 impl GshClient {
+    /// Optional read-only accessibility sample. Never pin a newer image,
+    /// write input, or attach controls to a replaced viewport.
+    pub fn controls_for_video(&self, frame: &VideoSample, cancel: &AtomicBool) -> Option<Value> {
+        let c = self.current_conn()?;
+        if c.id != frame.connection || c.page_session.lock().ok()?.is_some() { return None; }
+        let scan = c.channel.call_with_stops_timeout(
+            json!({"op":"ax","session":c.session}), cancel, &[&c.abort], Duration::from_millis(60)
+        ).ok()?.json;
+        if !self.live_video()?.accepts_input_from(frame,false) { return None; }
+        let meta = FrameMeta {image_id:frame.image_id.clone(), size:frame.size,
+            pixels:frame.pixels, image_size:frame.extent};
+        let rows: Vec<_> = scan["items"].as_array()?.iter().filter_map(|row| {
+            if row["enabled"] == false || row["pressable"] == false || !row["ref"].is_string() { return None; }
+            let name = row["name"].as_str()?.trim();
+            if name.is_empty() || name.len()>120 { return None; }
+            let rect = source_rect_to_image_units(parse_f64_4(&row["bounds"])?, &meta)?;
+            Some(json!([row["role"].as_str()?,name,rect]))
+        }).take(12).collect();
+        (!rows.is_empty()).then(||json!(rows))
+    }
+
     /// Wait on the existing subscription. Never resample, pin coordinates
     /// or deliver a frame from a replacement window or a different crop.
     pub fn video_after(&self, previous: &VideoSample, since_ms: u64, timeout: Duration,
@@ -258,6 +287,22 @@ fn parse(
         extent,
         rgb,
     })
+}
+
+#[test]
+fn only_recent_pointer_motion_can_cross_changed_pixels() {
+    let old = VideoSample {connection:3,epoch:1,version:1,timestamp_ms:1000,image_id:"1".into(),
+        extent:[1,1],size:[20.,20.],pixels:[0.,0.,20.,20.],rgb:vec![0,0,0]};
+    let mut next = VideoSample { version:2, timestamp_ms:1200, rgb:vec![0,0,1], ..old.clone() };
+    assert!(!next.accepts_input_from(&old,false));
+    assert!(next.accepts_input_from(&old,true));
+    next.epoch += 1;
+    assert!(!next.accepts_input_from(&old,true));
+    next.epoch = old.epoch;
+    next.timestamp_ms = 1500;
+    assert!(!next.accepts_input_from(&old,true));
+    next.rgb.clone_from(&old.rgb);
+    assert!(next.accepts_input_from(&old,false));
 }
 
 #[test]

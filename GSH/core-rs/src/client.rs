@@ -983,10 +983,12 @@ impl GshClient {
         let input = submission.filter(|_| args.as_object().is_some_and(|a| sends_input(tool, a)));
         if let Some(expected) = input.and_then(WorkerSubmission::frame) {
             let c = self.current_conn().ok_or_else(|| CoreError::new("connect_first"))?;
+            let motion = tool == "screen" && matches!(args["op"].as_str(), Some("move" | "moveBy"))
+                && !c.input.lock().unwrap().held();
             if !matches!(tool, "screen" | "control") || args.get("actions").is_some()
                 || args.get("waitMs").is_some() || args.get("feedback").is_some()
                 || c.page_session.lock().unwrap().is_some()
-                || !video::bind(&c, expected, cancel)
+                || !video::bind(&c, expected, motion, cancel)
             {
                 return Ok(CallOutput::from_value(json!({"ok":false,"sent":false,"error":"stale_video"})));
             }

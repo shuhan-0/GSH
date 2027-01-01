@@ -2452,7 +2452,7 @@ impl LiveModel {
         let mut final_reply = String::new();
         let mut last_call_offset: Option<usize> = None;
         let mut continuation_nudges = 0u8;
-        let mut verification_nudges = 0u8;
+        let mut invalid_streak = 0;
         let mut missing: Option<crate::parse::ParsedCall> = None;
         let mut failed_input: Option<crate::parse::ParsedCall> = None;
 
@@ -2480,6 +2480,11 @@ impl LiveModel {
             }
             let segment_start = review_start.unwrap_or(reply_text.len());
             self.prepare_chat(&mut packet, req.fast);
+            // A final review has no tool authority. Keep the Rust dispatch
+            // guard below for split tags and older decoders.
+            if review_start.is_some() && req.fast && !is_gemma(&self.model) {
+                packet.arg = 7;
+            }
             // Compare complete visual requests, including image prefill. A
             // slower worker can sample again on a new turn without holding
             // up dispatch or competing on every single feedback frame.
@@ -2687,9 +2692,12 @@ impl LiveModel {
                     self.state.lock().unwrap().last_consumed_frame_key=Some(clip.meta().key());
                     packet=self.receipt_packet(&feedback,req.fast,"route",&steers,"",Some(clip));
                     if steers.is_empty(){
-                        chat::retain_goal(&mut packet,if review.is_some(){
-                            "只用一句话描述最终画面。不要复述步骤或推断操作成败。"
-                        }else{&req.prompt});
+                        if review.is_some() {
+                            chat::retain_goal(&mut packet, &format!(
+                                "{}\n仅核对当前画面与回执，报告可确认的结果。不确定就说明，不再操作。",req.prompt));
+                        } else {
+                            chat::retain_goal(&mut packet,&req.prompt);
+                        }
                         let read_prefix=if req.prompt.is_ascii(){"The current view"}else{"当前画面"};
                         if let Some(prefix)=review.or_else(||read_only.then_some(read_prefix)) {
                             review_start=Some(reply_text.len());
@@ -2764,46 +2772,6 @@ impl LiveModel {
             }
 
             if cancel.load(Ordering::Relaxed) || kind == "END" || kind == "STOP" {
-                let unverified = sink
-                    .step_summaries()
-                    .into_iter()
-                    .filter(|step| step.ok && step.unverified)
-                    .map(|step| step.label)
-                    .collect::<Vec<_>>();
-                if !cancel.load(Ordering::Relaxed)
-                    && matches!(kind.as_str(), "END" | "STOP")
-                    && verification_nudges == 0
-                    && !unverified.is_empty()
-                {
-                    // An input receipt can mean that the event was sent while
-                    // still leaving its effect unknown. Give the model one
-                    // explicit evidence check before it declares the task
-                    // complete. The engine supplies no target or replacement
-                    // action here.
-                    verification_nudges += 1;
-                    let frame = self.current_handoff_frame(last_seen_png.as_deref());
-                    let verification_close = close_open_tag(&metrics.open_tag);
-                    let feedback = ToolFeedback {
-                        texts: vec![json!({
-                            "verificationRequired": true,
-                            "unverifiedSteps": unverified,
-                            "instruction": "Use the latest attached frame and receipts to decide whether the requested effect is visible. Continue with a model-chosen tool call if needed, otherwise answer with the verified uncertainty."
-                        }).to_string()],
-                        images: frame.png.clone().into_iter().collect(),
-                    };
-                    rt.decoding.push(metrics);
-                    packet = self.receipt_packet(
-                        &feedback,
-                        req.fast,
-                        "verification",
-                        &[],
-                        &verification_close,
-                        frame.video.clone(),
-                    );
-                    separate = true;
-                    sink.on_turn_metrics(&rt);
-                    continue;
-                }
                 if !cancel.load(Ordering::Relaxed) && needs_continuation {
                     // A tool call followed by an empty stop is usually an
                     // incomplete local-model turn. Ask the model to reassess
@@ -2925,6 +2893,25 @@ impl LiveModel {
                     }
                 }
             };
+            // A broken tool serialization must not keep decoding until context exhaustion.
+            if metrics.error.as_deref() == Some("invalid_call") {
+                invalid_streak += 1;
+                if invalid_streak >= 3 && !cancel.load(Ordering::Relaxed) && self.close_if_idle() {
+                    if kind == "CALL" {
+                        self.state.lock().unwrap().pending_tool_close = Some(PendingToolClose {
+                            tool: current_tool_name,
+                            note: feedback.texts.join("\n"),
+                            reply: String::new(),
+                            png: None,
+                        });
+                    }
+                    rt.decoding.push(metrics);
+                    rt.error = Some("连续三次工具调用无效，已停止重试。".into());
+                    break;
+                }
+            } else {
+                invalid_streak = 0;
+            }
             rt.decoding.push(metrics);
 
             if let Some(png) = feedback.last_png() {

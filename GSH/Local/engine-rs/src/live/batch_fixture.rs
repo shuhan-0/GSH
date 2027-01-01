@@ -406,6 +406,7 @@ fn exercise(profile: Option<&str>, controls: bool, named: bool, tasks: bool) {
     let task=HiveTask{root:"操作已连接的窗口，按 Start 开始，观察大色块，每次按下对应颜色的英文按钮。每次按下后颜色都会随机改变，只根据新画面选下一次，直到出现 Finished。",..Default::default()};
     let mut rt = TurnRuntime::default();
     let result = if profile.is_some() {
+        println!("turn start {}ms", sink.since.elapsed().as_millis());
         let out = engine
             .run_turn(
                 TurnRequest {

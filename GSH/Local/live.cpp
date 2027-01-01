@@ -506,7 +506,7 @@ class LiveDecoder {
                 if (interruptible && stdin_interrupted()) return false;
                 const llama_pos p0 = s.pos;
                 auto tl = clock_type::now();
-                check(mtmd_helper_decode_image_chunk(vision, ctx, chunk, embd_ptr, s.pos, seq, 1024, &s.pos, nullptr, nullptr) == 0,
+                check(mtmd_helper_decode_image_chunk(vision, ctx, chunk, embd_ptr, s.pos, seq, llama_n_batch(ctx), &s.pos, nullptr, nullptr) == 0,
                       "vision prefill failed");
                 llama_synchronize(ctx);
                 llm_us += elapsed_us(tl);
@@ -514,7 +514,7 @@ class LiveDecoder {
             } else {
                 if (type == MTMD_INPUT_CHUNK_TYPE_AUDIO) ++media_idx;
                 auto tl = clock_type::now();
-                check(mtmd_helper_eval_chunk_single(vision, ctx, chunk, s.pos, seq, 1024, want_logits, &s.pos) == 0,
+                check(mtmd_helper_eval_chunk_single(vision, ctx, chunk, s.pos, seq, llama_n_batch(ctx), want_logits, &s.pos) == 0,
                       "prefill failed");
                 llama_synchronize(ctx);
                 llm_us += elapsed_us(tl);
@@ -805,9 +805,14 @@ public:
             const bool need_logits = (pkt.op == Begin || pkt.op == Append || pkt.op == Twin || pkt.op == Observe);
             const auto start_pos = slot.pos;
             const auto start_images = slot.images.size();
-            if (chatml) {
-                // Qwen-VL has M-RoPE positions and deep-stack image features.
-                // Let mtmd own the full tensor layout and position increments.
+            // Reuse the projected RGB features for a second worker pass
+            // on the same view. mtmd still handles M-RoPE and deep-stack
+            // decoding for every prompt. Never reuse generated coordinates.
+            const bool worker = pkt.op == Begin && (pkt.arg & 31) == 5;
+            const bool ground = pkt.op == Begin && pkt.arg == 2;
+            const bool cache_rgb = (worker || ground) && !pkt.frames.empty() &&
+                std::all_of(pkt.frames.begin(), pkt.frames.end(), [](const auto &f) { return f.kind == MediaVideo; });
+            if (chatml && !cache_rgb) {
                 check(mtmd_helper_eval_chunks(vision, ctx, chunks.get(), slot.pos, seq, 512,
                       need_logits, &slot.pos) == 0, "ChatML prefill failed");
                 llama_synchronize(ctx);
@@ -895,6 +900,11 @@ public:
                 // Close a one-token private vote on the next append, including
                 // after an interruption or a fallback to full vision.
                 const bool route = pkt.arg == 4 || pkt.arg == 6;
+                // A review can describe evidence or uncertainty but cannot
+                // start a new tool call. Other turns retain their vocabulary.
+                llama_token blocked = LLAMA_TOKEN_NULL;
+                if (pkt.arg == 7 && llama_tokenize(vocab, "<tool_call>", 11, &blocked, 1, false, true) != 1)
+                    blocked = LLAMA_TOKEN_NULL;
                 if (pkt.arg == 6) slot.listener_close = "\n</parameter>\n</function>\n</tool_call>";
                 if (pkt.arg == 4) slot.listener_close = "\"}}</tool_call>";
                 string response, status = "LIMIT";
@@ -904,7 +914,30 @@ public:
                 while (fits(pool_used(), 1, 0)) {
                     if (stdin_interrupted()) { status = "STOP"; break; }
                     auto id = greedy();
-                    if (route) {
+                    if (id == blocked) {
+                        const auto *row = llama_get_logits_ith(ctx, -1);
+                        const auto *end = row + llama_vocab_n_tokens(vocab);
+                        const auto *left = std::max_element(row, row + id);
+                        const auto *right = std::max_element(row + id + 1, end);
+                        id = static_cast<llama_token>((right == end || (id && *left >= *right) ? left : right) - row);
+                    }
+                    if (worker && pkt.arg != 5 && !output && !llama_vocab_is_eog(vocab, id)) {
+                        // The model chooses the instruction. Restrict only the
+                        // verb, including wait, finish and handoff. Rust still
+                        // validates the complete line before dispatch.
+                        const auto *scores = llama_get_logits_ith(ctx, -1);
+                        float best = -std::numeric_limits<float>::infinity();
+                        for (const char verb : std::string_view("PCMDKRTSWF?")) {
+                            if (verb != 'W' && verb != 'F' && verb != '?' &&
+                                !(pkt.arg & (1u << (5 + verb - 'A')))) continue;
+                            llama_token token;
+                            if (llama_tokenize(vocab, &verb, 1, &token, 1, false, false) == 1
+                                && scores[token] > best) {
+                                best = scores[token];
+                                id = token;
+                            }
+                        }
+                    } else if (route) {
                         // Choose one complete verb. An arbitrary prefix of a
                         // longer native tool name isn't an action.
                         const auto *scores = llama_get_logits_ith(ctx, -1);
@@ -925,13 +958,16 @@ public:
                     check(n >= 0, "invalid ChatML token");
                     // The vote has no second token. Append its text together
                     // with the receipt instead of running an unused decode.
-                    // W starts a fresh visual pass. No KV or next-token
-                    // logits from this worker turn are needed afterwards.
-                    const bool wait = pkt.arg == 5 && !output && n == 1 && buf[0] == 'W';
+                    // Wait, finish and handoff are complete instructions.
+                    // None can dispatch input or needs next-token logits.
+                    const bool signal = worker && !output && n == 1 &&
+                        (buf[0] == 'W' || buf[0] == 'F' || buf[0] == '?');
                     if (route) slot.listener_close.insert(0, buf, n);
-                    else if (wait) {
+                    else if (signal) {
                         ++output;
-                        std::cout << "TEXT 57" << std::endl;
+                        std::cout << "TEXT ";
+                        write_hex(string(buf, n));
+                        std::cout << std::endl;
                         status = "END";
                         break;
                     }
@@ -969,14 +1005,14 @@ public:
                     }
                     // A routing vote predicts exactly one token, never a tool call.
                     if (route) { status = "END"; break; }
-                    if (pkt.arg == 5 && output >= 384) { status = "PARTIAL"; break; }
+                    if (worker && output >= 384) { status = "PARTIAL"; break; }
                     if (pkt.arg == 2 && output >= 48) { status = "PARTIAL"; break; }
                 }
                 if (!text && !thinking && status == "END" &&
                     response.find_first_not_of(" \t\r\n") != string::npos) status = "CALL";
                 std::cout << status << " " << reused << " " << appended << " " << output << " "
                           << slot.used << " " << slot.pos << " " << prefill << " " << elapsed_us(start)
-                          << " " << private_tokens << " none 0 " << llm_us;
+                          << " " << private_tokens << " none " << vit_us << " " << llm_us;
                 if (status == "CALL") { std::cout << " "; write_hex(response); }
                 std::cout << std::endl;
                 continue;
@@ -1381,7 +1417,9 @@ int main(int argc, char **argv) try {
     params.n_ubatch = 1024;
     char flag[2] = {};
     const bool twins = !(GetEnvironmentVariableA("GSH_TWINS", flag, sizeof(flag)) == 1 && flag[0] == '0');
-    params.n_seq_max = owl ? 2 : chatml ? 1 : twins ? MAX_SLOTS : 4;
+    const auto *hive = std::getenv("GSH_HIVE");
+    const bool planner = chatml && !worker && (!hive || string(hive) != "0");
+    params.n_seq_max = planner ? 2 : chatml ? 1 : twins ? MAX_SLOTS : 4;
     if (chatml) {
         params.n_batch = 512;
         params.n_ubatch = 128;

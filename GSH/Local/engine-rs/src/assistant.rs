@@ -141,6 +141,7 @@ pub(crate) fn add_observation_guidance(tool: &str, args: &Map<String, Value>, da
     if !data.is_object() { return; }
     if unverified {
         data["inputEffect"] = json!("unverified");
+        data["verification"] = json!("Check the latest view before claiming success. Report uncertainty if the effect is not visible.");
         if tool == "screen" && pointer_displaced(args, data) {
             data["pointerDisplaced"] = json!(true);
             data["hint"] = json!("The cursor differs from lastClickPoint. Check the current view before further input.");
